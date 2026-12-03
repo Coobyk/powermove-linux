@@ -377,7 +377,7 @@ impl Scan {
                 stream,
                 par: ff::avcodec_parameters_alloc(),
                 ctx: ff::avcodec_alloc_context3(ptr::null()),
-                parser: ff::av_parser_init((*probed).codec_id),
+                parser: ff::av_parser_init((*probed).codec_id as _),
                 pkt: ff::av_packet_alloc(),
                 input,
             };
@@ -1718,8 +1718,15 @@ mod tests {
         let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                PathBuf::from(std::env::var("HOME").unwrap())
-                    .join("Library/Caches/powermove-engine/ffmpeg/out")
+                let home = PathBuf::from(std::env::var("HOME").unwrap());
+                #[cfg(target_os = "linux")]
+                let cache = std::env::var_os("XDG_CACHE_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".cache"));
+                #[cfg(not(target_os = "linux"))]
+                let cache = home.join("Library/Caches");
+                cache.join("powermove-engine/ffmpeg/out")
             })
             .join("bin/ffmpeg");
         let source = format!(

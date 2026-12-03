@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! Viewer gizmos: real pointer input through the mounted viewer panel into kernel
 //! gestures. The scene is real; the engine overlay is observed at its entry point.
 use crate::gizmo::{GizmoSurface, Host, Navigate, Tool, ViewFrame, text::TextInput};

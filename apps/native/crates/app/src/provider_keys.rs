@@ -7,8 +7,7 @@
 use crate::cloud::Items as _;
 use crate::sheets::{OpenSheet, from_surface};
 use gpui::{App, AsyncApp, Global};
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
+use crate::platform::{NSWindow, Retained};
 use pm_agents::edge::{Chunk, Net, NetRequest, Secrets};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

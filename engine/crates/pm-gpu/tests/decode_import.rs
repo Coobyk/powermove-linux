@@ -5,7 +5,7 @@
 //! decoder's memory, and the GPU normalization equals the f64 CPU reference
 //! rounded to f32 within 1 ULP (Metal division is not correctly rounded; S6).
 
-use pm_gpu::decode_in::{DecodeImporter, Normalized, required_features};
+use pm_gpu::decode_in::{DecodeImporter, Normalized};
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::decode::{Backend, backends};
 use pm_media::frame::DecodedFrame;
@@ -19,20 +19,8 @@ struct Gpu {
 }
 
 fn gpu() -> Gpu {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::METAL;
-    let instance = wgpu::Instance::new(desc);
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))
-    .expect("a Metal adapter");
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("pm-gpu decode import test"),
-        required_features: required_features(),
-        ..Default::default()
-    }))
-    .expect("a device");
+    let gpu = pm_gpu::Gpu::new("pm-gpu decode import test").expect("a GPU device");
+    let (device, queue) = (gpu.device, gpu.queue);
     let importer = DecodeImporter::new(&device).expect("importer");
     Gpu {
         device,
@@ -110,7 +98,9 @@ fn check_frame(g: &Gpu, f: &DecodedFrame, what: &str, require_zero_copy: bool) -
         .importer
         .import(f)
         .unwrap_or_else(|e| panic!("{what}: import: {e}"));
-    if require_zero_copy {
+    // Linux's portable import is a CPU upload by design; only macOS can
+    // require texture/decoder-memory aliasing.
+    if require_zero_copy && cfg!(target_os = "macos") {
         assert!(
             imp.aliased,
             "{what}: textures do not alias the decoder's memory"
@@ -206,7 +196,7 @@ fn run(g: &Gpu, path: &Path, purpose: DecodePurpose) -> Vec<String> {
             path.display()
         );
         lines.push(format!(
-            "{} [{b:?} {label}]: aliased, max {worst} ULP",
+            "{} [{b:?} {label}]: max {worst} ULP",
             path.file_name().unwrap().to_string_lossy()
         ));
     }
@@ -359,7 +349,10 @@ fn luma_only_normalization_loads_the_same_bits() {
                 let imp = g.importer.import(&f).unwrap();
                 let range = f.format.range;
                 let mut enc = g.device.create_command_encoder(&Default::default());
-                let full = g.importer.normalize_as(&g.queue, &mut enc, &imp, range).unwrap();
+                let full = g
+                    .importer
+                    .normalize_as(&g.queue, &mut enc, &imp, range)
+                    .unwrap();
                 let small = g
                     .importer
                     .normalize_luma_as(&g.queue, &mut enc, &imp, range)
@@ -367,16 +360,29 @@ fn luma_only_normalization_loads_the_same_bits() {
                 g.queue.submit([enc.finish()]);
                 match (full, small) {
                     (
-                        Normalized::YCbCr { luma: fl, chroma: fc },
-                        Normalized::YCbCr { luma: sl, chroma: sc },
+                        Normalized::YCbCr {
+                            luma: fl,
+                            chroma: fc,
+                        },
+                        Normalized::YCbCr {
+                            luma: sl,
+                            chroma: sc,
+                        },
                     ) => {
                         let (fv, sv) = (read_texture(&g, &fl), read_texture(&g, &sl));
                         assert_eq!(fv.len(), sv.len(), "{what}");
                         if sl.format() == wgpu::TextureFormat::R32Float {
-                            assert!(!f.format.has_alpha(), "{what}: alpha frame went to R32Float");
+                            assert!(
+                                !f.format.has_alpha(),
+                                "{what}: alpha frame went to R32Float"
+                            );
                             compact += 1;
                             for (i, (a, c)) in fv.iter().zip(&sv).enumerate() {
-                                assert_eq!(a[0].to_bits(), c[0].to_bits(), "{what}: luma texel {i}");
+                                assert_eq!(
+                                    a[0].to_bits(),
+                                    c[0].to_bits(),
+                                    "{what}: luma texel {i}"
+                                );
                                 assert_eq!(
                                     [a[1].to_bits(), a[2].to_bits(), a[3].to_bits()],
                                     [0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits()],
@@ -398,8 +404,14 @@ fn luma_only_normalization_loads_the_same_bits() {
                             bits(&read_texture(&g, &sc)),
                             "{what}: chroma"
                         );
-                        g.importer.recycle(Normalized::YCbCr { luma: fl, chroma: fc });
-                        g.importer.recycle(Normalized::YCbCr { luma: sl, chroma: sc });
+                        g.importer.recycle(Normalized::YCbCr {
+                            luma: fl,
+                            chroma: fc,
+                        });
+                        g.importer.recycle(Normalized::YCbCr {
+                            luma: sl,
+                            chroma: sc,
+                        });
                     }
                     (Normalized::Rgb { rgba: a }, Normalized::Rgb { rgba: c }) => {
                         assert_eq!(c.format(), wgpu::TextureFormat::Rgba32Float, "{what}");
@@ -419,7 +431,14 @@ fn luma_only_normalization_loads_the_same_bits() {
         }
     }
     assert!(compact > 0, "no fixture frame took the R32Float luma");
-    assert!(g.importer.free_bytes() > 0, "recycled textures are kept for reuse");
+    assert!(
+        g.importer.free_bytes() > 0,
+        "recycled textures are kept for reuse"
+    );
     g.importer.release_free();
-    assert_eq!(g.importer.free_bytes(), 0, "idle release empties the free list");
+    assert_eq!(
+        g.importer.free_bytes(),
+        0,
+        "idle release empties the free list"
+    );
 }

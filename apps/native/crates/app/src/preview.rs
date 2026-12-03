@@ -101,7 +101,7 @@ pub fn start(profile: Option<&Path>, development: bool) -> Result<()> {
     Ok(())
 }
 fn support(home: &Path) -> PathBuf {
-    home.join("Library/Application Support")
+    crate::first_run::application_support(home.as_os_str())
 }
 /// The main app's profile to copy from. A development launch may name one
 /// (`PM_PREVIEW_MAIN_PROFILE`, a fixture); a harness launch
@@ -183,7 +183,7 @@ impl crate::session::Controller {
     /// Copy Library from Powermove…, from Settings › Storage.
     pub(crate) fn copy_library_from_main(
         &mut self,
-        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        window: crate::platform::Retained<crate::platform::NSWindow>,
         cx: &mut gpui::Context<Self>,
     ) {
         let answer = confirm_alert().sheet(&window);

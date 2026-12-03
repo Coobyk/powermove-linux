@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! The Project Library under real input events, over a real kernel and library.
 use super::*;
 use gpui::{Modifiers, TestAppContext, VisualTestContext};

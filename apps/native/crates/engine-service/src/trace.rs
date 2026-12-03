@@ -47,7 +47,20 @@ pub struct Trace {
     pub images_over: Option<(u64, u64)>,
 }
 pub fn now() -> f64 {
-    objc2_quartz_core::CACurrentMediaTime()
+    #[cfg(target_os = "macos")]
+    {
+        objc2_quartz_core::CACurrentMediaTime()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: CLOCK_MONOTONIC is valid and ts is writable.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+    }
 }
 
 /// Where the viewer diagnostic trace goes, read once: `PM_ENGINE_TRACE`, or
@@ -58,18 +71,25 @@ pub fn path() -> Option<&'static std::ffi::OsStr> {
     static PATH: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
     PATH.get_or_init(|| {
         std::env::var_os("PM_ENGINE_TRACE").or_else(|| {
-            let bundle = objc2_foundation::NSBundle::mainBundle().bundleIdentifier()?;
-            if !bundle.to_string().starts_with("com.powermove.native.dev.") {
-                return None;
+            #[cfg(target_os = "macos")]
+            {
+                let bundle = objc2_foundation::NSBundle::mainBundle().bundleIdentifier()?;
+                if !bundle.to_string().starts_with("com.powermove.native.dev.") {
+                    return None;
+                }
+                let key = objc2_foundation::NSString::from_str("PMEngineTrace");
+                // The app's own domain only, never an inherited (global) default.
+                objc2_foundation::NSUserDefaults::standardUserDefaults()
+                    .persistentDomainForName(&bundle)?
+                    .objectForKey(&key)?
+                    .downcast::<objc2_foundation::NSString>()
+                    .ok()
+                    .map(|path| path.to_string().into())
             }
-            let key = objc2_foundation::NSString::from_str("PMEngineTrace");
-            // The app's own domain only, never an inherited (global) default.
-            objc2_foundation::NSUserDefaults::standardUserDefaults()
-                .persistentDomainForName(&bundle)?
-                .objectForKey(&key)?
-                .downcast::<objc2_foundation::NSString>()
-                .ok()
-                .map(|path| path.to_string().into())
+            #[cfg(not(target_os = "macos"))]
+            {
+                None
+            }
         })
     })
     .as_deref()
@@ -82,13 +102,26 @@ pub fn enabled() -> bool {
 
 /// This thread's CPU time in milliseconds.
 pub fn thread_cpu_ms() -> f64 {
-    unsafe extern "C" {
-        fn clock_gettime_nsec_np(clock: u32) -> u64;
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn clock_gettime_nsec_np(clock: u32) -> u64;
+        }
+        /// `CLOCK_THREAD_CPUTIME_ID` on Darwin.
+        const THREAD_CPUTIME: u32 = 16;
+        // SAFETY: a libSystem call with a valid clock id; it only reads the clock.
+        unsafe { clock_gettime_nsec_np(THREAD_CPUTIME) as f64 / 1e6 }
     }
-    /// `CLOCK_THREAD_CPUTIME_ID` on Darwin.
-    const THREAD_CPUTIME: u32 = 16;
-    // SAFETY: a libSystem call with a valid clock id; it only reads the clock.
-    unsafe { clock_gettime_nsec_np(THREAD_CPUTIME) as f64 / 1e6 }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: CLOCK_THREAD_CPUTIME_ID is valid on Linux and ts is writable.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        ts.tv_sec as f64 * 1e3 + ts.tv_nsec as f64 / 1e6
+    }
 }
 
 /// Opt-in diagnostic writer. It never blocks the presenter and streams NDJSON

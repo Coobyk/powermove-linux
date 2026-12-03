@@ -1349,10 +1349,15 @@ impl StoreWindow {
             .into_any_element()
         } else {
             let (trust, symbol, color, passed) = match prepared.plan.sandbox {
-                SandboxState::Passed => ("Runs in the sandbox", "checkmark.shield", c.success, true),
-                SandboxState::FullAccess => {
-                    ("Needs full access", "exclamationmark.shield", c.warning, true)
+                SandboxState::Passed => {
+                    ("Runs in the sandbox", "checkmark.shield", c.success, true)
                 }
+                SandboxState::FullAccess => (
+                    "Needs full access",
+                    "exclamationmark.shield",
+                    c.warning,
+                    true,
+                ),
                 _ => (
                     "Sandbox check needs a fix. Nobody sees this page until it passes.",
                     "exclamationmark.shield",

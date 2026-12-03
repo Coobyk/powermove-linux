@@ -100,20 +100,38 @@ fn who(pid: libc::c_int) -> String {
     if pid <= 0 {
         return "an unknown sender (the kernel or a terminal)".into();
     }
-    let mut path = [0u8; 4096];
-    // SAFETY: proc_pidpath writes at most the buffer's length.
-    let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-    let name = if n > 0 {
-        String::from_utf8_lossy(&path[..n as usize]).into_owned()
-    } else {
-        "gone".into()
+    #[cfg(target_os = "macos")]
+    let (name, parent) = {
+        let mut path = [0u8; 4096];
+        // SAFETY: proc_pidpath writes at most the buffer's length.
+        let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        let name = if n > 0 {
+            String::from_utf8_lossy(&path[..n as usize]).into_owned()
+        } else {
+            "gone".into()
+        };
+        // SAFETY: a plain struct out-parameter for proc_pidinfo.
+        let parent = unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            (libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+                == size)
+                .then_some(info.pbi_ppid)
+        };
+        (name, parent)
     };
-    // SAFETY: a plain struct out-parameter for proc_pidinfo.
-    let parent = unsafe {
-        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        (libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) == size)
-            .then_some(info.pbi_ppid)
+    #[cfg(not(target_os = "macos"))]
+    let (name, parent) = {
+        let name = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "gone".into());
+        let parent = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| {
+                let after = s.rsplit_once(')')?.1;
+                after.split_whitespace().nth(1)?.parse::<u32>().ok()
+            });
+        (name, parent)
     };
     match parent {
         Some(ppid) => format!("pid {pid} ({name}, parent {ppid})"),

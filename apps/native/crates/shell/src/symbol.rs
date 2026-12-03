@@ -2,8 +2,11 @@
 //! token colour) into a bitmap at the window's backing scale; the bitmap is
 //! cached per name, size, weight, colour and scale.
 use gpui::{prelude::*, *};
+#[cfg(target_os = "macos")]
 use objc2::AnyThread;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::*;
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
@@ -77,6 +80,7 @@ pub fn rasterize_turned(
     image
 }
 
+#[cfg(target_os = "macos")]
 fn draw(
     name: &str,
     points: f32,
@@ -166,6 +170,22 @@ fn draw(
         p.swap(0, 2);
     }
     let buffer = image::RgbaImage::from_raw(side as u32, side as u32, pixels)?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn draw(
+    name: &str,
+    points: f32,
+    _weight: Weight,
+    color: u32,
+    scale: f32,
+    degrees: f32,
+) -> Option<Arc<RenderImage>> {
+    let glyph = crate::icons::glyph(name)?;
+    let side = (points * scale).ceil().max(1.) as u32;
+    let pixels = crate::icons::tinted_bgra(glyph, side, color, degrees)?;
+    let buffer = image::RgbaImage::from_raw(side, side, pixels)?;
     Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
 }
 

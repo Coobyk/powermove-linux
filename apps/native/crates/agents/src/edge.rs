@@ -169,6 +169,183 @@ impl Secrets for FakeKeychain {
     }
 }
 
+/// A Linux secret store in one profile JSON file. Values are base64 in the
+/// file, whose mode is kept 0600; the file is a fallback for systems without
+/// a desktop Secret Service, not encryption at rest.
+#[derive(Debug)]
+pub struct FileSecrets(pub std::path::PathBuf);
+
+impl FileSecrets {
+    fn key(service: &str, account: &str) -> String {
+        format!("{service}\t{account}")
+    }
+    fn lock(&self) -> Result<std::fs::File, String> {
+        use std::os::fd::AsRawFd as _;
+        if let Some(parent) = self.0.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.0.with_extension("secrets.lock"))
+            .map_err(|e| e.to_string())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // SAFETY: flock on a descriptor this function owns.
+        while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if std::time::Instant::now() >= deadline {
+                return Err("The credential store is busy.".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(lock)
+    }
+    fn with<T>(&self, change: impl FnOnce(&mut Items) -> (T, bool)) -> Result<T, String> {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let _lock = self.lock()?;
+        let mut items: Items = match std::fs::read(&self.0) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Items::new(),
+            Err(e) => return Err(e.to_string()),
+        };
+        let (out, changed) = change(&mut items);
+        if changed {
+            let tmp = self.0.with_extension("secrets.tmp");
+            {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    .map_err(|e| e.to_string())?;
+                use std::io::Write as _;
+                file.write_all(&serde_json::to_vec(&items).expect("items"))
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| e.to_string())?;
+            }
+            std::fs::rename(&tmp, &self.0).map_err(|e| e.to_string())?;
+        }
+        if self.0.exists() {
+            std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(out)
+    }
+}
+
+impl Secrets for FileSecrets {
+    fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+        use base64::Engine as _;
+        self.with(|items| {
+            let found = items
+                .get(&Self::key(service, account))
+                .and_then(|v| v.as_str())
+                .and_then(|v| base64::engine::general_purpose::STANDARD.decode(v).ok());
+            (found, false)
+        })
+    }
+    fn write(&self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+        use base64::Engine as _;
+        let text = base64::engine::general_purpose::STANDARD.encode(bytes);
+        self.with(|items| {
+            items.insert(Self::key(service, account), text.into());
+            ((), true)
+        })
+    }
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        self.with(|items| ((), items.remove(&Self::key(service, account)).is_some()))
+    }
+}
+
+/// The freedesktop Secret Service through `secret-tool`, with the profile
+/// file as the fallback when no desktop service answers. This keeps Linux
+/// builds functional headlessly while using the OS store where one exists.
+#[derive(Debug)]
+pub struct LinuxSecrets {
+    file: FileSecrets,
+    secret_tool: bool,
+}
+
+impl LinuxSecrets {
+    pub fn new(file: std::path::PathBuf) -> Self {
+        let secret_tool = std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path).any(|dir| {
+                let tool = dir.join("secret-tool");
+                std::fs::metadata(&tool).is_ok_and(|m| m.is_file())
+            })
+        });
+        Self {
+            file: FileSecrets(file),
+            secret_tool,
+        }
+    }
+    fn tool(
+        &self,
+        verb: &str,
+        service: &str,
+        account: &str,
+        input: Option<&[u8]>,
+    ) -> Result<Vec<u8>, String> {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut child = std::process::Command::new("secret-tool")
+            .arg(verb)
+            .args(["service", service, "account", account])
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        if let Some(bytes) = input {
+            child
+                .stdin
+                .as_mut()
+                .ok_or("secret-tool stdin unavailable")?
+                .write_all(bytes)
+                .map_err(|e| e.to_string())?;
+        }
+        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        output
+            .status
+            .success()
+            .then_some(output.stdout)
+            .ok_or_else(|| "secret-tool failed".into())
+    }
+}
+
+impl Secrets for LinuxSecrets {
+    fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+        if self.secret_tool
+            && let Ok(mut bytes) = self.tool("lookup", service, account, None)
+        {
+            while bytes.last() == Some(&b'\n') {
+                bytes.pop();
+            }
+            return Ok((!bytes.is_empty()).then_some(bytes));
+        }
+        self.file.read(service, account)
+    }
+    fn write(&self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+        if self.secret_tool && self.tool("store", service, account, Some(bytes)).is_ok() {
+            return Ok(());
+        }
+        self.file.write(service, account, bytes)
+    }
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        let desktop = self
+            .secret_tool
+            .then(|| self.tool("clear", service, account, None));
+        self.file.delete(service, account)?;
+        if let Some(Err(error)) = desktop {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 /// What a streamed response delivers: its status once, then its bytes.
 pub enum Chunk<'a> {
     Status(u16),

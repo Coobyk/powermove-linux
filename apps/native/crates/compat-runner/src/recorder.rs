@@ -10,7 +10,6 @@ use std::{
     sync::Mutex,
 };
 
-
 #[derive(Clone)]
 struct PendingBase {
     request: crate::BaseRasterRequest,

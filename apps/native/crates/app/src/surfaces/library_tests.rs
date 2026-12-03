@@ -570,16 +570,27 @@ fn kernel_failure_keeps_a_diagnostic_behind_the_existing_error_alert() {
     c.menu("a", MenuAction::Open).unwrap();
     let serial = c.port.sent.last().unwrap().serial;
     let diagnostic = "The recovery journal could not be started: synthetic failure";
-    complete(&mut c, serial, Err(Failure::Kernel {
-        code: ServiceErrorCode::Unavailable,
-        detail: diagnostic.into(),
-    }));
+    complete(
+        &mut c,
+        serial,
+        Err(Failure::Kernel {
+            code: ServiceErrorCode::Unavailable,
+            detail: diagnostic.into(),
+        }),
+    );
     let effects = effects(&mut c);
-    assert!(effects.iter().any(|e| matches!(e, HostEffect::Diagnostic(s) if s == diagnostic)));
-    let alert = effects.iter().find_map(|e| match e {
-        HostEffect::Alert { alert, .. } => Some(alert),
-        _ => None,
-    }).unwrap();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, HostEffect::Diagnostic(s) if s == diagnostic))
+    );
+    let alert = effects
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::Alert { alert, .. } => Some(alert),
+            _ => None,
+        })
+        .unwrap();
     assert!(!alert.message.contains("synthetic failure"));
     assert!(alert.informative.contains("Error Log"));
 }
@@ -1149,16 +1160,33 @@ fn delete_toast_follows_successful_home_trash_and_undo_uses_put_back() {
     c.menu("a", MenuAction::Trash).unwrap();
     let (serial, _) = alert(&mut c);
     c.answer(serial, Some(true)).unwrap();
-    assert!(!effects(&mut c).iter().any(|e| matches!(e, HostEffect::Deleted { .. })));
+    assert!(
+        !effects(&mut c)
+            .iter()
+            .any(|e| matches!(e, HostEffect::Deleted { .. }))
+    );
     let serial = c.port.sent.last().unwrap().serial;
     complete(&mut c, serial, Ok(Outcome::Changed));
-    let toast = effects(&mut c).into_iter().find_map(|e| match e { HostEffect::Deleted { id, message } => Some((id, message)), _ => None }).unwrap();
+    let toast = effects(&mut c)
+        .into_iter()
+        .find_map(|e| match e {
+            HostEffect::Deleted { id, message } => Some((id, message)),
+            _ => None,
+        })
+        .unwrap();
     assert_eq!(toast, ("a".into(), "Deleted Launch Film".into()));
     c.restore_deleted(toast.0).unwrap();
-    assert_eq!(c.port.sent.last().unwrap().command, Command::PutBack("a".into()));
+    assert_eq!(
+        c.port.sent.last().unwrap().command,
+        Command::PutBack("a".into())
+    );
     let serial = c.port.sent.last().unwrap().serial;
     complete(&mut c, serial, Ok(Outcome::Changed));
-    assert!(!effects(&mut c).iter().any(|e| matches!(e, HostEffect::Deleted { .. })));
+    assert!(
+        !effects(&mut c)
+            .iter()
+            .any(|e| matches!(e, HostEffect::Deleted { .. }))
+    );
 }
 
 #[test]
@@ -1168,8 +1196,16 @@ fn failed_home_trash_never_shows_delete_toast() {
     let (serial, _) = alert(&mut c);
     c.answer(serial, Some(true)).unwrap();
     let serial = c.port.sent.last().unwrap().serial;
-    complete(&mut c, serial, Err(Failure::Service(ServiceErrorCode::Unavailable)));
-    assert!(!effects(&mut c).iter().any(|e| matches!(e, HostEffect::Deleted { .. })));
+    complete(
+        &mut c,
+        serial,
+        Err(Failure::Service(ServiceErrorCode::Unavailable)),
+    );
+    assert!(
+        !effects(&mut c)
+            .iter()
+            .any(|e| matches!(e, HostEffect::Deleted { .. }))
+    );
 }
 
 #[test]
@@ -1184,7 +1220,10 @@ fn an_untitled_project_in_a_file_is_titled_by_the_file() {
     // The file is in the title, so the facts do not repeat it.
     assert_eq!(r.facts(now), "Edited 3 min ago · 1920×1080");
     r.edited = true;
-    assert_eq!(r.facts(now), "Edited 3 min ago · Unsaved changes · 1920×1080");
+    assert_eq!(
+        r.facts(now),
+        "Edited 3 min ago · Unsaved changes · 1920×1080"
+    );
     // A project with a name of its own keeps it.
     r.name = "Untitled film".into();
     assert_eq!(r.title(), "Untitled film");

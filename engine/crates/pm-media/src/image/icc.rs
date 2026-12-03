@@ -235,6 +235,7 @@ mod tests {
         assert_eq!(classify(&[0u8; 40]), IccClass::Other);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn system_profiles() {
         let dir = std::path::Path::new("/System/Library/ColorSync/Profiles");

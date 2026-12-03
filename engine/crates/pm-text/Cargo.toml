@@ -47,6 +47,10 @@ vello_cpu = { version = "0.3", default-features = false, features = ["std", "u8_
 libm = { version = "0.2", optional = true }
 pm-color = { path = "../pm-color", optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+fontdb = "0.24"
+memmap2 = "0.9"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 memmap2 = "0.9"
 objc2 = "0.6.5"

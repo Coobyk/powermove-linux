@@ -150,7 +150,7 @@ pub struct ProjectLibrary {
     /// cards are placed at once; otherwise (a sort, a search) they slide.
     grid: (usize, u32),
     /// The editor window Home is drawn in: its sheets and alerts attach here.
-    editor: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+    editor: Option<crate::platform::Retained<crate::platform::NSWindow>>,
     /// v1's `projectsView`.
     pub layout: Layout,
     /// The grid/list switch: the system's segmented control.
@@ -213,7 +213,7 @@ impl ProjectLibrary {
         rx: async_channel::Receiver<()>,
         tokens: Tokens,
         sink: Sink,
-        editor: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+        editor: Option<crate::platform::Retained<crate::platform::NSWindow>>,
         kernel: KernelHandle,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -238,10 +238,7 @@ impl ProjectLibrary {
         controller.query.section = Section::from_key(&setting("projectsSection"));
         controller.query.sort = Sort::from_key(&setting("projectsSort"));
         let layout = Layout::from_key(&setting("projectsView"));
-        let offer_closed = kernel
-            .state()
-            .settings
-            .get(HOME_AEROLITE_OFFER_DISMISSED)
+        let offer_closed = kernel.state().settings.get(HOME_AEROLITE_OFFER_DISMISSED)
             == Some(&pm_model::Value::Bool(true));
         Self {
             slot_owner: None,
@@ -342,12 +339,17 @@ impl ProjectLibrary {
     }
     /// Sheets and alerts attach to the editor window Home is drawn in,
     /// whether or not the app is active.
-    fn parent(&self) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    fn parent(&self) -> Option<crate::platform::Retained<crate::platform::NSWindow>> {
         if let Some(window) = self.editor.clone() {
             return Some(window);
         }
-        let mtm = objc2::MainThreadMarker::new()?;
-        objc2_app_kit::NSApplication::sharedApplication(mtm).keyWindow()
+        #[cfg(target_os = "macos")]
+        {
+            let mtm = objc2::MainThreadMarker::new()?;
+            return objc2_app_kit::NSApplication::sharedApplication(mtm).keyWindow();
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
     }
     fn effect(&mut self, effect: HostEffect, cx: &mut Context<Self>) {
         match effect {
@@ -396,11 +398,22 @@ impl ProjectLibrary {
             }
             HostEffect::FocusProject(id) => (self.sink)(Outbound::FocusProject(id), cx),
             HostEffect::Deleted { id, message } => {
-                if let Some(window) = self.parent() { crate::v4_native::announce(&window, &message); }
+                if let Some(window) = self.parent() {
+                    crate::v4_native::announce(&window, &message);
+                }
                 let weak = cx.entity().downgrade();
-                self.delete_toast = Some(cx.new(|cx| crate::action_toast::ToastView::new(message, move |cx| {
-                    let _ = weak.update(cx, |v, cx| { let _ = v.controller.restore_deleted(id.clone()); cx.notify(); });
-                }, cx)));
+                self.delete_toast = Some(cx.new(|cx| {
+                    crate::action_toast::ToastView::new(
+                        message,
+                        move |cx| {
+                            let _ = weak.update(cx, |v, cx| {
+                                let _ = v.controller.restore_deleted(id.clone());
+                                cx.notify();
+                            });
+                        },
+                        cx,
+                    )
+                }));
             }
             HostEffect::Announce(text) => {
                 if let Some(window) = self.parent() {
@@ -409,7 +422,9 @@ impl ProjectLibrary {
             }
             HostEffect::IntegrationGap(gap) => eprintln!("Project Library: {gap}"),
             HostEffect::Diagnostic(detail) => {
-                crate::error_log::shared(cx).borrow_mut().push("Open", &detail);
+                crate::error_log::shared(cx)
+                    .borrow_mut()
+                    .push("Open", &detail);
             }
         }
     }
@@ -417,7 +432,10 @@ impl ProjectLibrary {
         let (Some(form), Some(window)) = (self.controller.form.clone(), self.parent()) else {
             return;
         };
+        #[cfg(target_os = "macos")]
         let mtm = objc2::MainThreadMarker::new().unwrap();
+        #[cfg(not(target_os = "macos"))]
+        let mtm = ();
         let sheet = new_project_sheet(&form, &self.tokens, mtm);
         let open = OpenSheet::present((sheet, Default::default()), &window, Some("name"));
         let actions = open.actions.clone();
@@ -841,7 +859,11 @@ mod number_tests {
         assert_eq!(n.get("Pa"), None);
         let mut edited = rows.clone();
         edited.reverse();
-        assert_eq!(numbers(&edited), n, "the order cards stand in changes nothing");
+        assert_eq!(
+            numbers(&edited),
+            n,
+            "the order cards stand in changes nothing"
+        );
     }
 }
 #[cfg(test)]
@@ -869,12 +891,24 @@ mod fit_title_tests {
 }
 /// A moment as the system writes a short day and time ("Nov 14, 11:12 PM").
 fn exact_time(at_ms: i64) -> String {
-    use objc2_foundation::{NSDate, NSDateFormatter, NSString};
-    let formatter = NSDateFormatter::new();
-    formatter.setLocalizedDateFormatFromTemplate(&NSString::from_str("MMMdjmm"));
-    formatter
-        .stringFromDate(&NSDate::dateWithTimeIntervalSince1970(at_ms as f64 / 1000.))
-        .to_string()
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSDate, NSDateFormatter, NSString};
+        let formatter = NSDateFormatter::new();
+        formatter.setLocalizedDateFormatFromTemplate(&NSString::from_str("MMMdjmm"));
+        return formatter
+            .stringFromDate(&NSDate::dateWithTimeIntervalSince1970(at_ms as f64 / 1000.))
+            .to_string();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Portable, stable fallback: ISO-like local ordering without pulling in
+        // a date crate. The precise system short-date style is cosmetic here.
+        let secs = at_ms / 1000;
+        let days = secs.div_euclid(86_400);
+        let time = secs.rem_euclid(86_400);
+        format!("{days} days, {:02}:{:02}", time / 3600, (time / 60) % 60)
+    }
 }
 /// The grid/list switch's segments: a symbol each, the name as its tip.
 fn view_options() -> Vec<Value> {
@@ -1216,9 +1250,9 @@ impl ProjectLibrary {
         // from its stored version (PM-285).
         // A poster another build drew is drawn again too (it may show what
         // an older build drew, the Media Offline card).
-        if cached.as_ref().is_none_or(|(at, image)| {
-            image.is_none() || *at as i64 == crate::poster::STALE
-        })
+        if cached
+            .as_ref()
+            .is_none_or(|(at, image)| image.is_none() || *at as i64 == crate::poster::STALE)
             && self.active.as_deref() != Some(id.as_str())
             && !row.open
             && !row.trashed
@@ -1244,8 +1278,13 @@ impl ProjectLibrary {
                 let png = cx
                     .background_executor()
                     .spawn(async move {
-                        let png = crate::poster::write(&renderer, published, &dir, &poster, taken, size, duration)?;
-                        Some((png, crate::poster::blank(&crate::poster::files(&dir, &poster).1)))
+                        let png = crate::poster::write(
+                            &renderer, published, &dir, &poster, taken, size, duration,
+                        )?;
+                        Some((
+                            png,
+                            crate::poster::blank(&crate::poster::files(&dir, &poster).1),
+                        ))
                     })
                     .await;
                 let _ = this.update(cx, |v, cx| {
@@ -1618,41 +1657,44 @@ impl ProjectLibrary {
                 // A project with a layer that shows never says Blank.
                 Some(image)
                     if self.flat.contains(&row.id)
-                        && (self.missing_media.contains(&row.id) || self.blank.contains(&row.id)) =>
+                        && (self.missing_media.contains(&row.id)
+                            || self.blank.contains(&row.id)) =>
                 {
                     let (symbol, says) = if self.missing_media.contains(&row.id) {
                         ("photo.badge.exclamationmark", "Media missing")
                     } else {
                         ("rectangle.dashed", "Blank")
                     };
-                    page.relative().bg(rgb(c.viewer)).child(
-                        img(ImageSource::Image(image))
-                            .absolute()
-                            .size_full()
-                            .object_fit(if fills {
-                                ObjectFit::Cover
-                            } else {
-                                ObjectFit::Contain
-                            })
-                            .when(fills, |picture| picture.rounded(px(inner))),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(t.space.xs))
-                            .text_role(t, Text::Caption)
-                            .text_color(ink(c.text, tr.faint))
-                            .child(kit.symbol(
-                                symbol,
-                                t.metrics.symbol_toolbar,
-                                Weight::Regular,
-                                c.secondary,
-                            ))
-                            .child(says),
-                    )
+                    page.relative()
+                        .bg(rgb(c.viewer))
+                        .child(
+                            img(ImageSource::Image(image))
+                                .absolute()
+                                .size_full()
+                                .object_fit(if fills {
+                                    ObjectFit::Cover
+                                } else {
+                                    ObjectFit::Contain
+                                })
+                                .when(fills, |picture| picture.rounded(px(inner))),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(t.space.xs))
+                                .text_role(t, Text::Caption)
+                                .text_color(ink(c.text, tr.faint))
+                                .child(kit.symbol(
+                                    symbol,
+                                    t.metrics.symbol_toolbar,
+                                    Weight::Regular,
+                                    c.secondary,
+                                ))
+                                .child(says),
+                        )
                 }
                 Some(image) => page.bg(rgb(c.viewer)).child(
                     img(ImageSource::Image(image))
@@ -1765,7 +1807,8 @@ impl ProjectLibrary {
                     .inset_0()
                     .rounded(px(inner))
                     .shadow(vec![BoxShadow {
-                        color: ink(if selected || !dark { c.text } else { 0xffffff }, edge_ink).into(),
+                        color: ink(if selected || !dark { c.text } else { 0xffffff }, edge_ink)
+                            .into(),
                         offset: point(px(0.), px(0.)),
                         blur_radius: px(0.),
                         spread_radius: px(edge),
@@ -1991,14 +2034,12 @@ impl Render for ProjectLibrary {
             "{shown} {}",
             if shown == 1 { "project" } else { "projects" }
         );
-        let section_label = self.section_label.render(
-            section.title(),
-            &t,
-            Text::Headline,
-            c.text,
-            window,
-        );
-        let count_label = self.count_label.render(&count, &t, Text::Body, c.muted, window);
+        let section_label =
+            self.section_label
+                .render(section.title(), &t, Text::Headline, c.text, window);
+        let count_label = self
+            .count_label
+            .render(&count, &t, Text::Body, c.muted, window);
         let sort = self.controller.query.sort;
         let opening = self
             .controller
@@ -2132,7 +2173,11 @@ impl Render for ProjectLibrary {
                 )
             });
             cx.subscribe(&switch, |v: &mut Self, _, value: &Value, cx| {
-                let layout = if value.as_u64() == Some(1) { Layout::List } else { Layout::Grid };
+                let layout = if value.as_u64() == Some(1) {
+                    Layout::List
+                } else {
+                    Layout::Grid
+                };
                 if layout != v.layout {
                     v.set_layout(layout, cx);
                 }
@@ -2347,7 +2392,9 @@ impl Render for ProjectLibrary {
                         .held_order
                         .get_or_insert_with(|| rows.iter().map(|r| r.id.clone()).collect());
                     // Cards keep their places; a new one goes at the end.
-                    rows.sort_by_key(|r| held.iter().position(|id| *id == r.id).unwrap_or(usize::MAX));
+                    rows.sort_by_key(|r| {
+                        held.iter().position(|id| *id == r.id).unwrap_or(usize::MAX)
+                    });
                 } else {
                     self.held_order = None;
                 }

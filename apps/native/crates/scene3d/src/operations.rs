@@ -13,7 +13,11 @@ pub enum Action {
         id: String,
         data: Value,
     },
-    Extrusion { id: String, data: Value, enable_three_d: bool },
+    Extrusion {
+        id: String,
+        data: Value,
+        enable_three_d: bool,
+    },
     RenderQuality {
         quality: Value,
     },
@@ -140,7 +144,8 @@ pub fn add(
             // framing is preserved without two-node Point of Interest.
             if c.get("autoOrient").is_none() {
                 c["autoOrient"] = json!("off");
-                let has_rot = props.get("rotation.x").is_some() || props.get("rotation.y").is_some();
+                let has_rot =
+                    props.get("rotation.x").is_some() || props.get("rotation.y").is_some();
                 if !has_rot {
                     let pos = [
                         p["x"]["v"].as_f64().unwrap_or(0.),

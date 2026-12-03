@@ -264,7 +264,10 @@ impl CvBuffer {
     /// (once: a buffer already held keeps its hold).
     pub fn track(&mut self, pool: &crate::pool::FramePool) {
         if self.hold.is_none() {
+            #[cfg(target_os = "macos")]
             let bytes = unsafe { CVPixelBufferGetDataSize(self.buf.as_mut_ptr()) };
+            #[cfg(not(target_os = "macos"))]
+            let bytes = 0;
             self.hold = Some(pool.hold_external(bytes));
         }
     }
@@ -331,7 +334,17 @@ impl DecodedFrame {
     /// size, or the pool slots it references.
     pub fn bytes(&self) -> usize {
         match &self.pixels {
-            Pixels::CoreVideo(pb) => unsafe { CVPixelBufferGetDataSize(pb.as_mut_ptr()) },
+            Pixels::CoreVideo(pb) => {
+                #[cfg(target_os = "macos")]
+                {
+                    unsafe { CVPixelBufferGetDataSize(pb.as_mut_ptr()) }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = pb;
+                    0
+                }
+            }
             Pixels::Pool(p) => {
                 let mut seen: Vec<usize> = p.planes.iter().map(|pl| pl.slot.id()).collect();
                 seen.sort_unstable();
@@ -356,38 +369,48 @@ impl DecodedFrame {
     pub fn with_planes<R>(&self, f: impl FnOnce(&[PlaneView<'_>]) -> R) -> Result<R> {
         let d = &self.format;
         match &self.pixels {
-            Pixels::CoreVideo(pb) => unsafe {
-                let p = pb.as_mut_ptr();
-                let st = CVPixelBufferLockBaseAddress(p, kCVPixelBufferLock_ReadOnly);
-                if st != 0 {
-                    return Err(MediaError::CoreVideo {
-                        what: "lock".into(),
-                        status: st,
-                    });
+            Pixels::CoreVideo(pb) => {
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    let p = pb.as_mut_ptr();
+                    let st = CVPixelBufferLockBaseAddress(p, kCVPixelBufferLock_ReadOnly);
+                    if st != 0 {
+                        return Err(MediaError::CoreVideo {
+                            what: "lock".into(),
+                            status: st,
+                        });
+                    }
+                    let planar = CVPixelBufferIsPlanar(p) != 0;
+                    let views: Vec<PlaneView> = d
+                        .planes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, pd)| PlaneView {
+                            ptr: if planar {
+                                CVPixelBufferGetBaseAddressOfPlane(p, i)
+                            } else {
+                                CVPixelBufferGetBaseAddress(p)
+                            } as *const u8,
+                            stride: if planar {
+                                CVPixelBufferGetBytesPerRowOfPlane(p, i)
+                            } else {
+                                CVPixelBufferGetBytesPerRow(p)
+                            },
+                            desc: pd,
+                        })
+                        .collect();
+                    let r = f(&views);
+                    CVPixelBufferUnlockBaseAddress(p, kCVPixelBufferLock_ReadOnly);
+                    Ok(r)
                 }
-                let planar = CVPixelBufferIsPlanar(p) != 0;
-                let views: Vec<PlaneView> = d
-                    .planes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, pd)| PlaneView {
-                        ptr: if planar {
-                            CVPixelBufferGetBaseAddressOfPlane(p, i)
-                        } else {
-                            CVPixelBufferGetBaseAddress(p)
-                        } as *const u8,
-                        stride: if planar {
-                            CVPixelBufferGetBytesPerRowOfPlane(p, i)
-                        } else {
-                            CVPixelBufferGetBytesPerRow(p)
-                        },
-                        desc: pd,
-                    })
-                    .collect();
-                let r = f(&views);
-                CVPixelBufferUnlockBaseAddress(p, kCVPixelBufferLock_ReadOnly);
-                Ok(r)
-            },
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (pb, f);
+                    Err(MediaError::unsupported(
+                        "CoreVideo pixel buffers are available on macOS only",
+                    ))
+                }
+            }
             Pixels::Pool(fr) => {
                 let views: Vec<PlaneView> = d
                     .planes
@@ -535,7 +558,17 @@ pub mod fourcc {
     pub const F_V0A8: u32 = fcc(b"v0a8");
 }
 
+/// CoreVideo pixel buffers cannot be produced off macOS; this preserves the
+/// API shape for cross-platform callers that match `Pixels::CoreVideo`.
+#[cfg(not(target_os = "macos"))]
+pub fn corevideo_format(_pb: &Cf) -> Result<PixelFormat> {
+    Err(MediaError::unsupported(
+        "CoreVideo pixel buffers are available on macOS only",
+    ))
+}
+
 /// The pixel format of a VideoToolbox (or other CoreVideo) buffer.
+#[cfg(target_os = "macos")]
 pub fn corevideo_format(pb: &Cf) -> Result<PixelFormat> {
     use fourcc::*;
     unsafe {

@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! Settings' visual pickers: each option a rounded tile on a wallpaper in
 //! Powermove's dusk, with a crisp mini window inside (traffic lights, clean
 //! panes) in the appearance it shows. The selected option is ringed by the

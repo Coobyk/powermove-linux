@@ -111,7 +111,7 @@ mod tests {
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 PathBuf::from(std::env::var("HOME").unwrap())
-                    .join("Library/Caches/powermove-engine/ffmpeg/out")
+                    .join(if cfg!(target_os = "macos") { "Library/Caches/powermove-engine/ffmpeg/out" } else { ".cache/powermove-engine/ffmpeg/out" })
             })
             .join("bin/ffmpeg");
         // Stream 0 clicks at 0.1 s; stream 1, starting 0.25 s into the

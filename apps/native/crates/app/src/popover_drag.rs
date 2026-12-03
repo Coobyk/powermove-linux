@@ -92,6 +92,35 @@ pub(crate) fn remembered(popover: (f32, f32), editor: (f32, f32)) -> (f32, f32) 
     (popover.0 - editor.0, popover.1 - editor.1)
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(crate) mod native {
+    use super::Area;
+    use crate::platform::NSWindow;
+    /// GPUI owns pointer delivery on Linux; the drag starts from the event's
+    /// window-relative point, so screen deltas are applied by the caller.
+    pub fn pointer() -> (f64, f64) {
+        (0., 0.)
+    }
+    pub fn frame(_window: &NSWindow) -> Area {
+        Area {
+            x: 0.,
+            y: 0.,
+            w: 0.,
+            h: 0.,
+        }
+    }
+    pub fn content(_window: &NSWindow) -> Area {
+        Area {
+            x: 0.,
+            y: 0.,
+            w: f64::MAX / 4.,
+            h: f64::MAX / 4.,
+        }
+    }
+    pub fn move_to(_window: &NSWindow, _origin: (f64, f64)) {}
+    pub fn see_through(_window: &NSWindow, _on: bool) {}
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) mod native {
     use super::Area;

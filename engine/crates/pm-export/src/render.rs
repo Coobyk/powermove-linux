@@ -1579,7 +1579,7 @@ impl Progress {
 enum Rendered {
     Frame(u64, Vec<f32>, Chroma),
     Encoded(u64, crate::convert::EncoderInput, Option<Arc<PreviewFrame>>),
-    #[cfg(all(feature = "engine", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     Surface(
         u64,
         crate::mac::pixbuf::PixelBuffer,
@@ -1729,7 +1729,7 @@ where
     // passes. Every other sink (the software H.264 encoder, memory) and a
     // failed probe convert on the CPU, as does the retry after a failed
     // canary (`with_encoder_retry`).
-    #[cfg(all(feature = "engine", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     let gpu = (crate::gpu_convert::GpuConvertJob::supported(spec_format)
         && frame_post.is_none()
         && !request.depth_id
@@ -1750,9 +1750,9 @@ where
         )
         .then_some((conv, pool))
     });
-    #[cfg(all(feature = "engine", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     let gpu_eligible = gpu.is_some();
-    #[cfg(not(all(feature = "engine", target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     let gpu_eligible = false;
     let mixer = audio.map(|a| {
         let first = pm_audio::offline::sample_of_ticks(timeline.tick(0).get(), a.sample_rate);
@@ -1891,7 +1891,7 @@ where
                         video_ns += started.map_or(0, |t| t.elapsed().as_nanos());
                         (n, preview)
                     }
-                    #[cfg(all(feature = "engine", target_os = "macos"))]
+                    #[cfg(target_os = "macos")]
                     Rendered::Surface(n, buffer, light, preview) => {
                         debug_assert_eq!(n, expected);
                         let started = profiling.then(Instant::now);
@@ -1997,7 +1997,7 @@ where
             && !request.depth_id
             && job.settings.delivery.compat.is_empty();
 
-        #[cfg(all(feature = "engine", target_os = "macos"))]
+        #[cfg(target_os = "macos")]
         if let Some((mut gpu_conv, iosurface_pool)) = gpu {
             let target_fmt = renderer.device_target_format(&document, &request);
             let target_size = request.target_size();
@@ -2885,7 +2885,7 @@ pub fn sink_for_with_pacing(
     _pacing: EncoderPacing,
 ) -> Result<crate::OutputSink, JobError> {
     let mut sink = crate::OutputSink::new(&plan.spec)?;
-    #[cfg(all(feature = "engine", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     if _pacing == EncoderPacing::Backpressure
         && let crate::OutputSink::VideoToolbox(vt) = &mut sink
     {

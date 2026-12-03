@@ -16,6 +16,7 @@ pub(crate) mod panel_build;
 
 use crate::session::Controller;
 use gpui::{prelude::*, *};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSAccessibility;
 use pm_kernel::{Call, Caller, HistoryCall, Request, WriteBody};
 use pm_shell::native_control::{ControlSpec, Kind, NativeControl};
@@ -1050,6 +1051,7 @@ impl Controller {
         }
     }
     /// Types a number, text or colour for control `index` in a sheet.
+    #[cfg(target_os = "macos")]
     fn generated_edit(
         &mut self,
         panel: String,
@@ -1119,6 +1121,21 @@ impl Controller {
         })
         .detach();
     }
+    /// Linux generated-panel editing is being moved to portable GPUI sheets;
+    /// until that lands the control remains read-only rather than depending on
+    /// an AppKit accessory text field.
+    #[cfg(not(target_os = "macos"))]
+    fn generated_edit(
+        &mut self,
+        panel: String,
+        index: usize,
+        _current: String,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = (panel, index);
+        self.note("Editing generated controls in a sheet is not available on Linux yet.", cx);
+    }
+
 }
 
 fn shown(value: &Value) -> String {
@@ -1909,6 +1926,7 @@ mod panel_build_capture {
 
     #[test]
     #[ignore = "writes PNGs; set PM_PANEL_CAPTURE"]
+    #[cfg(target_os = "macos")]
     fn capture_panel_build_key_frames() {
         let dir = std::env::var("PM_PANEL_CAPTURE").expect("PM_PANEL_CAPTURE");
         std::fs::create_dir_all(&dir).unwrap();
@@ -2138,7 +2156,7 @@ pub(crate) fn agent_slot(
                         v.agent_panel_builds.get_mut(id).unwrap().snapshot = None;
                     }
                     if let Some((source, image)) = image {
-                        let key = (&*image as *const objc2_app_kit::NSImage) as usize;
+                        let key = std::ptr::from_ref(&*image).cast::<()>() as usize;
                         let cached = v.agent_panel_builds.get_mut(id).unwrap();
                         if cached.snapshot_key != Some(key) {
                             cached.snapshot_key = Some(key);

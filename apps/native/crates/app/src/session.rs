@@ -170,8 +170,12 @@ pub(crate) async fn recovery_answer<A>(
         if cancellation.as_mut().poll(cx).is_ready() {
             return std::task::Poll::Ready(Err(()));
         }
-        answer.as_mut().poll(cx).map(|answer| Ok(answer.ok().flatten()))
-    }).await
+        answer
+            .as_mut()
+            .poll(cx)
+            .map(|answer| Ok(answer.ok().flatten()))
+    })
+    .await
 }
 
 #[derive(Clone)]
@@ -349,7 +353,7 @@ pub struct Controller {
     pub popout: Option<crate::viewer2::Popout>,
     /// Studio 3D views beyond the first (3d-studio.md §2).
     pub studio_panes: Vec<crate::studio_panes::Pane>,
-    pub studio_pane_targets: Vec<objc2::rc::Retained<objc2_foundation::NSObject>>,
+    pub studio_pane_targets: Vec<crate::studio_panes::PaneTargetToken>,
     pub studio_pane_sender: Option<async_channel::Sender<(usize, isize)>>,
     pub(crate) studio_pane_scenes: crate::studio_panes::PaneScenes,
     /// The Render Selection waiting to start, by count: asking again
@@ -532,7 +536,11 @@ fn restore_step(now: RestoreNow) -> RestoreStep {
     let open = !now.quitting
         && !now.busy
         && (now.shown || (now.spaced && (now.quiet || now.waited >= RESTORE_POSTPONE)));
-    if open { RestoreStep::Open } else { RestoreStep::Wait }
+    if open {
+        RestoreStep::Open
+    } else {
+        RestoreStep::Wait
+    }
 }
 
 /// Why a project opened as a copy, in user language (never the enum name):
@@ -834,9 +842,21 @@ impl pm_shell::integration::Integration for Bridge {
         );
         // Titles are profile registry metadata, available even while this
         // recovered window's own callbacks and panel runtime are loading.
-        for entry in v.kernel.state().registries.get("panels").into_iter().flatten().rev() {
+        for entry in v
+            .kernel
+            .state()
+            .registries
+            .get("panels")
+            .into_iter()
+            .flatten()
+            .rev()
+        {
             if !panels.iter().any(|(id, _)| id == &entry.id) {
-                if let Some(title) = entry.definition.get("title").and_then(pm_model::Value::as_str) {
+                if let Some(title) = entry
+                    .definition
+                    .get("title")
+                    .and_then(pm_model::Value::as_str)
+                {
                     panels.push((entry.id.clone(), title.to_owned()));
                 }
             }
@@ -864,7 +884,10 @@ impl pm_shell::integration::Integration for Bridge {
     }
     fn panels_loading(&self, cx: &App) -> bool {
         let v = self.0.read(cx);
-        v.extensions.host.as_ref().is_some_and(|host| !host.publication().settled)
+        v.extensions
+            .host
+            .as_ref()
+            .is_some_and(|host| !host.publication().settled)
     }
     fn remembered_panel_titles(&self, cx: &App) -> Vec<(String, String)> {
         crate::extensions::remembered_titles(&self.0.read(cx).profile)
@@ -924,7 +947,8 @@ impl pm_shell::integration::Integration for Bridge {
                 v.builtins.agent_shown = agent_shown;
                 cx.spawn(async move |this, cx| {
                     let _ = this.update(cx, |v, cx| v.update_builtins(cx));
-                }).detach();
+                })
+                .detach();
             }
             v.sync_agent_button(cx);
             let mut effective: Vec<String> = shown.iter().map(|id| (*id).to_owned()).collect();
@@ -998,7 +1022,8 @@ impl pm_shell::integration::Integration for Bridge {
         self.0.read(cx).extensions_listen()
     }
     fn surface_context_menu(&self, location: &'static str, at: (f32, f32), cx: &mut App) {
-        self.0.update(cx, |v, cx| v.open_surface_context_menu(location, at, cx));
+        self.0
+            .update(cx, |v, cx| v.open_surface_context_menu(location, at, cx));
     }
     fn extension_slot(
         &self,
@@ -1204,7 +1229,10 @@ mod first_save_tests {
     #[test]
     fn a_save_to_a_chosen_place_says_where() {
         let note = super::saved_where(std::path::Path::new("/Users/someone/Movies/Paper.pmv"));
-        assert_eq!(note, "Saved “Paper.pmv” in Movies. File ▸ Show in Finder shows it.");
+        assert_eq!(
+            note,
+            "Saved “Paper.pmv” in Movies. File ▸ Show in Finder shows it."
+        );
     }
 }
 /// A background project has a question: the editor in front says so once.
@@ -1225,7 +1253,10 @@ fn waiting_note(name: &str) -> String {
 /// `Closed { id: 3 }` print.
 fn raw_error(text: &str) -> bool {
     let text = text.trim();
-    let name: String = text.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    let name: String = text
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
     let rest = &text[name.len()..];
     name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
         && !name.contains(' ')
@@ -1289,7 +1320,12 @@ mod raw_error_tests {
     }
     #[test]
     fn a_program_error_value_never_reads_as_status() {
-        for raw in [r#"Storage("Kernel state changed")"#, "GestureActive()", "Closed { id: 3 }", r#"Kernel("x")"#] {
+        for raw in [
+            r#"Storage("Kernel state changed")"#,
+            "GestureActive()",
+            "Closed { id: 3 }",
+            r#"Kernel("x")"#,
+        ] {
             assert!(super::raw_error(raw), "{raw}");
         }
         for plain in [
@@ -1364,9 +1400,10 @@ impl Controller {
             }
         }
         if unique.is_empty() {
-            self.action_toast = Some(cx.new(|cx| {
-                crate::action_toast::ToastView::notice(Some("lock.fill"), message, cx)
-            }));
+            self.action_toast =
+                Some(cx.new(|cx| {
+                    crate::action_toast::ToastView::notice(Some("lock.fill"), message, cx)
+                }));
         } else {
             let label = if unique.len() > 1 {
                 "Unlock All"
@@ -1443,7 +1480,10 @@ impl Controller {
                 layer.name.to_string_lossy(),
                 group.name.to_string_lossy()
             ),
-            (Some(layer), _) => format!("“{}” is locked — can't {action}", layer.name.to_string_lossy()),
+            (Some(layer), _) => format!(
+                "“{}” is locked — can't {action}",
+                layer.name.to_string_lossy()
+            ),
             _ => format!("That layer is locked — can't {action}"),
         };
         self.show_locked_toast(
@@ -1485,7 +1525,12 @@ impl Controller {
         if let Some(note) = &self.closing_note {
             return note.clone();
         }
-        if let Some(progress) = self.builtins.export_job.as_ref().and_then(|run| run.status()) {
+        if let Some(progress) = self
+            .builtins
+            .export_job
+            .as_ref()
+            .and_then(|run| run.status())
+        {
             return progress;
         }
         let preview_pause = self
@@ -1650,13 +1695,16 @@ impl Controller {
             }
         })
         .detach();
-        let layer = host.borrow().viewer_layer();
-        pm_engine_service::layers::configure_layer(
-            objc2::MainThreadMarker::new().unwrap(),
-            &layer,
-            &engine.metal_device(),
-        )
-        .expect("viewer layer");
+        #[cfg(target_os = "macos")]
+        {
+            let layer = host.borrow().viewer_layer();
+            pm_engine_service::layers::configure_layer(
+                objc2::MainThreadMarker::new().unwrap(),
+                &layer,
+                &engine.metal_device(),
+            )
+            .expect("viewer layer");
+        }
         host.borrow().set_viewer_label("Composition viewer");
         let mut builtins = crate::builtins::Host::default();
         builtins.export_tasks = crate::export_coordinator::tasks();
@@ -1847,9 +1895,12 @@ impl Controller {
                 });
                 let Ok(current) = current else { break };
                 sequence = Some(current);
-                cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
             }
-        }).detach();
+        })
+        .detach();
         self.load_recent(cx);
         match opening {
             Some(pending) => self.apply_pending(pending, cx),
@@ -2347,10 +2398,11 @@ impl Controller {
                 viewer_changed = true;
             }
         }
-        let focus_group = if document_changed || previous.as_ref().is_some_and(|old| {
-            pm_panel_timeline::focused_group_from_ui(&old.ui_state)
-                != pm_panel_timeline::focused_group_from_ui(&p.ui_state)
-        }) {
+        let focus_group = if document_changed
+            || previous.as_ref().is_some_and(|old| {
+                pm_panel_timeline::focused_group_from_ui(&old.ui_state)
+                    != pm_panel_timeline::focused_group_from_ui(&p.ui_state)
+            }) {
             crate::gizmo::focused_group(&p)
         } else {
             self.focus_group.clone()
@@ -2455,7 +2507,9 @@ impl Controller {
         if timeline_changed && let Some(timeline) = &self.builtins.timeline {
             timeline.update(cx, |t, cx| t.published(cx));
         }
-        if (gizmos_changed || viewer_changed) && let Some(gizmos) = &self.builtins.gizmos {
+        if (gizmos_changed || viewer_changed)
+            && let Some(gizmos) = &self.builtins.gizmos
+        {
             gizmos.update(cx, |g, cx| g.refresh(cx));
         }
         if !view_only {
@@ -2528,7 +2582,7 @@ impl Controller {
     /// open then is one its owner left open; the kernel decides that when
     /// the call runs (and waits for an agent's edit that is applying).
     pub fn not_editing(&self, cx: &App) -> bool {
-        objc2_app_kit::NSEvent::pressedMouseButtons() == 0
+        !pm_shell::left_button_held()
             && !self
                 .builtins
                 .gizmos
@@ -2674,12 +2728,14 @@ impl Controller {
             .map(|t| t.read(cx).copied_keys())
             .unwrap_or_default();
         let (clipboard, text, cut_layers) = if keys.is_empty() {
-            let Some((copied, ids)) = layer_commands::copy_layers(
-                &published, pressed, cut, &self.media.originals,
-            ) else {
+            let Some((copied, ids)) =
+                layer_commands::copy_layers(&published, pressed, cut, &self.media.originals)
+            else {
                 return false;
             };
-            let text = copied.layers.iter()
+            let text = copied
+                .layers
+                .iter()
                 .filter_map(|layer| layer.get("name").and_then(pm_model::Value::as_str))
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -2688,19 +2744,28 @@ impl Controller {
             if cut && self.disabled.contains("cutLayers") {
                 return false;
             }
-            (Clipboard::Keys(keys), "Powermove keyframes".to_owned(), None)
+            (
+                Clipboard::Keys(keys),
+                "Powermove keyframes".to_owned(),
+                None,
+            )
         };
         layer_commands::set_clipboard(clipboard);
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         if cut {
             if let Some(layer_ids) = cut_layers {
                 let time = self.time();
-                self.run_layer_plan(layer_commands::Plan {
-                    label: "Cut".into(),
-                    commands: vec![pm_kernel::LayerCommand::DeleteAt { layer_ids, time }.into()],
-                    select: Some(Vec::new()),
-                    count_keys: None,
-                }, cx);
+                self.run_layer_plan(
+                    layer_commands::Plan {
+                        label: "Cut".into(),
+                        commands: vec![
+                            pm_kernel::LayerCommand::DeleteAt { layer_ids, time }.into(),
+                        ],
+                        select: Some(Vec::new()),
+                        count_keys: None,
+                    },
+                    cx,
+                );
             } else if let Some(timeline) = self.builtins.timeline.clone() {
                 let time = self.time();
                 timeline.update(cx, |t, cx| t.command("delete", time, None, false, cx));
@@ -2776,7 +2841,14 @@ impl Controller {
             return;
         };
         let still = self.pro_media.preferences().still();
-        match pm_builtins::media_import::place_items(published, assets, comps, self.time(), None, still) {
+        match pm_builtins::media_import::place_items(
+            published,
+            assets,
+            comps,
+            self.time(),
+            None,
+            still,
+        ) {
             Ok((layers, commands)) if !commands.is_empty() => self.run_layer_plan(
                 crate::layer_commands::Plan {
                     label: "Add to Timeline".into(),
@@ -2878,7 +2950,14 @@ impl Controller {
                         return;
                     }
                     v.call(Call::OpenComposition { comp_id, document }, cx);
-                    v.call(SelectionCall::Layers { ids: layers, add: false }.into(), cx);
+                    v.call(
+                        SelectionCall::Layers {
+                            ids: layers,
+                            add: false,
+                        }
+                        .into(),
+                        cx,
+                    );
                 }
                 Some(Err(e)) => {
                     v.message = format!("{e:?}");
@@ -2985,11 +3064,18 @@ impl Controller {
                 pm_engine_service::trace::now()
             };
         }
-        objc2::MainThreadMarker::new()
-            .and_then(|main| objc2_app_kit::NSApplication::sharedApplication(main).currentEvent())
-            .map(|e| e.timestamp())
-            .filter(|t| t.is_finite() && *t > 0.)
-            .unwrap_or_else(pm_engine_service::trace::now)
+        #[cfg(target_os = "macos")]
+        {
+            return objc2::MainThreadMarker::new()
+                .and_then(|main| {
+                    objc2_app_kit::NSApplication::sharedApplication(main).currentEvent()
+                })
+                .map(|e| e.timestamp())
+                .filter(|t| t.is_finite() && *t > 0.)
+                .unwrap_or_else(pm_engine_service::trace::now);
+        }
+        #[cfg(not(target_os = "macos"))]
+        pm_engine_service::trace::now()
     }
     pub fn seek(&mut self, seconds: f64) {
         self.seek_at(seconds, Self::event_time());
@@ -3094,7 +3180,15 @@ impl Controller {
         crate::telemetry::note_source(&mut self.telemetry_open, &source);
         let received = match &source {
             SessionSource::File(path) => {
-                gpui_macos::ReceivedDrop::for_paths(std::slice::from_ref(path))
+                #[cfg(target_os = "macos")]
+                {
+                    gpui_macos::ReceivedDrop::for_paths(std::slice::from_ref(path))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = path;
+                    None
+                }
             }
             _ => None,
         };
@@ -3321,7 +3415,7 @@ impl Controller {
         saved: bool,
         created: bool,
         pending: impl std::future::Future<Output = Option<Result<ShellReply, KernelFailure>>> + 'static,
-        received: Option<gpui_macos::ReceivedDrop>,
+        received: Option<crate::platform::ReceivedDrop>,
         cx: &mut Context<Self>,
     ) {
         // Only a window without a project opens one (`open_named`,
@@ -3381,20 +3475,36 @@ impl Controller {
                         v.recovery_pending = true;
                         v.recovery_cancel = Some(cancel);
                         let kind = match reply {
-                            ShellReply::RecoveryRequired { recovery: RecoveryResult::Recovered { .. }, .. } => "recover",
-                            ShellReply::RecoveryRequired { recovery: RecoveryResult::OfferCopy { .. }, .. } => "offer_copy",
-                            ShellReply::RecoveryRequired { recovery: RecoveryResult::Unrecoverable { .. }, .. } => "unrecoverable",
-                            ShellReply::RecoveryRequired { recovery: RecoveryResult::FromOtherFile { .. }, .. } => "other_file",
+                            ShellReply::RecoveryRequired {
+                                recovery: RecoveryResult::Recovered { .. },
+                                ..
+                            } => "recover",
+                            ShellReply::RecoveryRequired {
+                                recovery: RecoveryResult::OfferCopy { .. },
+                                ..
+                            } => "offer_copy",
+                            ShellReply::RecoveryRequired {
+                                recovery: RecoveryResult::Unrecoverable { .. },
+                                ..
+                            } => "unrecoverable",
+                            ShellReply::RecoveryRequired {
+                                recovery: RecoveryResult::FromOtherFile { .. },
+                                ..
+                            } => "other_file",
                             _ => "none",
                         };
-                        v.open_timer.mark("recovery_question", serde_json::json!({"kind":kind}));
+                        v.open_timer
+                            .mark("recovery_question", serde_json::json!({"kind":kind}));
                         v.mcp.awaiting_recovery(Some(name.clone()));
                         // Mark the project while its question waits for the front.
                         let hidden = !v.host.borrow().window.isKeyWindow();
                         if hidden {
                             v.host.borrow().set_attention(true);
                         }
-                        let answer = recovery.alert.clone().background_sheet(&v.host.borrow().window, cx);
+                        let answer = recovery
+                            .alert
+                            .clone()
+                            .background_sheet(&v.host.borrow().window, cx);
                         (answer, hidden)
                     });
                     // ... and the window in front says so, once.
@@ -3409,14 +3519,22 @@ impl Controller {
                                 cancelled = true;
                                 // Await acknowledgement before releasing the fence:
                                 // no prepared file lock can outlive this open.
-                                let _ = kernel.shell(ShellCall::CancelRecovery { ticket: ticket.clone() }).await;
+                                let _ = kernel
+                                    .shell(ShellCall::CancelRecovery {
+                                        ticket: ticket.clone(),
+                                    })
+                                    .await;
                                 None
                             }
                         },
                         Err(_) => {
-                            let _ = kernel.shell(ShellCall::CancelRecovery { ticket: ticket.clone() }).await;
+                            let _ = kernel
+                                .shell(ShellCall::CancelRecovery {
+                                    ticket: ticket.clone(),
+                                })
+                                .await;
                             None
-                        },
+                        }
                     };
                     let _ = this.update(cx, |v, _| {
                         v.mcp.awaiting_recovery(None);
@@ -3758,7 +3876,11 @@ impl Controller {
                     .iter()
                     .find_map(|(why, path)| path.clone().filter(|_| why != "trashed"))
                     .or(v.path.clone());
-                Some((alert.background_sheet(&v.host.borrow().window, cx), reveal, told))
+                Some((
+                    alert.background_sheet(&v.host.borrow().window, cx),
+                    reveal,
+                    told,
+                ))
             }) else {
                 return;
             };
@@ -3830,7 +3952,10 @@ impl Controller {
             return;
         };
         if key == self.window_key {
-            gpui_macos::child_window::raise_if_active(&self.host.borrow().window);
+            {
+                #[cfg(target_os = "macos")]
+                gpui_macos::child_window::raise_if_active(&self.host.borrow().window);
+            }
             return;
         }
         // Only while the app is active, as for this window: activating the
@@ -3838,7 +3963,10 @@ impl Controller {
         // launch restoring its windows that is also handed one of their
         // files, an agent's open) in front of the one the person is using.
         if let Some(editor) = crate::entry::editor(key, cx) {
-            gpui_macos::child_window::raise_if_active(&editor.read(cx).host.borrow().window);
+            {
+                #[cfg(target_os = "macos")]
+                gpui_macos::child_window::raise_if_active(&editor.read(cx).host.borrow().window);
+            }
         }
     }
     /// An internal error stopped this window's project: the kernel takes no
@@ -4400,8 +4528,8 @@ impl Controller {
                 // P-LAUNCH-TRACE: Home's list is its content.
                 static FIRST: std::sync::Once = std::sync::Once::new();
                 FIRST.call_once(|| {
-                    gpui_macos::launch::mark("recent");
-                    gpui_macos::launch::arm_present("recent");
+                    mark_launch("recent");
+                    arm_present("recent");
                 });
             }
         })
@@ -4805,12 +4933,9 @@ impl Controller {
                 })
                 .await;
             let rx = this
-                .update(cx, |v, _| platform::paths_named_in(
-                    &v.host.borrow().window,
-                    true,
-                    &name,
-                    Some(&folder),
-                ))
+                .update(cx, |v, _| {
+                    platform::paths_named_in(&v.host.borrow().window, true, &name, Some(&folder))
+                })
                 .ok();
             let Some(rx) = rx else {
                 let _ = this.update(cx, |v, cx| {
@@ -4899,9 +5024,13 @@ impl Controller {
                 .is_some_and(|view| view.update(cx, |v, cx| v.cite_selection(window, cx)));
         }
         if matches!(cmd.name.as_str(), "copyLayers" | "contextCopy") && cmd.args.is_empty() {
-            if self.builtins.views.get("agent").cloned().is_some_and(|view| {
-                view.update(cx, |v, cx| v.copy_selection(window, cx))
-            }) {
+            if self
+                .builtins
+                .views
+                .get("agent")
+                .cloned()
+                .is_some_and(|view| view.update(cx, |v, cx| v.copy_selection(window, cx)))
+            {
                 return true;
             }
         }
@@ -4942,11 +5071,19 @@ impl Controller {
             self.dismiss_part_picker(id, cx);
             return true;
         }
-        if let Some(id) = cmd.name.strip_prefix("dismissAgentPicker:").and_then(|id| id.parse().ok()) {
+        if let Some(id) = cmd
+            .name
+            .strip_prefix("dismissAgentPicker:")
+            .and_then(|id| id.parse().ok())
+        {
             self.dismiss_agent_picker(id);
             return true;
         }
-        if let Some(id) = cmd.name.strip_prefix("dismissFontPicker:").and_then(|id| id.parse().ok()) {
+        if let Some(id) = cmd
+            .name
+            .strip_prefix("dismissFontPicker:")
+            .and_then(|id| id.parse().ok())
+        {
             self.dismiss_font_picker(id);
             return true;
         }
@@ -4996,8 +5133,17 @@ impl Controller {
             }
             return true;
         }
-        if matches!(cmd.name.as_str(), "vector.seek" | "vector.panelKeyPath" | "vector.addAnimator" | "vector.morphMenu") {
-            return self.panel_vector_command(&cmd.name, &cmd.args, cmd.token.is_some(), window, cx);
+        if matches!(
+            cmd.name.as_str(),
+            "vector.seek" | "vector.panelKeyPath" | "vector.addAnimator" | "vector.morphMenu"
+        ) {
+            return self.panel_vector_command(
+                &cmd.name,
+                &cmd.args,
+                cmd.token.is_some(),
+                window,
+                cx,
+            );
         }
         match cmd.name.as_str() {
             "timeline.parentMenu" => {
@@ -5013,7 +5159,12 @@ impl Controller {
                 let Some(published) = self.published.as_ref() else {
                     return false;
                 };
-                let rows = crate::layer_commands::layer_menu(published, id, self.time(), crate::layer_commands::can_paste());
+                let rows = crate::layer_commands::layer_menu(
+                    published,
+                    id,
+                    self.time(),
+                    crate::layer_commands::can_paste(),
+                );
                 let items = rows
                     .iter()
                     .find(|row| row["label"] == "Parent")
@@ -5083,7 +5234,10 @@ impl Controller {
             return true;
         }
         if let Some(id) = cmd.name.strip_prefix("cutBefore:") {
-            self.cut_action(&serde_json::json!({"type":"cutPlay","side":"before","id":id}), cx);
+            self.cut_action(
+                &serde_json::json!({"type":"cutPlay","side":"before","id":id}),
+                cx,
+            );
             return true;
         }
         if let Some(id) = cmd.name.strip_prefix("takeRestore:") {
@@ -5165,11 +5319,22 @@ impl Controller {
             }
             return true;
         }
-        let point_editing = matches!(self.tool.as_str(), "toolEditPoints" | "toolBend" | "toolCut");
+        let point_editing = matches!(
+            self.tool.as_str(),
+            "toolEditPoints" | "toolBend" | "toolCut"
+        );
         let canvas = self.host.borrow().composition_canvas_focused();
-        if !self.home_visible && let Some(gizmo) = self.builtins.gizmos.clone() {
+        if !self.home_visible
+            && let Some(gizmo) = self.builtins.gizmos.clone()
+        {
             use crate::gizmo::PointKey;
-            let step = || cmd.args.first().and_then(serde_json::Value::as_i64).unwrap_or(1).signum();
+            let step = || {
+                cmd.args
+                    .first()
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(1)
+                    .signum()
+            };
             let action = match cmd.name.as_str() {
                 "vector.stepPoint" if point_editing && canvas => Some(PointKey::Step(step())),
                 "vector.keyPath" if point_editing && canvas => Some(PointKey::Key),
@@ -5177,10 +5342,19 @@ impl Controller {
                 "vector.ghosts" if point_editing && canvas => Some(PointKey::Ghosts),
                 "selectAll" | "contextSelectAll" if point_editing && canvas => Some(PointKey::All),
                 "delete" if point_editing && canvas => Some(PointKey::Delete),
-                "nudgeSelection" if point_editing && canvas => Some(PointKey::Nudge(
-                    [0, 1].map(|i| cmd.args.get(i).and_then(serde_json::Value::as_f64).unwrap_or_default())
-                )),
-                "undo" | "contextUndo" if self.tool == "toolPen" && gizmo.read(cx).pen_drawing() => Some(PointKey::Undo),
+                "nudgeSelection" if point_editing && canvas => {
+                    Some(PointKey::Nudge([0, 1].map(|i| {
+                        cmd.args
+                            .get(i)
+                            .and_then(serde_json::Value::as_f64)
+                            .unwrap_or_default()
+                    })))
+                }
+                "undo" | "contextUndo"
+                    if self.tool == "toolPen" && gizmo.read(cx).pen_drawing() =>
+                {
+                    Some(PointKey::Undo)
+                }
                 _ => None,
             };
             if let Some(action) = action {
@@ -5188,8 +5362,7 @@ impl Controller {
                 return true;
             }
             match cmd.name.as_str() {
-                "vector.canvasMorphMenu" if canvas && gizmo.read(cx).has_path_key_selected() =>
-                {
+                "vector.canvasMorphMenu" if canvas && gizmo.read(cx).has_path_key_selected() => {
                     self.host.borrow().send_command("vector.morphMenu", vec![]);
                     return true;
                 }
@@ -5206,10 +5379,17 @@ impl Controller {
                         return true;
                     }
                     if self.published.as_ref().is_some_and(|published| {
-                        let [id] = published.selection.layers() else { return false };
+                        let [id] = published.selection.layers() else {
+                            return false;
+                        };
                         published.snapshot.root().is_some_and(|root| {
-                            pm_kernel::model::list_layers(root, None).iter().any(|layer|
-                                layer.id == *id && layer.kind == "shape" && !layer.effectively_locked)
+                            pm_kernel::model::list_layers(root, None)
+                                .iter()
+                                .any(|layer| {
+                                    layer.id == *id
+                                        && layer.kind == "shape"
+                                        && !layer.effectively_locked
+                                })
                         })
                     }) {
                         if let Some(path) = cmd.args.first().and_then(serde_json::Value::as_str) {
@@ -5224,9 +5404,11 @@ impl Controller {
                     return true;
                 }
                 "vector.escape" if point_editing => {
-                    cx.defer(move |cx| gizmo.update(cx, |g, cx| {
-                        g.cancel(cx);
-                    }));
+                    cx.defer(move |cx| {
+                        gizmo.update(cx, |g, cx| {
+                            g.cancel(cx);
+                        })
+                    });
                     self.host.borrow().send_command("toolSelect", vec![]);
                     return true;
                 }
@@ -5373,7 +5555,11 @@ impl Controller {
         match crate::layer_commands::route(&cmd.name, &cmd.args) {
             Some(Route::Plan(name)) => return self.run_plan(name, &cmd.args, cx),
             Some(Route::Copy { cut }) => {
-                return self.copy_selection(cut, cmd.args.first().and_then(serde_json::Value::as_str), cx);
+                return self.copy_selection(
+                    cut,
+                    cmd.args.first().and_then(serde_json::Value::as_str),
+                    cx,
+                );
             }
             Some(Route::Paste) => return self.paste_clipboard(cx),
             Some(Route::Timeline { frames, shift }) => {
@@ -5531,7 +5717,7 @@ impl Controller {
             // Home, keep the editor open.
             "closeProject" => {
                 if self.session.is_some() {
-                    gpui_macos::feel::note_now("tab.close");
+                    note_feel("tab.close");
                     self.request_close(crate::lifecycle::Intent::Project, cx);
                 }
             }
@@ -5547,16 +5733,16 @@ impl Controller {
                     }
                 }
                 CloseTab::Project => {
-                    gpui_macos::feel::note_now("tab.close");
+                    note_feel("tab.close");
                     self.request_close(crate::lifecycle::Intent::Project, cx)
                 }
                 CloseTab::Window => {
-                    gpui_macos::feel::note_now("tab.close");
+                    note_feel("tab.close");
                     self.request_close(crate::lifecycle::Intent::Window, cx)
                 }
             },
             "closeWindow" => {
-                gpui_macos::feel::note_now("tab.close");
+                note_feel("tab.close");
                 self.request_close(crate::lifecycle::Intent::Window, cx)
             }
             // The project name's menu.
@@ -5689,11 +5875,16 @@ impl Controller {
                     return false;
                 };
                 let time = self.time();
+                #[cfg(target_os = "macos")]
+                let mtm =
+                    objc2::MainThreadMarker::new().expect("menu commands run on the main thread");
+                #[cfg(not(target_os = "macos"))]
+                let mtm = ();
                 let sheet = crate::dialogs::appkit::precompose_sheet(
                     &self.host.borrow().window,
                     &draft,
                     &pm_shell::tokens(),
-                    objc2::MainThreadMarker::new().expect("menu commands run on the main thread"),
+                    mtm,
                 );
                 cx.spawn(async move |this, cx| {
                     let answer = sheet.result.recv().await;
@@ -6650,17 +6841,33 @@ mod restore_tests {
     #[test]
     fn a_deferred_tab_opens_when_quiet_or_after_its_postponement() {
         assert_eq!(restore_step(now()), RestoreStep::Wait);
-        assert_eq!(restore_step(RestoreNow { quiet: true, ..now() }), RestoreStep::Open);
-        let late = RestoreNow { waited: RESTORE_POSTPONE, ..now() };
+        assert_eq!(
+            restore_step(RestoreNow {
+                quiet: true,
+                ..now()
+            }),
+            RestoreStep::Open
+        );
+        let late = RestoreNow {
+            waited: RESTORE_POSTPONE,
+            ..now()
+        };
         assert_eq!(restore_step(late), RestoreStep::Open, "quiet never came");
         assert_eq!(
-            restore_step(RestoreNow { spaced: false, ..late }),
+            restore_step(RestoreNow {
+                spaced: false,
+                ..late
+            }),
             RestoreStep::Wait,
             "inside another's spacing"
         );
         // Selected, it opens at once, quiet or not, spaced or not.
         assert_eq!(
-            restore_step(RestoreNow { shown: true, spaced: false, ..now() }),
+            restore_step(RestoreNow {
+                shown: true,
+                spaced: false,
+                ..now()
+            }),
             RestoreStep::Open
         );
     }
@@ -6669,16 +6876,38 @@ mod restore_tests {
     /// another open) defers them until it is answered (PM-453 review).
     #[test]
     fn a_quit_or_a_recover_question_holds_deferred_opens() {
-        let ready = RestoreNow { quiet: true, waited: RESTORE_POSTPONE, ..now() };
+        let ready = RestoreNow {
+            quiet: true,
+            waited: RESTORE_POSTPONE,
+            ..now()
+        };
         for held in [
-            RestoreNow { quitting: true, ..ready },
-            RestoreNow { quitting: true, shown: true, ..ready },
-            RestoreNow { busy: true, ..ready },
-            RestoreNow { busy: true, shown: true, ..ready },
+            RestoreNow {
+                quitting: true,
+                ..ready
+            },
+            RestoreNow {
+                quitting: true,
+                shown: true,
+                ..ready
+            },
+            RestoreNow {
+                busy: true,
+                ..ready
+            },
+            RestoreNow {
+                busy: true,
+                shown: true,
+                ..ready
+            },
         ] {
             assert_eq!(restore_step(held), RestoreStep::Wait);
         }
-        assert_eq!(restore_step(ready), RestoreStep::Open, "the quit was cancelled");
+        assert_eq!(
+            restore_step(ready),
+            RestoreStep::Open,
+            "the quit was cancelled"
+        );
     }
 }
 
@@ -6717,7 +6946,11 @@ fn delete_media_question(name: Option<&str>, count: usize, references: usize) ->
             format!("Delete “{name}”?"),
             format!(
                 "This also removes {references} {} this media. You can undo this.",
-                if references == 1 { "layer that uses" } else { "layers that use" }
+                if references == 1 {
+                    "layer that uses"
+                } else {
+                    "layers that use"
+                }
             ),
         ),
         None => (
@@ -6758,7 +6991,10 @@ mod delete_media_question_tests {
             super::delete_media_question(Some("Sky.png"), 1, 3).1,
             "This also removes 3 layers that use this media. You can undo this."
         );
-        assert_eq!(super::delete_media_question(None, 4, 2).0, "Delete 4 media files?");
+        assert_eq!(
+            super::delete_media_question(None, 4, 2).0,
+            "Delete 4 media files?"
+        );
     }
 }
 

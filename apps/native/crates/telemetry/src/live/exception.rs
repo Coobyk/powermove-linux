@@ -80,8 +80,8 @@ pub fn hang_trace(
                 saw_ours = true;
                 let function = f.function.as_deref().and_then(symbol);
                 let in_app = function.as_deref().is_none_or(is_in_app_symbol);
-                let label = function
-                    .unwrap_or_else(|| format!("powermove+{:#x}", f.addr - image.base));
+                let label =
+                    function.unwrap_or_else(|| format!("powermove+{:#x}", f.addr - image.base));
                 if any_app_location.is_none() {
                     any_app_location = Some(label.clone());
                 }
@@ -93,9 +93,7 @@ pub fn hang_trace(
                 }
             }
             None => {
-                if stack.len() < MAX_HANG_FRAMES
-                    && stack.last().is_none_or(|last| last != OTHER)
-                {
+                if stack.len() < MAX_HANG_FRAMES && stack.last().is_none_or(|last| last != OTHER) {
                     stack.push(OTHER.to_owned());
                 }
             }
@@ -166,15 +164,19 @@ pub fn properties(kind: Kind<'_>, frames: &[Frame], main: Option<&Image>) -> Map
     );
     props.insert("$exception_level".into(), "fatal".into());
     if let Some(image) = main.filter(|m| valid_uuid(&m.uuid)) {
+        #[cfg(target_os = "macos")]
+        let (kind, arch) = ("macho", "arm64");
+        #[cfg(not(target_os = "macos"))]
+        let (kind, arch) = ("elf", std::env::consts::ARCH);
         props.insert(
             "$debug_images".into(),
             json!([{
-                "type": "macho",
+                "type": kind,
                 "debug_id": image.uuid,
                 "image_addr": format!("{:#x}", image.base),
                 "image_size": image.size,
                 "code_file": "powermove",
-                "arch": "arm64",
+                "arch": arch,
             }]),
         );
     }
@@ -208,20 +210,33 @@ pub fn main_image() -> Option<Image> {
     let exe = std::env::current_exe().ok()?;
     let mut found = None;
     TargetSharedLibrary::each(|lib| {
-        if std::path::Path::new(lib.name()) == exe.as_path()
-            && let Some(SharedLibraryId::Uuid(bytes)) = lib.id()
-        {
-            found = Some(Image {
-                base: lib.actual_load_addr().0 as u64,
-                size: lib.len() as u64,
-                uuid: uuid::Uuid::from_bytes(bytes)
+        if std::path::Path::new(lib.name()) != exe.as_path() {
+            return IterationControl::Continue;
+        }
+        let uuid = match lib.id() {
+            Some(SharedLibraryId::Uuid(bytes)) => uuid::Uuid::from_bytes(bytes)
+                .hyphenated()
+                .to_string()
+                .to_uppercase(),
+            // ELF binaries carry a build ID, not a UUID; its first 16 bytes
+            // stand in as this image's debug id.
+            #[cfg(target_os = "linux")]
+            Some(SharedLibraryId::BuildId(bytes)) if bytes.len() >= 16 => {
+                let mut id = [0u8; 16];
+                id.copy_from_slice(&bytes[..16]);
+                uuid::Uuid::from_bytes(id)
                     .hyphenated()
                     .to_string()
-                    .to_uppercase(),
-            });
-            return IterationControl::Break;
-        }
-        IterationControl::Continue
+                    .to_uppercase()
+            }
+            _ => return IterationControl::Continue,
+        };
+        found = Some(Image {
+            base: lib.actual_load_addr().0 as u64,
+            size: lib.len() as u64,
+            uuid,
+        });
+        IterationControl::Break
     });
     found
 }
@@ -456,7 +471,10 @@ mod tests {
             },
         ];
         let (location, stack, debug_id) = hang_trace(&frames, Some(&img));
-        assert_eq!(location.as_deref(), Some("pm_app::extensions::mount_surfaces"));
+        assert_eq!(
+            location.as_deref(),
+            Some("pm_app::extensions::mount_surfaces")
+        );
         assert_eq!(
             stack.as_deref(),
             Some(

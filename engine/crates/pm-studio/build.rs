@@ -25,9 +25,29 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_OIDN").is_none() {
         return;
     }
-    let dir = std::env::var("OIDN_DIR").unwrap_or_else(|_| "/opt/homebrew/opt/open-image-denoise".into());
-    println!("cargo:rustc-link-search=native={dir}/lib");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let dir = std::env::var("OIDN_DIR").unwrap_or_else(|_| {
+        if target_os == "macos" {
+            "/opt/homebrew/opt/open-image-denoise".into()
+        } else if std::path::Path::new("/usr/local/lib/libOpenImageDenoise.so").is_file()
+            || std::path::Path::new("/usr/local/lib64/libOpenImageDenoise.so").is_file()
+        {
+            "/usr/local".into()
+        } else {
+            "/usr".into()
+        }
+    });
+    let root = std::path::Path::new(&dir);
+    let arch_lib = root.join("lib").join(format!("{}-linux-gnu", std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default()));
+    let libdir = if target_os == "linux" && arch_lib.join("libOpenImageDenoise.so").is_file() {
+        arch_lib
+    } else if target_os == "linux" && root.join("lib64/libOpenImageDenoise.so").is_file() {
+        root.join("lib64")
+    } else {
+        root.join("lib")
+    };
+    println!("cargo:rustc-link-search=native={}", libdir.display());
     println!("cargo:rustc-link-lib=dylib=OpenImageDenoise");
-    // Find the library at run time without DYLD_LIBRARY_PATH.
-    println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}/lib");
+    // Find the library at run time without platform-specific loader environments.
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", libdir.display());
 }

@@ -217,7 +217,11 @@ impl Controller {
                 } else {
                     crate::provider_keys::Kind::Anthropic
                 };
-                let accounts = self.builtins.runtime.as_ref().and_then(|r| r.agent_accounts());
+                let accounts = self
+                    .builtins
+                    .runtime
+                    .as_ref()
+                    .and_then(|r| r.agent_accounts());
                 if let Some(accounts) = accounts {
                     let window = self.account_window(cx);
                     crate::provider_keys::open(kind, window, Some(accounts), cx)
@@ -343,7 +347,7 @@ impl Controller {
     fn account_window(
         &self,
         cx: &mut Context<Self>,
-    ) -> objc2::rc::Retained<objc2_app_kit::NSWindow> {
+    ) -> crate::platform::Retained<crate::platform::NSWindow> {
         self.builtins
             .windows
             .get("settings")
@@ -549,9 +553,11 @@ impl Controller {
             crate::diag::line(serde_json::json!({"last_frame": "loading"}));
             return (Kept::NotYet, None);
         }
-        let (Some(session), Some(published), Some(viewer)) =
-            (self.session.as_ref(), self.published.as_ref(), self.viewer.as_ref())
-        else {
+        let (Some(session), Some(published), Some(viewer)) = (
+            self.session.as_ref(),
+            self.published.as_ref(),
+            self.viewer.as_ref(),
+        ) else {
             return (Kept::Nothing, None);
         };
         // A window not shown keeps its picture as it hides (`follow_shown`)
@@ -575,11 +581,8 @@ impl Controller {
             return (Kept::NotYet, None);
         }
         let time = picture.time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64;
-        let mark = crate::poster::last_frame_mark_for(
-            picture.stamp.revision,
-            time,
-            published.dirty,
-        );
+        let mark =
+            crate::poster::last_frame_mark_for(picture.stamp.revision, time, published.dirty);
         if crate::poster::last_frame_current(&self.profile, &project, &mark) {
             return (Kept::Current, None);
         }
@@ -599,8 +602,10 @@ impl Controller {
             .spawn(async move {
                 let started = std::time::Instant::now();
                 let stored = crate::poster::write_last_frame(&picture, &profile, &project, &mark);
-                crate::diag::line(serde_json::json!({"last_frame": if stored { "stored" } else { "failed" },
-                    "time": time, "ms": started.elapsed().as_secs_f64() * 1000.}));
+                crate::diag::line(
+                    serde_json::json!({"last_frame": if stored { "stored" } else { "failed" },
+                    "time": time, "ms": started.elapsed().as_secs_f64() * 1000.}),
+                );
                 let _ = done.try_send(());
             })
             .detach();
@@ -628,7 +633,10 @@ impl Controller {
             return;
         };
         let now = std::time::Instant::now();
-        if self.last_frame_watch.saw(frame.stamp.revision, frame.time.get(), now) {
+        if self
+            .last_frame_watch
+            .saw(frame.stamp.revision, frame.time.get(), now)
+        {
             self.look_still_after(crate::poster::LAST_FRAME_STILL, cx);
         }
     }
@@ -655,8 +663,10 @@ impl Controller {
         let since = watch.stored.map(|at| now - at);
         let busy = self.playing() || self.settling.is_some() || self.awaiting_extension_effects();
         if busy && crate::diag::enabled() {
-            crate::diag::line(serde_json::json!({"last_frame": "busy", "playing": self.playing(),
-                "settling": self.settling.is_some(), "awaiting": self.awaiting_extension_effects()}));
+            crate::diag::line(
+                serde_json::json!({"last_frame": "busy", "playing": self.playing(),
+                "settling": self.settling.is_some(), "awaiting": self.awaiting_extension_effects()}),
+            );
         }
         match crate::poster::still(held, since, watch.writing, busy) {
             crate::poster::Still::Wait(next) => Some(next),
@@ -739,8 +749,11 @@ impl Controller {
         // Home's own thumbnails: the cache under this profile, and the frame
         // renderer of the project this window has open.
         let factory: Rc<dyn Fn(&str) -> Option<pm_compat_runner::FrameRenderer>> = {
-            let (kernel, profile, overrides) =
-                (self.kernel.clone(), self.profile.clone(), self.job_overrides.clone());
+            let (kernel, profile, overrides) = (
+                self.kernel.clone(),
+                self.profile.clone(),
+                self.job_overrides.clone(),
+            );
             Rc::new(move |project: &str| {
                 crate::mcp_services::frame_renderer(
                     kernel.clone(),
@@ -855,10 +868,9 @@ impl Controller {
                 .await;
             let _ = this.update(cx, |v, cx| {
                 let (title, body) = match result {
-                    Ok(SecretRetryOutcome::Complete) => (
-                        "Sign-Ins Copied",
-                        "Your sign-ins came across.",
-                    ),
+                    Ok(SecretRetryOutcome::Complete) => {
+                        ("Sign-Ins Copied", "Your sign-ins came across.")
+                    }
                     Ok(SecretRetryOutcome::WaitingForElectron) => (
                         "Quit the Original App",
                         "Quit the original app, then try again.",
@@ -874,8 +886,8 @@ impl Controller {
                 };
                 v.message = body.into();
                 let window = v.account_window(cx);
-                let done = Alert::new(title, body, vec![Button::new("OK", ()).default()])
-                    .sheet(&window);
+                let done =
+                    Alert::new(title, body, vec![Button::new("OK", ()).default()]).sheet(&window);
                 drop(done);
                 cx.notify();
             });

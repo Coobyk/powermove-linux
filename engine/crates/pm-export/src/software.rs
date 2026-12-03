@@ -1042,7 +1042,7 @@ mod tests {
             vec![0, 0, 0, 0, 0, 64, 0, 0, 192, 255, 255, 127, 0, 0, 128]
         );
     }
-    #[cfg(all(feature = "engine", target_os = "macos"))]
+    #[cfg(feature = "engine")]
     #[test]
     fn portable_pcm_matches_the_engine_quantizer() {
         for (codec, format) in [

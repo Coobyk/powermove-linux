@@ -4,7 +4,7 @@
 //! filters integer codes as FFmpeg does, so the output must be identical.
 
 use pm_gpu::decode_in::deinterlace::{CodeSpace, Deinterlacer, FieldPass};
-use pm_gpu::decode_in::{DecodeImporter, Normalized, required_features};
+use pm_gpu::decode_in::{DecodeImporter, Normalized};
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::probe::FieldOrder;
 use pm_media::vt::DecodePurpose;
@@ -35,15 +35,8 @@ fn ffmpeg() -> PathBuf {
 }
 
 fn device() -> (wgpu::Device, wgpu::Queue) {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::METAL;
-    let instance = wgpu::Instance::new(desc);
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: required_features(),
-        ..Default::default()
-    }))
-    .unwrap()
+    let gpu = pm_gpu::Gpu::new("pm-gpu deinterlace test").expect("a GPU device");
+    (gpu.device, gpu.queue)
 }
 
 fn read(device: &wgpu::Device, queue: &wgpu::Queue, t: &wgpu::Texture) -> Vec<[f32; 4]> {

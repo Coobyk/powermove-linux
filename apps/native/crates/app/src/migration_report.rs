@@ -44,11 +44,7 @@ pub fn report_text(report: &Report) -> String {
     text
 }
 fn copy_text(text: &str) {
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-    use objc2_foundation::NSString;
-    let board = NSPasteboard::generalPasteboard();
-    board.clearContents();
-    board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+    let _ = crate::platform::text_clipboard()(Some(text));
 }
 impl Render for ReportWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

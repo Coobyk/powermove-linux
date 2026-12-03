@@ -576,6 +576,10 @@ pub enum ScheduleMethod {
     DeviceWorkgroup,
     CustomAudioInterval,
     MachTimeConstraint,
+    /// Linux pthread real-time scheduling (SCHED_FIFO when permitted).
+    PosixRealtime,
+    /// Linux nice-priority fallback when real-time scheduling is denied.
+    NicePriority,
     Unavailable,
 }
 impl ScheduleMethod {
@@ -584,6 +588,8 @@ impl ScheduleMethod {
             Self::DeviceWorkgroup => "device-workgroup",
             Self::CustomAudioInterval => "custom-audio-interval",
             Self::MachTimeConstraint => "mach-time-constraint",
+            Self::PosixRealtime => "posix-realtime",
+            Self::NicePriority => "nice-priority",
             Self::Unavailable => "unavailable",
         }
     }
@@ -639,6 +645,14 @@ struct Inner {
     producer_constraint_ns: u64,
     #[cfg(target_os = "macos")]
     id: u64,
+    #[cfg(target_os = "linux")]
+    period_ns: u64,
+    #[cfg(target_os = "linux")]
+    computation_ns: u64,
+    #[cfg(target_os = "linux")]
+    producer_computation_ns: u64,
+    #[cfg(target_os = "linux")]
+    producer_constraint_ns: u64,
 }
 
 #[cfg(target_os = "macos")]
@@ -723,7 +737,27 @@ impl AudioSchedule {
                 }),
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            let period_ns = (if callback_frames == 0 {
+                512
+            } else {
+                callback_frames
+            } as u64)
+                .saturating_mul(1_000_000_000)
+                / sample_rate.max(1) as u64;
+            let _ = (device_id, custom_requested);
+            Self {
+                inner: Arc::new(Inner {
+                    metrics: Arc::new(MetricCounters::default()),
+                    period_ns,
+                    computation_ns: period_ns.saturating_mul(19) / 20,
+                    producer_computation_ns: period_ns.saturating_mul(4) / 5,
+                    producer_constraint_ns: period_ns.saturating_mul(17) / 20,
+                }),
+            }
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
         {
             let _ = (sample_rate, callback_frames, device_id, custom_requested);
             Self {
@@ -765,7 +799,19 @@ impl AudioSchedule {
                 }),
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                inner: Arc::new(Inner {
+                    metrics: Arc::new(MetricCounters::default()),
+                    period_ns: self.inner.period_ns,
+                    computation_ns: self.inner.computation_ns,
+                    producer_computation_ns: self.inner.producer_computation_ns,
+                    producer_constraint_ns: self.inner.producer_constraint_ns,
+                }),
+            }
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
         {
             Self {
                 inner: Arc::new(Inner {
@@ -797,6 +843,18 @@ impl AudioSchedule {
             // policy ID and reservation ledger on each preparation thread.
             inner.metrics = self.inner.metrics.clone();
         }
+        #[cfg(target_os = "linux")]
+        {
+            let inner = Arc::get_mut(&mut schedule.inner).expect("private preparation policy");
+            inner.period_ns = inner
+                .period_ns
+                .saturating_mul(2)
+                .clamp(10_666_666, 40_000_000);
+            inner.computation_ns = inner.period_ns * 19 / 20;
+            inner.producer_computation_ns = inner.period_ns * 4 / 5;
+            inner.producer_constraint_ns = inner.period_ns * 17 / 20;
+            inner.metrics = self.inner.metrics.clone();
+        }
         schedule
     }
 
@@ -806,7 +864,11 @@ impl AudioSchedule {
         {
             self.inner.period_ns
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.period_ns
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
         {
             0
         }
@@ -919,7 +981,11 @@ impl AudioSchedule {
                 false,
             )
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            linux::enter(self.inner.clone())
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
         {
             AudioScheduleGuard {
                 inner: self.inner.clone(),
@@ -1189,6 +1255,8 @@ pub(crate) fn checkpoint_phase_reserve(label: &'static str, unit_ns: u64) {
 pub(crate) fn checkpoint_dsp_step() {
     #[cfg(target_os = "macos")]
     mac::checkpoint_dsp_step();
+    #[cfg(not(target_os = "macos"))]
+    yield_to_pending_control();
 }
 
 /// True only while this thread holds at least one successful audio schedule
@@ -1198,7 +1266,11 @@ pub(crate) fn has_active_guard() -> bool {
     {
         mac::has_active_guard()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::has_active_guard()
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
     {
         false
     }
@@ -1210,7 +1282,11 @@ pub(crate) fn thread_cpu_ns() -> u64 {
     {
         mac::thread_cpu_ns()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::thread_cpu_ns()
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
     {
         0
     }
@@ -1271,11 +1347,165 @@ pub(crate) fn thread_is_timeshare(thread: libc::pthread_t) -> bool {
     mac::is_timeshare(unsafe { libc::pthread_mach_thread_np(thread) })
 }
 
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{AudioScheduleGuard, Inner, ScheduleMethod, ScheduleStatus};
+    use std::cell::Cell;
+    use std::marker::PhantomData;
+    use std::sync::Arc;
+
+    thread_local! {
+        static ACTIVE_GUARDS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub(super) enum GuardState {
+        Realtime { policy: i32, priority: i32 },
+        Nice { priority: i32 },
+        Unavailable,
+    }
+
+    pub(super) fn enter(inner: Arc<Inner>) -> AudioScheduleGuard {
+        if ACTIVE_GUARDS.with(|count| count.get() != 0) {
+            return AudioScheduleGuard {
+                inner,
+                state: GuardState::Unavailable,
+                status: ScheduleStatus {
+                    method: ScheduleMethod::Unavailable,
+                    workgroup_error: None,
+                    mach_error: Some(libc::EBUSY),
+                    hint_error: None,
+                },
+                _thread: PhantomData,
+            };
+        }
+        let mut param = libc::sched_param { sched_priority: 0 };
+        let mut policy = libc::SCHED_OTHER;
+        // SAFETY: pthread_self and the output parameters are valid for the
+        // calling thread.
+        let query_ok = unsafe {
+            libc::pthread_getschedparam(libc::pthread_self(), &mut policy, &mut param) == 0
+        };
+        let previous_priority = param.sched_priority;
+        if query_ok {
+            let minimum = unsafe { libc::sched_get_priority_min(libc::SCHED_FIFO) };
+            let realtime = libc::sched_param {
+                sched_priority: minimum + 1,
+            };
+            // SAFETY: affects only the calling pthread; the previous policy
+            // is restored by the thread-local guard.
+            let result = unsafe {
+                libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &realtime)
+            };
+            if result == 0 {
+                ACTIVE_GUARDS.with(|count| count.set(count.get() + 1));
+                return AudioScheduleGuard {
+                    inner,
+                    state: GuardState::Realtime {
+                        policy,
+                        priority: previous_priority,
+                    },
+                    status: ScheduleStatus {
+                        method: ScheduleMethod::PosixRealtime,
+                        workgroup_error: None,
+                        mach_error: None,
+                        hint_error: None,
+                    },
+                    _thread: PhantomData,
+                };
+            }
+        }
+
+        // Unprivileged Linux sessions commonly deny SCHED_FIFO. A negative
+        // nice value still requires RLIMIT_NICE/CAP_SYS_NICE, so failure is
+        // observed rather than hidden. PRIO_PROCESS affects the calling task
+        // (thread) on Linux.
+        // SAFETY: priority calls affect only the calling thread on Linux.
+        let (valid, previous_nice) = unsafe {
+            *libc::__errno_location() = 0;
+            let priority = libc::getpriority(libc::PRIO_PROCESS, 0);
+            (*libc::__errno_location() == 0, priority)
+        };
+        // SAFETY: as above; restoration uses the readback value.
+        let nice_ok = valid && unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -5) } == 0;
+        if nice_ok {
+            ACTIVE_GUARDS.with(|count| count.set(count.get() + 1));
+            return AudioScheduleGuard {
+                inner,
+                state: GuardState::Nice {
+                    priority: previous_nice,
+                },
+                status: ScheduleStatus {
+                    method: ScheduleMethod::NicePriority,
+                    workgroup_error: None,
+                    mach_error: None,
+                    hint_error: None,
+                },
+                _thread: PhantomData,
+            };
+        }
+        AudioScheduleGuard {
+            inner,
+            state: GuardState::Unavailable,
+            status: ScheduleStatus {
+                method: ScheduleMethod::Unavailable,
+                workgroup_error: None,
+                mach_error: Some(libc::EPERM),
+                hint_error: None,
+            },
+            _thread: PhantomData,
+        }
+    }
+
+    pub(super) fn leave(state: &mut GuardState) {
+        match state {
+            GuardState::Realtime { policy, priority } => {
+                let param = libc::sched_param {
+                    sched_priority: *priority,
+                };
+                // SAFETY: guards are !Send, so this restores the thread that
+                // successfully entered the FIFO policy.
+                unsafe {
+                    libc::pthread_setschedparam(libc::pthread_self(), *policy, &param);
+                }
+                ACTIVE_GUARDS.with(|count| count.set(count.get().saturating_sub(1)));
+            }
+            GuardState::Nice { priority } => {
+                // SAFETY: guards are !Send and this affects the calling task.
+                unsafe {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, *priority);
+                }
+                ACTIVE_GUARDS.with(|count| count.set(count.get().saturating_sub(1)));
+            }
+            GuardState::Unavailable => {}
+        }
+    }
+
+    pub(super) fn has_active_guard() -> bool {
+        ACTIVE_GUARDS.with(|count| count.get() != 0)
+    }
+
+    pub(super) fn thread_cpu_ns() -> u64 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: ts is valid writable memory and the thread CPU clock is
+        // always available on Linux.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
+            ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+        } else {
+            0
+        }
+    }
+}
+
 pub struct AudioScheduleGuard {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     inner: Arc<Inner>,
     #[cfg(target_os = "macos")]
     state: GuardState,
+    #[cfg(target_os = "linux")]
+    state: linux::GuardState,
     status: ScheduleStatus,
     // Both the Mach policy and the workgroup join are thread-local.
     _thread: PhantomData<Rc<()>>,
@@ -1344,6 +1574,8 @@ impl Drop for AudioScheduleGuard {
             }
             GuardState::Unavailable => {}
         }
+        #[cfg(target_os = "linux")]
+        linux::leave(&mut self.state);
     }
 }
 

@@ -35,7 +35,15 @@ pub struct Report {
 }
 
 pub fn reports_folder() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Logs/DiagnosticReports"))
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Logs/DiagnosticReports"))
+    }
+    // `.ips` reports are a macOS facility; other platforms have none to read.
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 /// Report files worth reading, oldest first: `.ips`, from the last week, not

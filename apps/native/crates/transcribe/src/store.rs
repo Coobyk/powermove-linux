@@ -462,9 +462,12 @@ impl Store {
     /// The aligner's weights, once downloaded and checked.
     pub fn aligner_file(&self) -> Option<PathBuf> {
         let model = self.models.iter().find(|m| m.is_aligner())?;
-        self.state.lock().unwrap().ready.contains(&model.id).then(|| {
-            self.model_dir(&model.id).join(&model.files[0].name)
-        })
+        self.state
+            .lock()
+            .unwrap()
+            .ready
+            .contains(&model.id)
+            .then(|| self.model_dir(&model.id).join(&model.files[0].name))
     }
     /// The aligner is downloading: background transcription waits for it, so
     /// clips imported meanwhile aren't transcribed twice (without, then with).
@@ -1133,7 +1136,11 @@ mod tests {
         );
         for model in catalog_with_aligner() {
             let file = &model.files[0];
-            assert!(file.url.starts_with("https://huggingface.co/"), "{}", file.url);
+            assert!(
+                file.url.starts_with("https://huggingface.co/"),
+                "{}",
+                file.url
+            );
             // Every file is pinned to a revision and its SHA-256.
             assert!(file.url.contains("/resolve/") && !file.url.contains("/resolve/main/"));
             assert_eq!(file.sha256.len(), 64);
@@ -1246,13 +1253,20 @@ mod tests {
         let store = Store::open(&root.join("models"), catalog(), Arc::new(|| {})).unwrap();
         assert!(!store.cloud());
         assert_eq!(store.status()["cloud"], false);
-        assert!(!root.join("models").exists(), "nothing is written while it is off");
+        assert!(
+            !root.join("models").exists(),
+            "nothing is written while it is off"
+        );
         store.set_cloud(true).unwrap();
         assert_eq!(store.status()["cloud"], true);
         let again = Store::open(&root.join("models"), catalog(), Arc::new(|| {})).unwrap();
         assert!(again.cloud());
         again.set_cloud(false).unwrap();
-        assert!(!Store::open(&root.join("models"), catalog(), Arc::new(|| {})).unwrap().cloud());
+        assert!(
+            !Store::open(&root.join("models"), catalog(), Arc::new(|| {}))
+                .unwrap()
+                .cloud()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -1277,7 +1291,8 @@ mod tests {
         let file = store.aligner_file().unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), vec![3u8; 50_000]);
         // Reopened, still found and still not in use.
-        let again = Store::open(&root.join("models"), vec![aligner.clone()], Arc::new(|| {})).unwrap();
+        let again =
+            Store::open(&root.join("models"), vec![aligner.clone()], Arc::new(|| {})).unwrap();
         assert_eq!(again.aligner_file(), Some(file));
         assert!(again.active().is_none());
         std::fs::remove_dir_all(root).unwrap();
@@ -1428,7 +1443,9 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     /// Bytes of `path` no other file shares (APFS `ATTR_CMNEXT_PRIVATESIZE`):
-    /// none for a fresh clone, all of them for a copy.
+    /// none for a fresh clone, all of them for a copy. Linux filesystems do not
+    /// expose the same measure through libc; reflinking itself is covered by `take`.
+    #[cfg(target_os = "macos")]
     fn private_bytes(path: &Path) -> u64 {
         use std::os::unix::ffi::OsStrExt;
         #[repr(C)]
@@ -1477,6 +1494,10 @@ mod tests {
         assert_eq!(returned[4] & 8, 8, "private size not reported");
         reply.private
     }
+    #[cfg(not(target_os = "macos"))]
+    fn private_bytes(_: &Path) -> u64 {
+        0
+    }
     /// What a person sees of another app's file: its bytes, size, time and mode.
     fn fingerprint(path: &Path) -> (String, u64, std::time::SystemTime, u32) {
         use std::os::unix::fs::PermissionsExt;
@@ -1490,6 +1511,9 @@ mod tests {
     }
     fn hex_home(root: &Path, model: &Model, bytes: &[u8]) -> (PathBuf, PathBuf) {
         let home = root.join("home");
+        #[cfg(target_os = "linux")]
+        let folder = home.join(".local/share/hex/models");
+        #[cfg(not(target_os = "linux"))]
         let folder = home.join("Library/Application Support/hex/models");
         std::fs::create_dir_all(&folder).unwrap();
         let theirs = folder.join(&model.files[0].name);

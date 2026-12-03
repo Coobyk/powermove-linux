@@ -279,10 +279,9 @@ pub(crate) fn start(profile: PathBuf, cx: &mut gpui::App) {
                 cx.spawn(async move |cx| {
                     cx.background_executor().timer(OUTCOME_TTL).await;
                     let _ = cx.update(|cx| {
-                        if let Some(editor) = crate::entry::editors(cx)
-                            .into_iter()
-                            .find(|editor| editor.read(cx).builtins.windows.contains_key("settings"))
-                        {
+                        if let Some(editor) = crate::entry::editors(cx).into_iter().find(|editor| {
+                            editor.read(cx).builtins.windows.contains_key("settings")
+                        }) {
                             editor.update(cx, |controller, cx| controller.update_builtins(cx));
                         }
                     });

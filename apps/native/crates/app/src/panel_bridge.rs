@@ -4,6 +4,20 @@
 //! main thread against the live shell and panels; the worker waits for the
 //! reply, the main thread never waits for the worker.
 use crate::session::Controller;
+#[cfg(target_os = "macos")]
+use gpui_macos::feel as platform_feel;
+#[cfg(not(target_os = "macos"))]
+mod platform_feel {
+    pub fn enabled() -> bool {
+        false
+    }
+    pub fn now() -> f64 {
+        0.
+    }
+    pub fn note(_now: f64, _kind: &str) {}
+    pub fn note_now(_kind: &str) {}
+}
+
 use gpui::*;
 use pm_mcp::{Error, Result, SurfaceHook};
 use pm_shell::{layout, view::Editor};
@@ -549,7 +563,7 @@ async fn handle(call: &Call, windows: &Shared, cx: &mut AsyncApp) -> Result<Valu
                 if !registered(editor, &panel, cx) {
                     return Err(Error::invalid("Unknown panel ID."));
                 }
-                gpui_macos::feel::note_now("panel");
+                platform_feel::note_now("panel");
                 c.read(cx)
                     .host
                     .borrow()
@@ -730,21 +744,21 @@ async fn handle(call: &Call, windows: &Shared, cx: &mut AsyncApp) -> Result<Valu
                                 _ => "",
                             };
                             // Untraced, nothing reads the clock here.
-                            let feel = gpui_macos::feel::enabled();
+                            let feel = platform_feel::enabled();
                             let now = if feel || pm_engine_service::trace::enabled() {
-                                gpui_macos::feel::now()
+                                platform_feel::now()
                             } else {
                                 0.
                             };
                             if feel && !kind.is_empty() {
-                                gpui_macos::feel::note(now, kind);
+                                platform_feel::note(now, kind);
                             }
                             crate::session::DISPATCHING.set(Some(now));
                             window.dispatch_event(event, cx);
                             crate::session::DISPATCHING.set(None);
                         }
                         Step::Key(keystroke) => {
-                            gpui_macos::feel::note_now("key");
+                            platform_feel::note_now("key");
                             window.dispatch_keystroke(keystroke, cx);
                         }
                     }
@@ -938,9 +952,7 @@ fn surface_view_expected(c: &Entity<Controller>, id: &str, cx: &App) -> bool {
     if c.extensions.owns_panel(id) || c.agent_panel_builds.contains_key(id) {
         return false;
     }
-    builtin_view_expected(id)
-        || c.builtins.ready.contains(id)
-        || c.builtins.views.contains_key(id)
+    builtin_view_expected(id) || c.builtins.ready.contains(id) || c.builtins.views.contains_key(id)
 }
 /// What identifies the panel an action was aimed at: its view and its place.
 /// What identifies the panel an action was aimed at: its view, the realm

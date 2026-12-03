@@ -1665,24 +1665,30 @@ impl WelcomeView {
         }
         let first = self.sheet_height == 0.;
         self.sheet_height = height;
-        let Some(ns) = crate::settings_window::gpui_view(window).and_then(|v| v.window()) else {
-            return;
-        };
-        let animate = !first && !self.tokens.accessibility.reduce_motion;
-        // Not while GPUI draws: after this update's effects.
-        window.defer(cx, move |_, _| {
-            let frame = ns.frame();
-            let content = ns.contentRectForFrameRect(frame);
-            let grow = height as f64 - content.size.height;
-            if grow.abs() < 0.5 {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(ns) = crate::settings_window::gpui_view(window).and_then(|v| v.window())
+            else {
                 return;
-            }
-            // macOS centres a sheet on its window: it grows about its centre.
-            let mut next = frame;
-            next.size.height += grow;
-            next.origin.y -= (grow / 2.).round();
-            ns.setFrame_display_animate(next, true, animate);
-        });
+            };
+            let animate = !first && !self.tokens.accessibility.reduce_motion;
+            // Not while GPUI draws: after this update's effects.
+            window.defer(cx, move |_, _| {
+                let frame = ns.frame();
+                let content = ns.contentRectForFrameRect(frame);
+                let grow = height as f64 - content.size.height;
+                if grow.abs() < 0.5 {
+                    return;
+                }
+                // macOS centres a sheet on its window: it grows about its centre.
+                let mut next = frame;
+                next.size.height += grow;
+                next.origin.y -= (grow / 2.).round();
+                ns.setFrame_display_animate(next, true, animate);
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (first, window, cx);
     }
     /// How far `key` has sprung in (0–1, or past it on an overshoot): from
     /// 0 the first time it is shown, back towards 0 while it is not, so a
@@ -2982,6 +2988,7 @@ fn preview(id: &str, window: &Window) -> Option<AnyElement> {
 /// The Powermove mark, `size` points high, filled with `color`.
 /// Google's multicolour G, as its sign-in branding has it on a sign-in
 /// button (16 pt, drawn once).
+#[cfg(target_os = "macos")]
 fn google_mark() -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
     thread_local! {
         static MARK: Option<objc2::rc::Retained<objc2_app_kit::NSImage>> = crate::settings_window::svg_image(
@@ -2991,6 +2998,11 @@ fn google_mark() -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
     }
     MARK.with(Clone::clone)
 }
+#[cfg(not(target_os = "macos"))]
+fn google_mark() -> Option<()> {
+    Some(())
+}
+
 fn mark_canvas(time: f64, _tokens: &Tokens, scale: f32) -> impl IntoElement + use<> {
     let wordmark = welcome::mark_at(time).map(|state| {
         let height = (state.scale * 96.).clamp(32., 220.) as f32;
@@ -3091,7 +3103,11 @@ pub fn open_welcome_window(
             view.update(cx, |view, cx| {
                 view.hold_focus(window, cx);
                 cx.observe_window_appearance(window, move |v, _, cx| {
-                    v.tokens = dark(crate::macos::tokens().accessibility);
+                    #[cfg(target_os = "macos")]
+                    let acc = crate::macos::tokens().accessibility;
+                    #[cfg(not(target_os = "macos"))]
+                    let acc = crate::linux::tokens().accessibility;
+                    v.tokens = dark(acc);
                     cx.notify();
                 })
                 .detach();

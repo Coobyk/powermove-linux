@@ -1,6 +1,8 @@
 //! Main-thread services for windowless MCP extension realms. The production
 //! applier lays out hidden measurement elements; no editor or window is shown.
+#[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop};
 use pm_compat_host::{
     DomPanelHost, HostEvent, MacDomHost, PanelSlot, PanelSpec, Rect, StoreDataStores, SyncHandler,
@@ -76,8 +78,12 @@ impl Page {
                 sink(message);
             }
         });
+        #[cfg(target_os = "macos")]
+        let marker = MainThreadMarker::new().expect("MCP pages stay on main");
+        #[cfg(not(target_os = "macos"))]
+        let marker = ();
         let mut web = MacDomHost::new_remote_dom(
-            MainThreadMarker::new().expect("MCP pages stay on main"),
+            marker,
             Trust::Trusted,
             feedback.clone(),
             stores,
@@ -274,6 +280,7 @@ impl Owner {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn run(
     work: impl FnOnce(RenderFonts) -> anyhow::Result<()> + Send + 'static,
 ) -> anyhow::Result<()> {
@@ -301,6 +308,32 @@ pub(crate) fn run(
                 &NSDate::dateWithTimeIntervalSinceNow(0.01),
             );
         });
+    }
+    ACTIVE.store(false, Ordering::Release);
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("MCP worker panicked"))?
+}
+
+/// Linux MCP pages use the headless compat host. There is no AppKit run loop
+/// to service; the same bounded turn serves fonts, admitted pages and workers.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn run(
+    work: impl FnOnce(RenderFonts) -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let mut service = pm_text::host::FontService::new().map_err(anyhow::Error::msg)?;
+    let broker = pm_text::host::FontBroker::new();
+    broker.set_generation(service.generation());
+    broker.set_wake(Arc::new(|| {}));
+    let fonts = RenderFonts::new(broker.clone());
+    ACTIVE.store(true, Ordering::Release);
+    let worker = std::thread::spawn(move || work(fonts));
+    let mut owners = vec![];
+    while !worker.is_finished() {
+        pm_text::host::serve(&mut service, broker.take_asks());
+        owners.extend(HOSTS.lock().unwrap().drain(..).map(Owner::new));
+        owners.retain_mut(Owner::tick);
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     ACTIVE.store(false, Ordering::Release);
     worker

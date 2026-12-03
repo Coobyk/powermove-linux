@@ -550,8 +550,20 @@ fn write_normalized_frame(
     let mut still = pm_media::image::read(source, pool)
         .map_err(|e| ProxyError::InvalidMedia(format!("sequence image: {e}")))?;
     if still.color.icc_class == Some(IccClass::Other) {
-        still = pm_media::image::imageio::convert_to_linear_srgb(&still, pool, still.color.alpha)
+        #[cfg(target_os = "macos")]
+        {
+            still = pm_media::image::imageio::convert_to_linear_srgb(
+                &still,
+                pool,
+                still.color.alpha,
+            )
             .map_err(|e| ProxyError::InvalidMedia(format!("sequence ICC transform: {e}")))?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        return Err(ProxyError::InvalidMedia(
+            "sequence images with arbitrary ICC profiles need ColorSync conversion, which is not available on Linux"
+                .into(),
+        ));
     }
     let gamma = still.color.gamma;
     let matrix = source_to_bt2020(&still)?;
@@ -790,70 +802,18 @@ fn transcode(
         "demux",
         "-pix_fmt",
     ]);
-    match recipe.codec() {
-        "prores_4444" => {
-            command.args([
-                "ayuv64le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "4444",
-            ]);
-        }
-        "prores_proxy" => {
-            command.args([
-                "p216le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "proxy",
-            ]);
-        }
-        "prores_lt" => {
-            command.args([
-                "p216le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "lt",
-            ]);
-        }
-        "prores_hq" => {
-            command.args([
-                "p216le",
-                "-c:v",
-                "prores_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "hq",
-            ]);
-        }
-        "hevc_10" => {
-            command.args([
-                "p010le",
-                "-c:v",
-                "hevc_videotoolbox",
-                "-allow_sw",
-                "1",
-                "-profile:v",
-                "main10",
-                "-tag:v",
-                "hvc1",
-            ]);
-        }
-        _ => {
-            return Err(ProxyError::InvalidMedia(
-                "unknown sequence proxy codec".into(),
-            ));
-        }
+    if !matches!(
+        recipe.codec(),
+        "prores_4444" | "prores_proxy" | "prores_lt" | "prores_hq" | "hevc_10"
+    ) {
+        return Err(ProxyError::InvalidMedia(
+            "unknown sequence proxy codec".into(),
+        ));
     }
+    command.arg(crate::generate::encoder_pixel_format(recipe.codec()));
+    crate::generate::add_encoder_args(&mut command, recipe.codec())?;
+    #[cfg(target_os = "macos")]
+    command.args(["-allow_sw", "1"]);
     command.args([
         "-color_primaries",
         primaries,

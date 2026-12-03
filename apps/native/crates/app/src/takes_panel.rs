@@ -337,22 +337,40 @@ fn unique() -> String {
 /// Same-day takes read as a clock time, older ones as a short date (v1), in
 /// the system's own formats; the tooltip gives both.
 fn when(at: f64) -> (String, String) {
-    use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle, NSString};
-    let date = NSDate::dateWithTimeIntervalSince1970(at / 1000.);
-    let formatter = NSDateFormatter::new();
-    formatter.setDateFormat(Some(&NSString::from_str("yyyy-MM-dd")));
-    let today = formatter.stringFromDate(&NSDate::now()).to_string();
-    let same_day = formatter.stringFromDate(&date).to_string() == today;
-    formatter.setLocalizedDateFormatFromTemplate(&NSString::from_str(if same_day {
-        "jmm"
+    when_at(at, now_ms())
+}
+
+/// Civil UTC date/time arithmetic keeps this panel portable. macOS's sheet
+/// uses the system locale through AppKit; Linux presents an unambiguous short
+/// form rather than depending on a particular desktop environment.
+fn when_at(at: f64, now: u64) -> (String, String) {
+    fn parts(ms: u64) -> (i64, u32, u32, u32, u32) {
+        let days = (ms / 86_400_000) as i64;
+        let secs = (ms / 1000) as u32;
+        // Howard Hinnant's civil-from-days conversion.
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let mut year = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let month = (mp + if mp < 10 { 3 } else { -9 }) as u32;
+        year += i64::from(month <= 2);
+        (year, month, day, (secs / 3600) % 24, (secs / 60) % 60)
+    }
+    let ms = at.max(0.) as u64;
+    let (year, month, day, hour, minute) = parts(ms);
+    let today = parts(now);
+    let same_day = (year, month, day) == (today.0, today.1, today.2);
+    let clock = format!("{hour:02}:{minute:02}");
+    let short = if same_day {
+        clock.clone()
     } else {
-        "MMMd"
-    }));
-    let short = formatter.stringFromDate(&date).to_string();
-    formatter.setDateFormat(None);
-    formatter.setDateStyle(NSDateFormatterStyle::MediumStyle);
-    formatter.setTimeStyle(NSDateFormatterStyle::ShortStyle);
-    (short, formatter.stringFromDate(&date).to_string())
+        format!("{year:04}-{month:02}-{day:02}")
+    };
+    (short, format!("{year:04}-{month:02}-{day:02} {clock}"))
 }
 
 fn render(

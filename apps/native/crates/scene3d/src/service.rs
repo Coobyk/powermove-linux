@@ -268,8 +268,7 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
     // defines the lighting (including an intentionally dark/zero-intensity
     // World). Its background visibility does not disable its illumination.
     let world_lighting = objects.iter().any(|o| {
-        o["p"]["visible"] != false
-            && matches!(o["world"]["mode"].as_str(), Some("sky" | "hdri"))
+        o["p"]["visible"] != false && matches!(o["world"]["mode"].as_str(), Some("sky" | "hdri"))
     });
     if lights.is_empty() && !world_lighting {
         let mut id = "default_sun".to_string();
@@ -281,17 +280,26 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
     scene["objects"] = json!(objects);
     scene["lights"] = json!(lights);
     let mut resolved = schema::parse_scene(scene)?;
-    let mut extrusions=vec![];
+    let mut extrusions = vec![];
     for layer in layers {
-        if layer["d"].get("extrusion").is_none() || !crate::extrusion::eligible(layer){continue;}
-        let mut data=crate::extrusion::parse(&layer["d"]["extrusion"])?;
-        for (path,prop) in crate::extrusion::channels(layer) {
-            let value=ev.value(layer,&path,prop,time)?;let parts:Vec<_>=path.split('.').collect();
-            if parts[0]=="geo"{data["p"][parts[1]]=schema::channel(value);}else{data["surfaces"][parts[1]]["properties"][parts[2]]=schema::channel(value);}
+        if layer["d"].get("extrusion").is_none() || !crate::extrusion::eligible(layer) {
+            continue;
+        }
+        let mut data = crate::extrusion::parse(&layer["d"]["extrusion"])?;
+        for (path, prop) in crate::extrusion::channels(layer) {
+            let value = ev.value(layer, &path, prop, time)?;
+            let parts: Vec<_> = path.split('.').collect();
+            if parts[0] == "geo" {
+                data["p"][parts[1]] = schema::channel(value);
+            } else {
+                data["surfaces"][parts[1]]["properties"][parts[2]] = schema::channel(value);
+            }
         }
         extrusions.push(json!({"id":layer["id"],"name":layer["name"],"threeD":layer["threeD"],"extrusion":data}));
     }
-    if !extrusions.is_empty(){resolved["extrusions"]=json!(extrusions);}
+    if !extrusions.is_empty() {
+        resolved["extrusions"] = json!(extrusions);
+    }
     if comp.get("studioQuality").is_some() {
         resolved["studioQuality"] = crate::quality::get(comp)?;
     }
@@ -475,11 +483,19 @@ pub(crate) fn studio_plan(
             let normal = vec3(&args["normal"])?;
             let eye = camera.map(pos).unwrap_or([0., 0., 6.]);
             let distance = scalar(args, "distance", (length(sub(eye, point)) * 0.9).max(2.))?;
-            let size = args.get("size").map(|_| scalar(args, "size", 0.)).transpose()?;
-            let (at, size) = if camera.is_some_and(|c| c["d"]["data"]["environment"]["shadowCatcher"] == true) {
+            let size = args
+                .get("size")
+                .map(|_| scalar(args, "size", 0.))
+                .transpose()?;
+            let (at, size) = if camera
+                .is_some_and(|c| c["d"]["data"]["environment"]["shadowCatcher"] == true)
+            {
                 crate::light_tool::highlight_above_floor(point, normal, eye, distance, size, 0.)?
             } else {
-                (crate::light_tool::highlight_placement(point, normal, eye, distance)?, size.unwrap_or(distance * 0.6))
+                (
+                    crate::light_tool::highlight_placement(point, normal, eye, distance)?,
+                    size.unwrap_or(distance * 0.6),
+                )
             };
             edit(
                 json!({"operation":"add_light","name":args["name"].as_str().unwrap_or("Softbox"),"light":{"type":"area","p":{"x":at[0],"y":at[1],"z":at[2],"targetX":point[0],"targetY":point[1],"targetZ":point[2],"width":size,"height":size*0.62,"intensity":scalar(args,"intensity",6.)?,"color":args["color"].as_str().unwrap_or("#FFFFFF")}}}),
@@ -493,7 +509,8 @@ pub(crate) fn studio_plan(
             let placement = crate::light_tool::preset_placement(preset, c, r, eye)?;
             let color = match args.get("temperature") {
                 Some(t) => crate::light_tool::kelvin_hex(
-                    t.as_f64().ok_or_else(|| Error("Invalid temperature".into()))?,
+                    t.as_f64()
+                        .ok_or_else(|| Error("Invalid temperature".into()))?,
                 ),
                 None => args["color"].as_str().unwrap_or("#FFFFFF").to_owned(),
             };
@@ -668,8 +685,11 @@ pub(crate) fn studio_plan(
                 .iter()
                 .filter(|l| schema::role(l) == Some(Role::Object))
                 .collect::<Vec<_>>();
-            let target=args["target"].as_str().or(args["id"].as_str());
-            let models:Vec<_>=models.into_iter().filter(|l|target.is_none_or(|id|l["id"]==id)).collect();
+            let target = args["target"].as_str().or(args["id"].as_str());
+            let models: Vec<_> = models
+                .into_iter()
+                .filter(|l| target.is_none_or(|id| l["id"] == id))
+                .collect();
             let b = union(
                 models
                     .iter()
@@ -929,7 +949,11 @@ pub fn resolve(comp: &Value, time: f64, ev: &mut impl WorldEvaluator) -> Result<
                     // Match `pm_eval::space3d::Scope::camera_3d_with_up`: apply
                     // local pitch/yaw/roll on top of the look-at frame so 3D
                     // Studio models, picking, and 2.5D layers rotate identically.
-                    if !free_rotation && distance.is_finite() && distance >= 1e-6 && l["threeD"] == true {
+                    if !free_rotation
+                        && distance.is_finite()
+                        && distance >= 1e-6
+                        && l["threeD"] == true
+                    {
                         let mut channel = |path: &str, default: f64| -> Result<f64> {
                             let Some(prop) = l["p"].get(path) else {
                                 return Ok(default);
@@ -954,9 +978,15 @@ pub fn resolve(comp: &Value, time: f64, ev: &mut impl WorldEvaluator) -> Result<
                                 let rad = degrees.to_radians();
                                 let (s, c) = (rad.sin(), rad.cos());
                                 let r = match axis {
-                                    0 => [1., 0., 0., 0., 0., c, s, 0., 0., -s, c, 0., 0., 0., 0., 1.],
-                                    1 => [c, 0., -s, 0., 0., 1., 0., 0., s, 0., c, 0., 0., 0., 0., 1.],
-                                    _ => [c, s, 0., 0., -s, c, 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.],
+                                    0 => [
+                                        1., 0., 0., 0., 0., c, s, 0., 0., -s, c, 0., 0., 0., 0., 1.,
+                                    ],
+                                    1 => [
+                                        c, 0., -s, 0., 0., 1., 0., 0., s, 0., c, 0., 0., 0., 0., 1.,
+                                    ],
+                                    _ => [
+                                        c, s, 0., 0., -s, c, 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+                                    ],
                                 };
                                 let mut prod = [0.; 16];
                                 for col in 0..4 {
@@ -973,7 +1003,8 @@ pub fn resolve(comp: &Value, time: f64, ev: &mut impl WorldEvaluator) -> Result<
                         if rotated {
                             let sy = channel("scale.y", 100.)? / 100.;
                             let skew_y = channel("skew", 0.)?.to_radians().tan() * sy;
-                            let base_up = [0, 1, 2].map(|i| parent[i] * skew_y + parent[4 + i] * sy);
+                            let base_up =
+                                [0, 1, 2].map(|i| parent[i] * skew_y + parent[4 + i] * sy);
                             let forward = normalize([0, 1, 2].map(|i| target[i] - position[i]));
                             let right0 = cross(forward, [0., 1., 0.]);
                             let right0 = if dot(right0, right0) < 1e-12 {
@@ -993,14 +1024,18 @@ pub fn resolve(comp: &Value, time: f64, ev: &mut impl WorldEvaluator) -> Result<
                             let right = [0, 1, 2].map(|i| right0[i] * rc + up0[i] * rs);
                             let up_base = [0, 1, 2].map(|i| up0[i] * rc - right0[i] * rs);
                             let to_world = |v: [f64; 3]| {
-                                [0, 1, 2].map(|i| right[i] * v[0] + up_base[i] * v[1] - forward[i] * v[2])
+                                [0, 1, 2].map(|i| {
+                                    right[i] * v[0] + up_base[i] * v[1] - forward[i] * v[2]
+                                })
                             };
-                            let [rx, ry, rz] = [local_rotation[8], local_rotation[9], local_rotation[10]];
+                            let [rx, ry, rz] =
+                                [local_rotation[8], local_rotation[9], local_rotation[10]];
                             if [rx, ry, rz] != [0., 0., 1.] {
                                 let forward = normalize(to_world([-rx, -ry, -rz]));
                                 target = [0, 1, 2].map(|i| position[i] + forward[i] * distance);
                             }
-                            up = to_world([local_rotation[4], local_rotation[5], local_rotation[6]]);
+                            up =
+                                to_world([local_rotation[4], local_rotation[5], local_rotation[6]]);
                         }
                     }
                     result.camera_position = Some(position);

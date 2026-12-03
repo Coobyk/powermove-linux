@@ -62,7 +62,37 @@ pub fn phys_footprint() -> Option<u64> {
     (result == 0 && count >= 38).then_some(info[18])
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn phys_footprint() -> Option<u64> {
+    // statm's second field is resident pages. This is the closest Linux
+    // analogue of Mach phys_footprint for allocator/cache pressure telemetry.
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    (page_size > 0).then_some(resident_pages.saturating_mul(page_size as u64))
+}
+
+/// Linux system memory facts from procfs: total and available bytes.
+/// Kept here with the process RSS reader so platform accounting does not
+/// leak Mach assumptions into the engine.
+#[cfg(target_os = "linux")]
+pub fn system_memory() -> Option<(u64, u64)> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total = None;
+    let mut available = None;
+    for line in meminfo.lines() {
+        let mut parts = line.split_whitespace();
+        let value = parts.nth(1)?.parse::<u64>().ok()?.saturating_mul(1024);
+        if line.starts_with("MemTotal:") {
+            total = Some(value);
+        } else if line.starts_with("MemAvailable:") {
+            available = Some(value);
+        }
+    }
+    Some((total?, available?))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn phys_footprint() -> Option<u64> {
     None
 }

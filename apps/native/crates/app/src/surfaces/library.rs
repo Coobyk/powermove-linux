@@ -15,6 +15,85 @@
 
 pub use crate::surfaces::sheet_layout;
 
+#[cfg(not(target_os = "macos"))]
+pub mod appkit {
+    //! Portable New Project sheet state for Linux. GPUI renders these values;
+    //! the controller uses exactly the AppKit sheet's control IDs.
+    use super::form::*;
+    use super::sheet_layout::native::{NSControl, Sheet};
+    use std::sync::Arc;
+
+    pub fn show_link(_link: &super::sheet_layout::native::NSButton, _form: &NewProjectForm) {}
+
+    pub fn new_project_sheet(form: &NewProjectForm, tokens: &pm_design::Tokens, mtm: ()) -> Sheet {
+        let errors = form.validation();
+        let mut sheet = Sheet::new(SHEET_TITLE, tokens, false, mtm);
+        sheet.text("name", "Name", &form.name, false, !form.submitting);
+        if let Some(error) = errors.name {
+            sheet.note(error, error, tokens.colors.danger);
+        }
+        let resolution = form.preset.unwrap_or(pm_builtins::RESOLUTIONS.len() + 1);
+        sheet.control(
+            "resolution",
+            "Resolution",
+            Arc::new(NSControl::popup(resolution)),
+        );
+        sheet.pair(
+            "Size",
+            [
+                ("width", "Width", &form.width),
+                ("height", "Height", &form.height),
+            ],
+            "",
+            !form.submitting,
+        );
+        sheet.button("link", "", !form.submitting, false, false);
+        if let Some(error) = errors.size {
+            sheet.note(error, error, tokens.colors.danger);
+        }
+        sheet.number("fps", "Frame Rate", &form.fps, "fps", !form.submitting);
+        if let Some(error) = errors.fps {
+            sheet.note(error, error, tokens.colors.danger);
+        }
+        sheet.number(
+            "duration",
+            "Duration",
+            &form.duration,
+            "s",
+            !form.submitting,
+        );
+        if let Some(error) = errors.duration {
+            sheet.note(error, error, tokens.colors.danger);
+        }
+        sheet.swatch("background", "Background", Arc::new(NSControl::default()));
+        sheet
+            .values
+            .lock()
+            .unwrap()
+            .insert("background".into(), form.background.clone());
+        let output = ProjectOutput::ALL
+            .iter()
+            .position(|o| *o == form.output)
+            .unwrap_or_default();
+        sheet.control("output", "Output", Arc::new(NSControl::popup(output)));
+        let peak = pm_builtins::MASTERING_PEAKS
+            .iter()
+            .position(|p| *p == form.mastering_peak)
+            .unwrap_or_default();
+        sheet.control(
+            "masteringPeak",
+            "Mastering Peak",
+            Arc::new(NSControl::popup(peak)),
+        );
+        sheet.show_row("masteringPeak", form.output.hdr());
+        let (label, create, cancel) = form.buttons();
+        sheet.button("cancel", "Cancel", cancel, false, true);
+        sheet.button("create", label, create, true, false);
+        sheet.footer(&["cancel", "create"], None);
+        sheet
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[path = "library_appkit.rs"]
 pub mod appkit;

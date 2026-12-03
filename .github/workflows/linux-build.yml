@@ -1,0 +1,64 @@
+name: Linux build
+# Compile check only: this workflow never publishes, tags or dispatches
+# releases (see AGENTS.md — releases stay on release-v2.yml).
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: linux-build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libasound2-dev libfontconfig1-dev libxkbcommon-dev \
+            libwayland-dev libxcb1-dev libvulkan-dev mesa-vulkan-drivers \
+            libavcodec-dev libavformat-dev libavutil-dev \
+            libswscale-dev libswresample-dev \
+            clang cmake ninja-build nasm libclang-dev
+      - name: Rust toolchain
+        run: rustup toolchain install 1.96.1 --profile minimal
+      - name: Engine workspace cargo check
+        working-directory: engine
+        run: cargo check --locked --workspace
+      - name: Native platform-neutral crates cargo check
+        # The full apps/native workspace is macOS-first (gpui/AppKit); these
+        # leaf crates have no platform-gated dependencies and are the ones a
+        # Linux port can check today.
+        working-directory: apps/native
+        run: |
+          cargo check --locked \
+            -p pm-design \
+            -p pm-migrate \
+            -p pm-promedia \
+            -p pm-ext-history \
+            -p pm-remote-dom \
+            -p pm-store-host \
+            -p pm-transcribe \
+            -p pm-aero-core \
+            -p pm-aero-eval
+      - name: macos-haptics is a no-op off macOS
+        run: |
+          node -e '
+            const h = require("./packages/macos-haptics");
+            if (h.fontFamilies() !== null || h.fontRegistryVersion() !== null) {
+              throw new Error("expected null font queries without the addon");
+            }
+            h.triggerAlignment();
+            Promise.all([h.fileVersions("list", "/tmp/x"), h.cloudFileState("/tmp/x")])
+              .then(([v, s]) => {
+                if (v !== null || s !== "unknown") throw new Error("expected native fallbacks");
+                console.log("macos-haptics no-op on Linux: OK");
+              });
+          '

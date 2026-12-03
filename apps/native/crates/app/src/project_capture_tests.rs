@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! Headless pictures of the Project panel on a synthetic project with real
 //! media (review captures; never committed). The media folder is made by
 //! the reviewer (generated test patterns), named by `PM_PROJECT_MEDIA`:

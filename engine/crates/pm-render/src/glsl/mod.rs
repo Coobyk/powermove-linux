@@ -27,6 +27,21 @@ use std::borrow::Cow;
 
 use pm_gpu::glsl::naga;
 
+/// Whether this device can compile passthrough MSL. Only macOS selects
+/// wgpu's Metal backend; other targets never enter the Metal-only path.
+#[inline]
+pub fn passthrough_msl(device: &wgpu::Device) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        pm_gpu::msl::supports_passthrough_msl(device)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = device;
+        false
+    }
+}
+
 /// GLSL built-ins whose naga MSL call differs from ANGLE's, as
 /// (naga's call, ANGLE's call) prefixes. naga writes every built-in with
 /// the `metal::` namespace, which no user identifier can carry, so a
@@ -142,7 +157,7 @@ pub enum Entry {
 /// binding order, only those visible to the stage): every visible buffer,
 /// texture, and sampler takes the next slot of its kind
 /// (`wgpu-hal/src/metal/device.rs`, `create_pipeline_layout`).
-pub fn slots(entries: &[Entry]) -> Vec<pm_gpu::msl::Slot> {
+pub fn slots(entries: &[Entry]) -> Vec<pm_glsl::compiler::Slot> {
     let mut sorted = entries.to_vec();
     let key = |e: &Entry| match *e {
         Entry::Buffer { group, binding }
@@ -155,7 +170,7 @@ pub fn slots(entries: &[Entry]) -> Vec<pm_gpu::msl::Slot> {
         .iter()
         .map(|e| {
             let (group, binding) = key(e);
-            let mut slot = pm_gpu::msl::Slot {
+            let mut slot = pm_glsl::compiler::Slot {
                 group,
                 binding,
                 buffer: None,
@@ -188,16 +203,7 @@ pub fn write(
     stage: naga::ShaderStage,
     entries: &[Entry],
 ) -> Result<(String, String), pm_glsl::Failure> {
-    let slots = slots(entries)
-        .into_iter()
-        .map(|s| pm_glsl::compiler::Slot {
-            group: s.group,
-            binding: s.binding,
-            buffer: s.buffer,
-            texture: s.texture,
-            sampler: s.sampler,
-        })
-        .collect();
+    let slots = slots(entries);
     let (source, entry) =
         pm_glsl::compiler::msl(module, stage, slots, pm_glsl::cache::DEFAULT_DEADLINE)?;
     Ok((angle_calls(&source), entry))
@@ -273,6 +279,7 @@ pub fn half_store(msl: &str, entry_point: &str) -> Option<String> {
 }
 
 /// A stage compiled from MSL `source` (passthrough).
+#[cfg(target_os = "macos")]
 pub fn msl_stage(
     device: &wgpu::Device,
     label: &str,
@@ -287,6 +294,14 @@ pub fn msl_stage(
     })
 }
 
+/// MSL passthrough is a Metal-backend facility. Other backends use the
+/// naga module directly ([`stage_module`]); this fallback only keeps rare,
+/// already-unsupported specialization attempts infallibly typed.
+#[cfg(not(target_os = "macos"))]
+pub fn msl_stage(_: &wgpu::Device, _: &str, _: String, _: &str) -> Result<Stage, String> {
+    Err("passthrough MSL requires wgpu's Metal backend".to_owned())
+}
+
 /// The module for one stage of a legacy program: ANGLE's calls through
 /// passthrough MSL where the device takes it, else wgpu's translation.
 pub fn stage_module(
@@ -296,19 +311,22 @@ pub fn stage_module(
     stage: naga::ShaderStage,
     entries: &[Entry],
 ) -> Result<Stage, pm_glsl::Failure> {
-    if !pm_gpu::msl::supported(device) {
-        return Ok(Stage {
-            module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
-            }),
-            entry_point: "main".to_owned(),
-            msl: None,
-        });
+    #[cfg(target_os = "macos")]
+    {
+        if passthrough_msl(device) {
+            let (source, entry_point) = write(&module, stage, entries)?;
+            return msl_stage(device, label, source, &entry_point)
+                .map_err(|e| pm_glsl::Failure::new(pm_glsl::FailureStage::NagaValidate, e));
+        }
     }
-    let (source, entry_point) = write(&module, stage, entries)?;
-    msl_stage(device, label, source, &entry_point)
-        .map_err(|e| pm_glsl::Failure::new(pm_glsl::FailureStage::NagaValidate, e))
+    Ok(Stage {
+        module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
+        }),
+        entry_point: "main".to_owned(),
+        msl: None,
+    })
 }
 
 #[cfg(test)]

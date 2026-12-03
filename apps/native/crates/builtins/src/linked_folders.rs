@@ -718,7 +718,9 @@ impl Builtins {
                 let mut record = match asset_record(path, folder, tree.files[path]) {
                     Ok(record) => record,
                     Err(error) => {
-                        if crate::media_import::classify(path).is_some_and(|(kind, _)| kind == "model") {
+                        if crate::media_import::classify(path)
+                            .is_some_and(|(kind, _)| kind == "model")
+                        {
                             done.failed.push((base(path), error));
                         }
                         continue;
@@ -755,6 +757,26 @@ impl Builtins {
             }
         }
         Err("The project stayed busy".into())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub mod watch {
+    use std::path::PathBuf;
+
+    pub type Event = (PathBuf, u32);
+    pub const MUST_SCAN: u32 = 1;
+
+    pub struct Watch;
+
+    impl Watch {
+        pub fn new(
+            _paths: &[PathBuf],
+            _latency: f64,
+            _sink: impl Fn(Vec<Event>) + Send + 'static,
+        ) -> Option<Self> {
+            None
+        }
     }
 }
 

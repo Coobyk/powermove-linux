@@ -214,7 +214,6 @@ impl Styled for Surface {
 }
 
 /// Engine pool lease: scene clones and every GPU submission keep this alive.
-#[cfg(target_os = "macos")]
 pub trait TextureLease: std::fmt::Debug + Send + Sync {
     /// GPU sampling ended, not physical scanout. May run on a Metal thread.
     fn gpu_completed(&self, succeeded: bool);
@@ -310,5 +309,61 @@ impl NativeTexture {
 impl From<std::sync::Arc<NativeTexture>> for SurfaceSource {
     fn from(texture: std::sync::Arc<NativeTexture>) -> Self {
         Self::NativeTexture(texture)
+    }
+}
+
+/// Packed RGB WGPU texture source on Linux/FreeBSD. Input is premultiplied,
+/// top-down, display-encoded sRGB. The type-erased handle is expected to be an
+/// `Arc<wgpu::Texture>`; validation happens in `gpui_wgpu`, keeping `gpui`
+/// independent of WGPU and free of Metal types on Linux. WGPU queue ordering
+/// provides same-device synchronization, so there is no event/fence pair here.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[derive(Debug)]
+pub struct NativeTexture {
+    /// Type-erased retained source texture (`Arc<wgpu::Texture>`).
+    pub texture: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    /// Dimensions in device pixels.
+    pub size: Size<DevicePixels>,
+    retired: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+impl NativeTexture {
+    /// Retain a WGPU texture for frame painting. The producer must not mutate
+    /// it while any scene/submission retains this source. Cross-device import
+    /// is not represented; use a texture created on the compositor device.
+    pub fn new(
+        texture: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+        size: Size<DevicePixels>,
+    ) -> Result<std::sync::Arc<Self>, &'static str> {
+        if size.width.0 <= 0 || size.height.0 <= 0 {
+            return Err("P-TEXTURE requires positive texture dimensions");
+        }
+        Ok(std::sync::Arc::new(Self {
+            texture,
+            size,
+            retired: false.into(),
+        }))
+    }
+
+    /// Device loss or failed submission permanently invalidates this source.
+    pub fn retire(&self) {
+        self.retired
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether a failed submission/device-loss owner retired this source.
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+impl From<std::sync::Arc<NativeTexture>> for SurfaceSource {
+    fn from(texture: std::sync::Arc<NativeTexture>) -> Self {
+        Self::Texture {
+            texture: texture.texture.clone(),
+            size: texture.size,
+        }
     }
 }

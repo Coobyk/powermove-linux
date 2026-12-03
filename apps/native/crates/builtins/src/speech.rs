@@ -407,14 +407,31 @@ mod tests {
         ]});
         let rows = models(&status);
         let aligner = rows.iter().find(|r| r["id"] == "w").unwrap();
-        assert_eq!(aligner["inUse"], true, "no Use button: it serves every model");
-        assert_eq!(aligner["size"], "378 MB · Times every model’s words to the sound");
+        assert_eq!(
+            aligner["inUse"], true,
+            "no Use button: it serves every model"
+        );
+        assert_eq!(
+            aligner["size"],
+            "378 MB · Times every model’s words to the sound"
+        );
         set_cloud_key(None);
         let settings = rows_of(&status);
         let cloud = settings.iter().find(|r| r["id"] == "speech.cloud").unwrap();
-        assert_eq!((cloud["value"].clone(), cloud["disabled"].clone()), (json!(false), json!(true)));
-        assert!(cloud["detail"].as_str().unwrap().contains("Sends the audio"));
-        let key = settings.iter().find(|r| r["id"] == "speech.cloudKey").unwrap();
+        assert_eq!(
+            (cloud["value"].clone(), cloud["disabled"].clone()),
+            (json!(false), json!(true))
+        );
+        assert!(
+            cloud["detail"]
+                .as_str()
+                .unwrap()
+                .contains("Sends the audio")
+        );
+        let key = settings
+            .iter()
+            .find(|r| r["id"] == "speech.cloudKey")
+            .unwrap();
         assert_eq!(key["action"], "speech.cloud.key");
         set_cloud_key(Some("sk_…a1b2".into()));
         let mut on = status.clone();
@@ -422,9 +439,20 @@ mod tests {
         let settings = rows_of(&on);
         let cloud = settings.iter().find(|r| r["id"] == "speech.cloud").unwrap();
         assert_eq!(cloud["value"], true);
-        let storage = settings.iter().find(|r| r["id"] == "speech.storage").unwrap();
-        assert!(storage["detail"].as_str().unwrap().contains("audio goes to ElevenLabs"));
-        let key = settings.iter().find(|r| r["id"] == "speech.cloudKey").unwrap();
+        let storage = settings
+            .iter()
+            .find(|r| r["id"] == "speech.storage")
+            .unwrap();
+        assert!(
+            storage["detail"]
+                .as_str()
+                .unwrap()
+                .contains("audio goes to ElevenLabs")
+        );
+        let key = settings
+            .iter()
+            .find(|r| r["id"] == "speech.cloudKey")
+            .unwrap();
         assert_eq!(key["action"], "speech.cloud.key.remove");
         set_cloud_key(None);
     }

@@ -123,7 +123,12 @@ impl ClientWatch {
                     let mut byte = 0u8;
                     // SAFETY: peeks at most one byte into a local; nothing is consumed.
                     let n = unsafe {
-                        libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT)
+                        libc::recv(
+                            fd,
+                            (&raw mut byte).cast(),
+                            1,
+                            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                        )
                     };
                     let would_block = n < 0
                         && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
@@ -942,6 +947,63 @@ impl Drop for LoopbackServer {
         self.shutdown();
     }
 }
+#[cfg(target_os = "linux")]
+struct ProcProcess {
+    uid: u32,
+    state: char,
+    parent: i32,
+    path: Option<PathBuf>,
+    args: Vec<String>,
+}
+
+/// A Linux process from `/proc`: its executable, parent and argv, with no
+/// dependence on `ps` output or platform-specific process APIs.
+#[cfg(target_os = "linux")]
+fn proc_process(pid: i32) -> Option<ProcProcess> {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = PathBuf::from(format!("/proc/{pid}"));
+    let stat = std::fs::read_to_string(root.join("stat")).ok()?;
+    // Field 2 is the command in parentheses and may itself contain spaces or
+    // parentheses; the final close parenthesis is the reliable boundary.
+    let close = stat.rfind(')')?;
+    let fields = stat[close + 1..].split_whitespace().collect::<Vec<_>>();
+    // After the close parenthesis: state is field 3, ppid field 4.
+    if fields.len() < 2 {
+        return None;
+    }
+    let state = fields[0].chars().next()?;
+    let parent = fields[1].parse().ok()?;
+    let uid = std::fs::metadata(&root).ok()?.uid();
+    let path = std::fs::read_link(root.join("exe")).ok();
+    let args = std::fs::read(root.join("cmdline"))
+        .ok()?
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    Some(ProcProcess {
+        uid,
+        state,
+        parent,
+        path,
+        args,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn is_legacy_headless_mcp_process(pid: i32) -> bool {
+    if pid <= 0 || pid == std::process::id() as i32 {
+        return false;
+    }
+    let my_uid = unsafe { libc::getuid() };
+    proc_process(pid).is_some_and(|process| {
+        process.uid == my_uid && process.args.iter().any(|arg| arg == FLAG_HEADLESS)
+    })
+}
+
+const FLAG_HEADLESS: &str = "--powermove-mcp";
+
+#[cfg(target_os = "macos")]
 fn is_legacy_headless_mcp_process(pid: i32) -> bool {
     if pid <= 0 || pid == std::process::id() as i32 {
         return false;
@@ -967,9 +1029,15 @@ fn is_legacy_headless_mcp_process(pid: i32) -> bool {
     let Ok(uid) = uid_str.parse::<u32>() else {
         return false;
     };
-    uid == my_uid && parts.any(|arg| arg == "--powermove-mcp")
+    uid == my_uid && parts.any(|arg| arg == FLAG_HEADLESS)
 }
 
+#[cfg(target_os = "linux")]
+fn pid_is_zombie(pid: i32) -> bool {
+    proc_process(pid).is_some_and(|process| process.state == 'Z')
+}
+
+#[cfg(target_os = "macos")]
 fn pid_is_zombie(pid: i32) -> bool {
     let Ok(output) = std::process::Command::new("ps")
         .args(["-o", "state=", "-p", &pid.to_string()])
@@ -983,6 +1051,28 @@ fn pid_is_zombie(pid: i32) -> bool {
             .starts_with('Z')
 }
 
+#[cfg(target_os = "linux")]
+fn process_description(pid: i32) -> String {
+    let Some(process) = proc_process(pid) else {
+        return format!("pid {pid} (no longer inspectable)");
+    };
+    let path = process
+        .path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "unknown path".into());
+    let parent = proc_process(process.parent)
+        .and_then(|parent| parent.path)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| format!("pid {}", process.parent));
+    format!("pid {pid} ({path}, parent {parent})")
+}
+
+#[cfg(target_os = "macos")]
+fn process_description(pid: i32) -> String {
+    format!("pid {pid}")
+}
+
 fn pid_has_exited(pid: i32) -> bool {
     pid_is_dead(pid) || pid_is_zombie(pid)
 }
@@ -994,6 +1084,11 @@ fn terminate_legacy_headless_mcp(pid: i32, timeout: Duration) -> bool {
     unsafe extern "C" {
         fn kill(pid: i32, signal: i32) -> i32;
     }
+    eprintln!(
+        "Powermove MCP: stopping legacy headless host {} on behalf of pid {}",
+        process_description(pid),
+        std::process::id()
+    );
     // SIGTERM = 15 on Darwin and Linux.
     let _ = unsafe { kill(pid, 15) };
     let deadline = std::time::Instant::now() + timeout;

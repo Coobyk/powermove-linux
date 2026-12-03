@@ -142,7 +142,7 @@ impl QuitRun {
     }
 }
 struct QuitCoordinator {
-    _delegate: objc2::rc::Retained<crate::platform::QuitDelegate>,
+    _delegate: crate::platform::Retained<crate::platform::QuitDelegate>,
     /// The viewers' last pictures still being written: a quit waits for
     /// them once, at its end, not window by window (each answers by its
     /// own deadline, `LAST_FRAME_WAIT`).
@@ -172,8 +172,8 @@ struct QuitCoordinator {
     /// A second Quit's prompt is showing: the window and its sheet, ended
     /// before the app terminates (AppKit refuses to while a sheet is up).
     asking_now: Option<(
-        objc2::rc::Retained<objc2_app_kit::NSWindow>,
-        objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        crate::platform::Retained<crate::platform::NSWindow>,
+        crate::platform::Retained<crate::platform::NSWindow>,
     )>,
     host: std::sync::Arc<crate::mcp::Host>,
 }
@@ -321,10 +321,11 @@ fn quit_entry(terminating: bool, quitting: bool, asking_now: bool, blocked: bool
 /// editor, a popover, Settings, the Store, a pop-out viewer), the editor it
 /// belongs to when there is one, and what to call it.
 struct Blocker {
-    window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+    window: crate::platform::Retained<crate::platform::NSWindow>,
     owner: Option<Entity<Controller>>,
     what: &'static str,
 }
+#[cfg(target_os = "macos")]
 fn find_blocker(cx: &mut App) -> Option<Blocker> {
     let mtm = objc2::MainThreadMarker::new()?;
     // Notices that ask nothing go first; a quit never stops at one.
@@ -355,6 +356,11 @@ fn find_blocker(cx: &mut App) -> Option<Blocker> {
     );
     Some(Blocker { window, owner, what })
 }
+#[cfg(not(target_os = "macos"))]
+fn find_blocker(_cx: &mut App) -> Option<Blocker> {
+    None
+}
+
 /// Brings the blocking window forward and says so in its editor.
 fn hold_quit(blocker: Blocker, quitting: bool, cx: &mut App) {
     crate::diag::line(serde_json::json!({"quit":"held", "by":blocker.what, "quitting":quitting}));
@@ -368,8 +374,12 @@ fn hold_quit(blocker: Blocker, quitting: bool, cx: &mut App) {
 }
 /// `pm_shell::bring_forward`, except a development lane launched in the
 /// background, which takes no focus.
-fn bring_forward(window: &objc2_app_kit::NSWindow) {
-    if !gpui_macos::child_window::would_hold() {
+fn bring_forward(window: &crate::platform::NSWindow) {
+    #[cfg(target_os = "macos")]
+    let held = gpui_macos::child_window::would_hold();
+    #[cfg(not(target_os = "macos"))]
+    let held = false;
+    if !held {
         pm_shell::bring_forward(window);
     }
 }
@@ -582,16 +592,22 @@ fn next_quit(cx: &mut App) {
 /// watching) or a development lane in the background.
 fn hide_for_quit(cx: &mut App) {
     let q = cx.global_mut::<QuitCoordinator>();
-    if q.hidden || q.terminating || gpui_macos::child_window::would_hold() {
+    #[cfg(target_os = "macos")]
+    let sheet_hold = gpui_macos::child_window::would_hold();
+    #[cfg(not(target_os = "macos"))]
+    let sheet_hold = false;
+    if q.hidden || q.terminating || sheet_hold {
         return;
     }
     q.hidden = true;
+    #[cfg(target_os = "macos")]
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         objc2_app_kit::NSApplication::sharedApplication(mtm).hide(None);
     }
 }
 /// The app shown again after a quit hid it (cancelled, or about to ask).
 fn show_app() {
+    #[cfg(target_os = "macos")]
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         objc2_app_kit::NSApplication::sharedApplication(mtm).unhide(None);
     }
@@ -877,6 +893,7 @@ fn finish_quit(cx: &mut App) {
                 // A second Quit's prompt would hold the termination.
                 if let Some((window, sheet)) = cx.global_mut::<QuitCoordinator>().asking_now.take()
                 {
+                    #[cfg(target_os = "macos")]
                     window.endSheet_returnCode(&sheet, objc2_app_kit::NSModalResponseAbort);
                 }
                 allow_quit(cx);
@@ -1183,6 +1200,7 @@ impl Controller {
     }
     /// This window in front (its tab selected), so what a close waits on is
     /// seen. Not in a development lane launch, which never takes the front.
+    #[cfg(target_os = "macos")]
     fn show_window(&self) {
         if !gpui_macos::child_window::would_hold() {
             // Hidden (Hide Powermove): it comes forward when the person shows the app.
@@ -1195,6 +1213,11 @@ impl Controller {
             });
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    fn show_window(&self) {
+        pm_shell::show_in_tab_group(&self.host.borrow().window);
+    }
+
     /// A quit stopped at a question in this window: the app comes forward
     /// (unhidden, active) with this window key and its tab chosen, and beeps.
     fn bring_forward(&self) {
@@ -1367,7 +1390,8 @@ impl Controller {
         if cancelling_open {
             let window = &self.host.borrow().window;
             if let Some(sheet) = window.attachedSheet() {
-                window.endSheet_returnCode(&sheet, objc2_app_kit::NSModalResponseAbort);
+                #[cfg(target_os = "macos")]
+                    window.endSheet_returnCode(&sheet, objc2_app_kit::NSModalResponseAbort);
             }
         }
         let asking = !cancelling_open && (self.recovery_pending
@@ -1411,7 +1435,8 @@ impl Controller {
         if quit_now_here
             && let Some((window, sheet)) = cx.global_mut::<QuitCoordinator>().asking_now.take()
         {
-            window.endSheet_returnCode(&sheet, objc2_app_kit::NSModalResponseAbort);
+            #[cfg(target_os = "macos")]
+                    window.endSheet_returnCode(&sheet, objc2_app_kit::NSModalResponseAbort);
         }
         match state {
             CloseState::Saving => {
@@ -1575,16 +1600,19 @@ impl Controller {
         self.closing_note = None;
         self.home = false;
         self.start_builtins(cx);
-        let layer = metal::MetalLayer::new();
-        if pm_engine_service::layers::configure_layer(
-            objc2::MainThreadMarker::new().unwrap(),
-            &layer,
-            &self.engine.metal_device(),
-        )
-        .is_ok()
+        #[cfg(target_os = "macos")]
         {
-            self.host.borrow_mut().replace_viewer_layer(layer);
-            self.main_output.set(None);
+            let layer = metal::MetalLayer::new();
+            if pm_engine_service::layers::configure_layer(
+                objc2::MainThreadMarker::new().unwrap(),
+                &layer,
+                &self.engine.metal_device(),
+            )
+            .is_ok()
+            {
+                self.host.borrow_mut().replace_viewer_layer(layer);
+                self.main_output.set(None);
+            }
         }
         self.message = "No project".into();
         if let Some(shell) = self.shell.as_ref().and_then(gpui::WeakEntity::upgrade) {

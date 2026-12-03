@@ -1484,7 +1484,24 @@ fn idle_video_capacity_admits_still_prefetch_and_keeps_its_texture() {
     let pipelines = Pipelines::new(&gpu.device);
     let mut media = MediaCache::new(&gpu.device);
     let still = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/still-red.png");
-    let decoded = pm_media::image::imageio::decoded_bytes_estimate(&still).unwrap();
+    let decoded = {
+        #[cfg(target_os = "macos")]
+        {
+            pm_media::image::imageio::decoded_bytes_estimate(&still).unwrap()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let image = pm_media::image::read(&still, &pm_media::pool::FramePool::new(0)).unwrap();
+            let sample = if image.float {
+                4
+            } else if image.bit_depth > 8 {
+                2
+            } else {
+                1
+            };
+            image.frame.format.width * image.frame.format.height * 4 * sample
+        }
+    };
     let lease = MediaLease {
         frame_cache: decoded / 2,
         decoders: decoded * 16,

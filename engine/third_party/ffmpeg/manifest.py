@@ -2,7 +2,7 @@
 
 The manifest records what was built and from what: pinned source versions and
 checksums, the exact FFmpeg configure flags, the toolchain, and a checksum,
-install name, and dependency list for every shipped binary. It carries no
+install name/SONAME, and dependency list for every shipped binary. It carries no
 timestamps or local paths, so two identical builds produce identical manifests.
 """
 
@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -26,20 +27,24 @@ def otool(flag, path):
     return subprocess.run(["otool", flag, path], check=True, capture_output=True, text=True).stdout
 
 
-def linked_libraries(path):
+def readelf(path):
+    return subprocess.run(["readelf", "-d", path], check=True, capture_output=True, text=True).stdout
+
+
+def darwin_linked_libraries(path):
     """`otool -L` entries, without the file's own install name."""
     lines = otool("-L", path).splitlines()[1:]
     names = [line.strip().split(" (compatibility")[0] for line in lines if line.strip()]
-    own = install_name(path)
+    own = darwin_install_name(path)
     return [name for name in names if name != own]
 
 
-def install_name(path):
+def darwin_install_name(path):
     lines = otool("-D", path).splitlines()[1:]
     return lines[0].strip() if lines else None
 
 
-def rpaths(path):
+def darwin_rpaths(path):
     out, result, pending = otool("-l", path).splitlines(), [], False
     for line in out:
         line = line.strip()
@@ -51,7 +56,7 @@ def rpaths(path):
     return result
 
 
-def min_os(path):
+def darwin_min_os(path):
     out = otool("-l", path).splitlines()
     for index, line in enumerate(out):
         if line.strip() == "cmd LC_BUILD_VERSION":
@@ -62,9 +67,45 @@ def min_os(path):
     return None
 
 
+def elf_tag(path, tag):
+    match = re.search(rf"\({tag}\).*\[(.*)\]", readelf(path))
+    return match.group(1) if match else None
+
+
+def elf_install_name(path):
+    return elf_tag(path, "SONAME")
+
+
+def elf_linked_libraries(path):
+    return re.findall(r"\(NEEDED\).*\[(.*)\]", readelf(path))
+
+
+def elf_rpaths(path):
+    values = []
+    for tag in ("RPATH", "RUNPATH"):
+        value = elf_tag(path, tag)
+        if value:
+            values.extend(part for part in value.split(":") if part)
+    return values
+
+
 def read_tsv(path):
     with open(path, encoding="utf-8") as handle:
         return [line.rstrip("\n").split("\t") for line in handle if line.strip()]
+
+
+def platform_from_target(target):
+    if target.endswith("-apple-darwin"):
+        return "macos"
+    if target.endswith("-linux-gnu"):
+        return "linux"
+    raise ValueError(f"unsupported target triple: {target}")
+
+
+def is_library_output(name, platform):
+    if platform == "macos":
+        return name.endswith(".dylib")
+    return name.endswith(".so") or ".so." in name
 
 
 def main():
@@ -75,7 +116,14 @@ def main():
     parser.add_argument("--configure-flags", required=True)
     parser.add_argument("--buildconf", required=True)
     parser.add_argument("--ffmpeg-version", required=True)
+    parser.add_argument("--target")
     args = parser.parse_args()
+
+    target = args.target or os.environ.get("PM_FFMPEG_TARGET_TRIPLE")
+    if not target:
+        # Backwards-compatible fallback for the original macOS-only build.
+        target = "x86_64-apple-darwin" if os.environ.get("PM_FFMPEG_ARCH") == "x86_64" else "aarch64-apple-darwin"
+    platform = platform_from_target(target)
 
     out = os.path.abspath(args.out)
     ffmpeg = os.path.join(out, "bin", "ffmpeg")
@@ -90,6 +138,17 @@ def main():
     ]
     toolchain = {key: value for key, value in read_tsv(args.toolchain)}
 
+    if platform == "macos":
+        install_name = darwin_install_name
+        rpaths = darwin_rpaths
+        linked_libraries = darwin_linked_libraries
+        minimum_os = darwin_min_os
+    else:
+        install_name = elf_install_name
+        rpaths = elf_rpaths
+        linked_libraries = elf_linked_libraries
+        minimum_os = lambda _path: None
+
     outputs = []
     for folder in ("bin", "lib"):
         root = os.path.join(out, folder)
@@ -97,7 +156,7 @@ def main():
             path = os.path.join(root, name)
             if os.path.islink(path) or not os.path.isfile(path):
                 continue
-            if folder == "lib" and not name.endswith(".dylib"):
+            if folder == "lib" and not is_library_output(name, platform):
                 continue
             outputs.append({
                 "path": f"{folder}/{name}",
@@ -105,7 +164,7 @@ def main():
                 "bytes": os.path.getsize(path),
                 "install_name": install_name(path),
                 "rpaths": rpaths(path),
-                "min_macos": min_os(path),
+                "min_macos": minimum_os(path),
                 "links": linked_libraries(path),
             })
     symlinks = {
@@ -116,7 +175,7 @@ def main():
 
     manifest = {
         "schema": 1,
-        "target": "x86_64-apple-darwin" if os.environ.get("PM_FFMPEG_ARCH") == "x86_64" else "aarch64-apple-darwin",
+        "target": target,
         "ffmpeg": {
             "version": args.ffmpeg_version,
             "license": license_statement,

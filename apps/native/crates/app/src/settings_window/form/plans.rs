@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! Settings › Account's plans on Free, after the website's pricing cards:
 //! Free, the plan the account is on, as a quiet Settings card; each plan the
 //! backend offers as the highlighted card, dark in both appearances with the
@@ -415,13 +417,14 @@ fn draw_card(plan: &Plan, card: NSRect, r: f64, dark: bool, pixel: f64) {
     let (x, width) = (card.origin.x + p, card.size.width - 2. * p);
     let at = layout(&ty, plan, width);
     let top = card.origin.y;
-    if white
-        && let Some((wm, wm_w)) = pm_shell::brand::aerolite_wordmark_ns(20.)
-    {
+    if white && let Some((wm, wm_w)) = pm_shell::brand::aerolite_wordmark_ns(20.) {
         let fit_w = wm_w.min(width);
         let fit_h = 20. * (fit_w / wm_w.max(1.));
         wm.drawInRect(NSRect::new(
-            NSPoint::new(x, top + p - top_trim(&ty) - (fit_h - line_height(&ty.name)) * 0.45),
+            NSPoint::new(
+                x,
+                top + p - top_trim(&ty) - (fit_h - line_height(&ty.name)) * 0.45,
+            ),
             NSSize::new(fit_w, fit_h),
         ));
     } else {

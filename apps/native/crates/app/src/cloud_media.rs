@@ -33,12 +33,23 @@ const SF_DATALESS: u32 = 0x4000_0000;
 /// The file `path` resolves to (through any symlinks) and its `st_flags`:
 /// a link to a placeholder is a placeholder, whatever the link's own flags.
 fn target_flags(path: &Path) -> Option<(PathBuf, u32)> {
-    use std::os::macos::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
-    meta.is_file().then(|| {
-        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-        (resolved, meta.st_flags())
-    })
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        meta.is_file().then(|| {
+            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+            (resolved, meta.st_flags())
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let meta = std::fs::metadata(path).ok()?;
+        meta.is_file().then(|| {
+            let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+            (resolved, 0)
+        })
+    }
 }
 impl CloudFiles for Platform {
     fn provider(&self, path: &Path) -> Option<String> {
@@ -223,23 +234,35 @@ impl Controller {
                 Button::new("Not Now", false).cancel(),
             ],
         );
-        let checkbox: std::rc::Rc<
-            std::cell::RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSButton>>>,
-        > = Default::default();
-        let keep = checkbox.clone();
-        let answer = alert.sheet_with(&self.host.borrow().window.clone(), move |a| {
-            a.setShowsSuppressionButton(true);
-            if let Some(b) = a.suppressionButton() {
-                b.setTitle(&objc2_foundation::NSString::from_str(PREFERENCE));
-                *keep.borrow_mut() = Some(b);
-            }
-        });
+        #[cfg(target_os = "macos")]
+        let (answer, checkbox) = {
+            let checkbox: std::rc::Rc<
+                std::cell::RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSButton>>>,
+            > = Default::default();
+            let keep = checkbox.clone();
+            let answer = alert.sheet_with(&self.host.borrow().window.clone(), move |a| {
+                a.setShowsSuppressionButton(true);
+                if let Some(b) = a.suppressionButton() {
+                    b.setTitle(&objc2_foundation::NSString::from_str(PREFERENCE));
+                    *keep.borrow_mut() = Some(b);
+                }
+            });
+            (answer, checkbox)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let answer = {
+            let _ = PREFERENCE;
+            alert.sheet(&self.host.borrow().window.clone())
+        };
         cx.spawn(async move |this, cx| {
             let download = answer.recv().await == Ok(Some(true));
+            #[cfg(target_os = "macos")]
             let always = checkbox
                 .borrow()
                 .as_ref()
                 .is_some_and(|b| b.state() == objc2_app_kit::NSControlStateValueOn);
+            #[cfg(not(target_os = "macos"))]
+            let always = false;
             let _ = this.update(cx, |v, cx| {
                 // Checking the box opts into later openings even when this
                 // batch waits (v1).

@@ -1,7 +1,8 @@
 #!/bin/sh
 # Real-time deadline tests. They are `#[ignore]`d in the default run because a
 # loaded, shared machine cannot honour them; their correctness halves run by
-# default. Run this on an otherwise idle Mac before a release: every test must pass.
+# default. Run this on an otherwise idle machine (macOS or Linux) before a
+# release: every test must pass.
 set -eu
 cd "$(dirname "$0")/.."
 cargo +1.96.1 test --locked -p pm-audio --test playback -- --ignored --exact --test-threads=1 \

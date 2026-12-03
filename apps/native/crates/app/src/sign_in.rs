@@ -6,8 +6,7 @@
 //! block; the registry calls are `cloud`'s (`send_code`, `verify_code`,
 //! Google's return link, the handle).
 use gpui::{AnyWindowHandle, App, AppContext as _, Bounds, Entity, WindowBounds, WindowKind};
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
+use crate::platform::{NSWindow, Retained};
 use pm_shell::welcome::{Button, Frame, SignIn as SignInFrame, SignInStage};
 use pm_shell::welcome_view::{OnAction, WelcomeView, sheet_size};
 use std::{

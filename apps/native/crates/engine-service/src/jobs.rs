@@ -569,14 +569,20 @@ fn disk_reserve() -> u64 {
     DISK_RESERVE
 }
 /// Space an export may use on the volume that will hold `destination` (its
-/// nearest existing ancestor: a PNG folder does not exist yet). This is the
-/// figure Finder shows: free space plus what macOS purges on demand.
+/// nearest existing ancestor: a PNG folder does not exist yet). On macOS this
+/// is the figure Finder shows: free space plus what the system purges on
+/// demand; elsewhere it is the space available to this user.
 pub(crate) fn free_bytes(destination: &Path) -> Result<u64> {
-    use objc2_foundation::{NSNumber, NSString, NSURL};
     let volume = destination
         .ancestors()
         .find(|p| p.exists())
         .ok_or_else(|| anyhow::anyhow!("export destination has no existing folder"))?;
+    free_bytes_at(volume)
+}
+
+#[cfg(target_os = "macos")]
+fn free_bytes_at(volume: &Path) -> Result<u64> {
+    use objc2_foundation::{NSNumber, NSString, NSURL};
     objc2::rc::autoreleasepool(|_| {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&volume.to_string_lossy()));
         let mut value = None;
@@ -593,6 +599,29 @@ pub(crate) fn free_bytes(destination: &Path) -> Result<u64> {
             .map(|n| n.unsignedLongLongValue())
             .ok_or_else(|| anyhow::anyhow!("the destination volume does not report free space"))
     })
+}
+
+#[cfg(target_os = "linux")]
+fn free_bytes_at(volume: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(volume.as_os_str().as_bytes())
+        .map_err(|_| anyhow::anyhow!("the destination path contains NUL"))?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a valid NUL-terminated path and `stats` is writable.
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: statvfs returned success, so the storage is initialized.
+    let stats = unsafe { stats.assume_init() };
+    u64::try_from(stats.f_bavail as u128 * stats.f_frsize as u128)
+        .map_err(|_| anyhow::anyhow!("the destination volume free space overflows u64"))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn free_bytes_at(_volume: &Path) -> Result<u64> {
+    Err(anyhow::anyhow!(
+        "the destination volume does not report free space on this platform"
+    ))
 }
 /// Stops an export (through `cancel`) once `free` drops below `reserve`,
 /// checking every `every` until `finished`.

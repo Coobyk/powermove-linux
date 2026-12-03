@@ -120,12 +120,12 @@ pub fn make_attachment(
         cropped
     } else {
         let pool = pm_media::pool::FramePool::new(0);
-        let still = pm_media::image::imageio::read_preview(path, &pool, (EDGE * 4) as u32).ok()?;
+        let still = pm_media::image::read_preview(path, &pool, (EDGE * 4) as u32).ok()?;
         let (w, h) = (still.frame.format.width, still.frame.format.height);
         if w == 0 || h == 0 {
             return None;
         }
-        let unit = pm_media::image::imageio::rgba_unit(&still.frame).ok()?;
+        let unit = pm_media::image::rgba_unit(&still.frame).ok()?;
         let side = w.min(h);
         let (ox, oy) = ((w - side) / 2, (h - side) / 2);
         let mut rgba = Vec::with_capacity(EDGE * EDGE * 4);
@@ -389,7 +389,7 @@ fn svg_rgba(path: &Path, max_edge: u32) -> Option<(usize, usize, Vec<u8>)> {
     let h = (sh * scale).round().clamp(1., f64::from(max_edge)) as u32;
     let pool = pm_media::pool::FramePool::new(0);
     let still = doc.render(w, h, &pool).ok()?;
-    let unit = pm_media::image::imageio::rgba_unit(&still.frame).ok()?;
+    let unit = pm_media::image::rgba_unit(&still.frame).ok()?;
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
     for px in unit.chunks_exact(4) {
         let a = px[3].clamp(0., 1.);
@@ -412,10 +412,10 @@ fn still(path: &Path, ffmpeg: Option<&Path>) -> Option<Picture> {
         return Some(fitted(w, h, &rgba));
     }
     let pool = pm_media::pool::FramePool::new(0);
-    match pm_media::image::imageio::read_preview(path, &pool, WIDTH) {
+    match pm_media::image::read_preview(path, &pool, WIDTH) {
         Ok(still) => {
             let (w, h) = (still.frame.format.width, still.frame.format.height);
-            let unit = pm_media::image::imageio::rgba_unit(&still.frame).ok()?;
+            let unit = pm_media::image::rgba_unit(&still.frame).ok()?;
             let rgba: Vec<u8> = unit
                 .iter()
                 .map(|v| (v.clamp(0., 1.) * 255.).round() as u8)

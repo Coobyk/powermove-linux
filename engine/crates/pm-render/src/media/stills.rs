@@ -201,11 +201,40 @@ fn decode(
     // was decoded ahead and the frame meeting it decoded it (50-90 ms).
     // Its real size is checked against the allowance again once decoded.
     let known = super::still_facts_at(path, (key.1, key.2));
-    let estimate = match key.3.normalized(known.as_ref()).edge {
-        Some(edge) => pm_media::image::imageio::preview_bytes_estimate(path, edge),
-        None => pm_media::image::imageio::decoded_bytes_estimate(path),
-    }
-    .ok();
+    let estimate = {
+        #[cfg(target_os = "macos")]
+        {
+            match key.3.normalized(known.as_ref()).edge {
+                Some(edge) => pm_media::image::imageio::preview_bytes_estimate(path, edge),
+                None => pm_media::image::imageio::decoded_bytes_estimate(path),
+            }
+            .ok()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Linux has no ImageIO header service. Use facts already read for
+            // this stamp when available; otherwise leave the size unknown and
+            // serialize admission rather than decoding a still just to size it.
+            known.as_ref().and_then(|r| r.as_ref().ok()).and_then(|facts| {
+                let sample = if facts.float {
+                    4
+                } else if facts.deep {
+                    2
+                } else {
+                    1
+                };
+                let whole = facts.size.0.checked_mul(facts.size.1)?.checked_mul(4 * sample)?;
+                Some(match key.3.normalized(known.as_ref()).edge {
+                    Some(edge) => {
+                        let longest = facts.size.0.max(facts.size.1).max(1) as f64;
+                        let ratio = (f64::from(edge) / longest).min(1.0);
+                        (whole as f64 * ratio * ratio).ceil() as usize
+                    }
+                    None => whole,
+                })
+            })
+        }
+    };
     let reserved = match estimate {
         Some(size) => {
             let admitted = shared
@@ -261,12 +290,26 @@ fn decode(
     // whole of it.
     let edge = key.3.normalized(Some(&facts)).edge;
     let decoded = match (edge, whole) {
-        (Some(edge), whole) => pm_media::image::imageio::read_preview(path, pool, edge)
-            .map(|still| (still, Some(edge)))
-            .or_else(|_| match whole {
-                Some(whole) => Ok((whole, None)),
-                None => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
-            }),
+        (Some(edge), whole) => {
+            #[cfg(target_os = "macos")]
+            {
+                pm_media::image::imageio::read_preview(path, pool, edge)
+                    .map(|still| (still, Some(edge)))
+                    .or_else(|_| match whole {
+                        Some(whole) => Ok((whole, None)),
+                        None => pm_media::image::read_with(path, pool, rendition)
+                            .map(|s| (s, None)),
+                    })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = edge;
+                match whole {
+                    Some(whole) => Ok((whole, None)),
+                    None => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
+                }
+            }
+        }
         (None, Some(whole)) => Ok((whole, None)),
         (None, None) => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
     };
@@ -787,6 +830,7 @@ mod tests {
     /// A preview is admitted at the preview's size: a still whose whole
     /// decode outgrows the allowance (a heavy project's few MB while
     /// playing) is still decoded ahead at the edge its frame reads.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_preview_is_admitted_at_its_own_size() {
         let (path, stamp) = fixture();
@@ -867,6 +911,7 @@ mod tests {
         let (path, stamp) = fixture();
         let pool = FramePool::new(0);
         let one = bytes_of(&pm_media::image::read(&path, &pool).unwrap());
+        #[cfg(target_os = "macos")]
         assert_eq!(
             pm_media::image::imageio::decoded_bytes_estimate(&path).unwrap(),
             one,

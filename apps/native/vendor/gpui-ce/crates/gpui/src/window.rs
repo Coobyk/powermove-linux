@@ -5840,10 +5840,9 @@ impl Window {
         });
     }
 
-    /// Paint an engine texture, preserving its producer fence and completion lease.
-    #[cfg(target_os = "macos")]
+    /// Paint an engine texture, preserving its producer synchronization and lifetime.
     pub fn paint_texture(&mut self, bounds: Bounds<Pixels>, texture: Arc<crate::NativeTexture>) {
-        self.paint_surface(bounds, crate::SurfaceSource::NativeTexture(texture));
+        self.paint_surface(bounds, crate::SurfaceSource::from(texture));
     }
 
     /// Removes an image from the sprite atlas.

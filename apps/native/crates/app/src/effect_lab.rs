@@ -3,14 +3,18 @@
 //! prepared here. One GPU renderer serves the entire sweep.
 use crate::mcp_services::{Rgba, decode_png, fit, image, png};
 use anyhow::{Result, anyhow, bail, ensure};
+#[cfg(target_os = "macos")]
 use objc2::runtime::AnyObject;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSColor, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSGraphicsContext,
 };
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSAttributedString, NSDictionary, NSPoint, NSString};
 use pm_mcp::effect_lab::{Backdrop, Context, Request, Shape};
 use pm_mcp::services::ToolOutput;
@@ -587,6 +591,7 @@ impl Sheet {
 }
 
 /// AppKit paints the system font into a memory-only bitmap on the MCP worker.
+#[cfg(target_os = "macos")]
 fn paint_label(
     width: u32,
     height: u32,
@@ -665,6 +670,118 @@ fn paint_label(
             None => title,
         },
     ))
+}
+
+/// Linux effect-lab sheets use a small embedded bitmap font. It is deliberately
+/// modest, but keeps labels readable without AppKit or a font-stack dependency
+/// on the MCP worker.
+#[cfg(not(target_os = "macos"))]
+fn paint_label(
+    width: u32,
+    height: u32,
+    title: &str,
+    score: Option<&str>,
+) -> Result<(Vec<u8>, String)> {
+    let mut pixels = [26, 26, 26, 255].repeat((width * height) as usize);
+    let padding = if width < 64 { 3usize } else { 8usize };
+    let glyph = 5usize;
+    let advance = 6usize;
+    let score_width = score.map_or(0, |s| s.len() * advance);
+    let stacked = height == 44;
+    let mut max_chars = (width as usize).saturating_sub(2 * padding) / advance;
+    if !stacked && score.is_some() {
+        max_chars = max_chars.saturating_sub(score_width / advance + 2);
+    }
+    let mut title = title.to_owned();
+    if title.len() > max_chars && max_chars > 1 {
+        title.truncate(max_chars.saturating_sub(1));
+        title.push('…');
+    }
+    let white = [235, 235, 235, 255];
+    let mut put = |text: &str, x0: usize, y0: usize, pixels: &mut [u8]| {
+        for (n, ch) in text.chars().enumerate() {
+            if ch == ' ' {
+                continue;
+            }
+            let x = x0 + n * advance;
+            let bits = bitmap_glyph(ch);
+            for (row, bits) in bits.iter().enumerate() {
+                for col in 0..4 {
+                    if bits & (1 << (3 - col)) == 0 {
+                        continue;
+                    }
+                    for dy in 0..2 {
+                        let y = y0 + row * 2 + dy;
+                        let xx = x + col;
+                        if y < height as usize && xx < width as usize {
+                            let at = (y * width as usize + xx) * 4;
+                            pixels[at..at + 4].copy_from_slice(&white);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let row_height = if stacked { 22usize } else { height as usize };
+    let y = ((row_height.saturating_sub(glyph * 2)) / 2) + if stacked { row_height } else { 0 };
+    put(&title, padding, y, &mut pixels);
+    if let Some(score) = score {
+        let x = (width as usize)
+            .saturating_sub(padding + score_width)
+            .max(padding);
+        put(score, x, (row_height.saturating_sub(glyph * 2)) / 2, &mut pixels);
+    }
+    Ok((
+        pixels,
+        match score {
+            Some(score) => format!("{title} · {score}"),
+            None => title,
+        },
+    ))
+}
+
+/// Four columns by seven rows, enough for compact sheet labels. Unknown
+/// letters use a simple filled lozenge rather than dropping the character.
+#[cfg(not(target_os = "macos"))]
+fn bitmap_glyph(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        '0' => [0b1110, 0b1001, 0b1001, 0b1001, 0b1001, 0b1001, 0b1110],
+        '1' => [0b0100, 0b1100, 0b0100, 0b0100, 0b0100, 0b0100, 0b1110],
+        '2' => [0b1110, 0b0001, 0b0001, 0b1110, 0b1000, 0b1000, 0b1111],
+        '3' => [0b1110, 0b0001, 0b0001, 0b0110, 0b0001, 0b0001, 0b1110],
+        '4' => [0b1001, 0b1001, 0b1001, 0b1111, 0b0001, 0b0001, 0b0001],
+        '5' => [0b1111, 0b1000, 0b1000, 0b1110, 0b0001, 0b0001, 0b1110],
+        '6' => [0b1110, 0b1000, 0b1000, 0b1110, 0b1001, 0b1001, 0b1110],
+        '7' => [0b1111, 0b0001, 0b0001, 0b0010, 0b0100, 0b0100, 0b0100],
+        '8' => [0b1110, 0b1001, 0b1001, 0b1110, 0b1001, 0b1001, 0b1110],
+        '9' => [0b1110, 0b1001, 0b1001, 0b0111, 0b0001, 0b0001, 0b1110],
+        'A' => [0b0110, 0b1001, 0b1001, 0b1111, 0b1001, 0b1001, 0b1001],
+        'B' => [0b1110, 0b1001, 0b1001, 0b1110, 0b1001, 0b1001, 0b1110],
+        'C' => [0b0111, 0b1000, 0b1000, 0b1000, 0b1000, 0b1000, 0b0111],
+        'D' => [0b1110, 0b1001, 0b1001, 0b1001, 0b1001, 0b1001, 0b1110],
+        'E' => [0b1111, 0b1000, 0b1000, 0b1110, 0b1000, 0b1000, 0b1111],
+        'F' => [0b1111, 0b1000, 0b1000, 0b1110, 0b1000, 0b1000, 0b1000],
+        'G' => [0b0111, 0b1000, 0b1000, 0b1011, 0b1001, 0b1001, 0b0111],
+        'H' => [0b1001, 0b1001, 0b1001, 0b1111, 0b1001, 0b1001, 0b1001],
+        'I' => [0b1110, 0b0100, 0b0100, 0b0100, 0b0100, 0b0100, 0b1110],
+        'L' => [0b1000, 0b1000, 0b1000, 0b1000, 0b1000, 0b1000, 0b1111],
+        'M' => [0b1001, 0b1111, 0b1111, 0b1001, 0b1001, 0b1001, 0b1001],
+        'N' => [0b1001, 0b1101, 0b1101, 0b1011, 0b1011, 0b1001, 0b1001],
+        'O' => [0b0110, 0b1001, 0b1001, 0b1001, 0b1001, 0b1001, 0b0110],
+        'P' => [0b1110, 0b1001, 0b1001, 0b1110, 0b1000, 0b1000, 0b1000],
+        'R' => [0b1110, 0b1001, 0b1001, 0b1110, 0b1010, 0b1001, 0b1001],
+        'S' => [0b0111, 0b1000, 0b1000, 0b0110, 0b0001, 0b0001, 0b1110],
+        'T' => [0b1111, 0b0100, 0b0100, 0b0100, 0b0100, 0b0100, 0b0100],
+        'U' => [0b1001, 0b1001, 0b1001, 0b1001, 0b1001, 0b1001, 0b0110],
+        'V' => [0b1001, 0b1001, 0b1001, 0b1001, 0b1001, 0b0110, 0b0110],
+        'W' => [0b1001, 0b1001, 0b1001, 0b1001, 0b1111, 0b1111, 0b1001],
+        'Y' => [0b1001, 0b1001, 0b0110, 0b0100, 0b0100, 0b0100, 0b0100],
+        '.' => [0, 0, 0, 0, 0, 0b0100, 0b0100],
+        '-' => [0, 0, 0, 0b1110, 0, 0, 0],
+        '·' => [0, 0, 0, 0b0100, 0, 0, 0],
+        '…' => [0, 0, 0, 0, 0, 0b0101, 0],
+        _ => [0b0110, 0b1001, 0b1001, 0b1001, 0b1001, 0b1001, 0b0110],
+    }
 }
 
 #[cfg(test)]

@@ -15,12 +15,14 @@
 //!   every write under the main and original profiles and to the original
 //!   project files (and the files saving one makes beside it), for the app
 //!   and every process it starts.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
+#[cfg(target_os = "macos")]
+use std::os::unix::ffi::OsStrExt;
 use std::{
-    ffi::CString,
     fs,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -276,24 +278,32 @@ fn clone_tree(from: &Path, to: &Path, root: bool, files: &mut usize) -> Result<(
     Ok(())
 }
 /// `<sys/clonefile.h>`: clone a link itself, never its target.
+#[cfg(target_os = "macos")]
 const CLONE_NOFOLLOW: u32 = 0x0001;
 /// An APFS clone (shared blocks, its own copy of the metadata); a plain copy
 /// on a volume without clones.
 fn clone_file(from: &Path, to: &Path) -> Result<()> {
-    let (a, b) = (c_path(from)?, c_path(to)?);
-    // SAFETY: two owned NUL-terminated paths; CLONE_NOFOLLOW clones a link itself.
-    if unsafe { libc::clonefile(a.as_ptr(), b.as_ptr(), CLONE_NOFOLLOW) } == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ENOTSUP) | Some(libc::EXDEV) => {
-            fs::copy(from, to)?;
-            Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        let (a, b) = (c_path(from)?, c_path(to)?);
+        // SAFETY: two owned NUL-terminated paths; CLONE_NOFOLLOW clones a link itself.
+        if unsafe { libc::clonefile(a.as_ptr(), b.as_ptr(), CLONE_NOFOLLOW) } == 0 {
+            return Ok(());
         }
-        _ => Err(anyhow::Error::new(error).context(format!("cloning {}", from.display()))),
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ENOTSUP) | Some(libc::EXDEV) => {}
+            _ => {
+                return Err(
+                    anyhow::Error::new(error).context(format!("cloning {}", from.display()))
+                );
+            }
+        }
     }
+    fs::copy(from, to)?;
+    Ok(())
 }
+#[cfg(target_os = "macos")]
 fn c_path(path: &Path) -> Result<CString> {
     CString::new(path.as_os_str().as_bytes()).context("path holds a NUL byte")
 }
@@ -666,11 +676,17 @@ impl Guard {
                 unsafe { sandbox_free_error(error) };
                 text
             };
-            bail!("Powermove Preview couldn’t protect Powermove’s library: {reason}");
+            anyhow::bail!("Powermove Preview couldn’t protect Powermove’s library: {reason}");
         }
         // SAFETY: set once at startup, before this process starts any thread
         // that reads the environment; children inherit it with the rule.
         unsafe { std::env::set_var(GUARDED, "1") };
+        Ok(())
+    }
+    /// No process-wide write sandbox exists here yet; the recorded paths stay
+    /// the contract other confinement can enforce. Applying is a no-op.
+    #[cfg(not(target_os = "macos"))]
+    pub fn apply(&self) -> Result<()> {
         Ok(())
     }
 }

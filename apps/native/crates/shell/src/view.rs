@@ -20,6 +20,13 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+#[cfg(not(target_os = "macos"))]
+fn autoreleasepool<T>(f: impl FnOnce(()) -> T) -> T {
+    f(())
+}
+#[cfg(target_os = "macos")]
+use objc2::rc::autoreleasepool;
+
 #[path = "still_drag.rs"]
 mod still_drag;
 
@@ -245,7 +252,8 @@ struct WorkspaceView(WeakEntity<Editor>);
 
 impl Render for WorkspaceView {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.0.update(cx, |editor, cx| editor.render_workspace(w, cx))
+        self.0
+            .update(cx, |editor, cx| editor.render_workspace(w, cx))
             .unwrap_or_else(|_| div().into_any_element())
     }
 }
@@ -633,7 +641,8 @@ impl Editor {
 
     /// Save the layout in its workspace record and session.
     pub fn save(&mut self) {
-        self.dismissed_panels.retain(|id| self.layout.find(id).is_none());
+        self.dismissed_panels
+            .retain(|id| self.layout.find(id).is_none());
         let after = self.workspace_with_layout(&self.layout);
         if after != self.record {
             self.commit(after);
@@ -753,7 +762,11 @@ impl Editor {
         // Otherwise saving an old/new project writes a null workspace and
         // opening it later inherits whichever global layout is current then.
         if self.workspaces.project_id.is_some()
-            && !self.workspaces.project.as_ref().is_some_and(workspace::usable)
+            && !self
+                .workspaces
+                .project
+                .as_ref()
+                .is_some_and(workspace::usable)
         {
             if self.pending.is_empty() {
                 self.show_record(target.clone());
@@ -878,7 +891,9 @@ impl Editor {
             tab_index: host.tab_index(),
             pages: host.page_ids(),
             fullscreen: host.is_fullscreen(),
-            name: (!self.project.is_empty()).then(|| host.shown_project_name()).flatten(),
+            name: (!self.project.is_empty())
+                .then(|| host.shown_project_name())
+                .flatten(),
         })
     }
     /// Queues this window's state for the shared session file (other windows
@@ -951,9 +966,13 @@ impl Editor {
                 remembered.push((id.to_owned(), layout::readable_title(id)));
             }
         }
-        layout::Panels::new(contributed).with_remembered(remembered).while_loading(
-            self.integration.as_ref().is_some_and(|i| i.panels_loading(cx)),
-        )
+        layout::Panels::new(contributed)
+            .with_remembered(remembered)
+            .while_loading(
+                self.integration
+                    .as_ref()
+                    .is_some_and(|i| i.panels_loading(cx)),
+            )
     }
     fn open_panels(&self) -> Vec<&str> {
         self.layout
@@ -980,11 +999,7 @@ impl Editor {
                 .into_iter()
                 .map(|id| (id.to_owned(), panels.title(id).to_owned()))
                 .collect(),
-            open: self
-                .open_panels()
-                .into_iter()
-                .map(String::from)
-                .collect(),
+            open: self.open_panels().into_iter().map(String::from).collect(),
             workspaces: self.workspace_choices(),
             workspace: self.layout.workspace.clone(),
             sidebar: self.dock_visible("left"),
@@ -1034,8 +1049,11 @@ impl Editor {
     }
     fn dock_visible(&self, id: &str) -> bool {
         self.layout.docks.iter().any(|d| {
-            d.id == id && !d.collapsed
-                && d.groups.iter().any(|g| g.tabs.iter().any(|id| !self.absent.contains(id)))
+            d.id == id
+                && !d.collapsed
+                && d.groups
+                    .iter()
+                    .any(|g| g.tabs.iter().any(|id| !self.absent.contains(id)))
         })
     }
 
@@ -1096,9 +1114,11 @@ impl Editor {
             return true;
         }
         if (self.dragging_panel() || matches!(self.gesture, Some(Gesture::Resize(..))))
-            && matches!((kind, verb),
+            && matches!(
+                (kind, verb),
                 ("panel", "registered" | "show" | "restore" | "park")
-                | ("panels", "waiting" | "ready"))
+                    | ("panels", "waiting" | "ready")
+            )
         {
             self.deferred_panel_commands.push(name.to_owned());
             return true;
@@ -1250,6 +1270,7 @@ impl Editor {
             }
             ("panel", "close") => {
                 // The frame that shows it closed: its feel line (`PM_FEEL_TRACE`).
+                #[cfg(target_os = "macos")]
                 gpui_macos::feel::note_now("panel.close");
                 self.layout.close_panel(rest).map(|_| {
                     self.parked.remove(rest);
@@ -1583,7 +1604,10 @@ impl Editor {
                 );
                 let action = action.to_string();
                 window.defer(cx, move |window, cx| {
+                    #[cfg(target_os = "macos")]
                     crate::macos::review_splitter(&action, x, y, offset, window, cx);
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = (&action, x, y, offset, window, cx);
                 });
             }
             return;
@@ -1612,7 +1636,10 @@ impl Editor {
         ) {
             let name = cmd.name.clone();
             window.defer(cx, move |window, cx| {
+                #[cfg(target_os = "macos")]
                 crate::macos::review_pointer(&name, window, cx);
+                #[cfg(not(target_os = "macos"))]
+                let _ = (&name, window, cx);
             });
             return;
         }
@@ -2001,20 +2028,37 @@ impl Editor {
                 p.rect = line;
             } else {
                 let (dock, group, _) = next.find(&drag.id)?;
-                let layout = next.visible_geometry(bounds, tokens, &self.dock_natural_heights, &self.absent, None);
-                p.rect = layout.panels.iter().find(|q| (q.dock, q.group) == (dock, group))?.rect;
+                let layout = next.visible_geometry(
+                    bounds,
+                    tokens,
+                    &self.dock_natural_heights,
+                    &self.absent,
+                    None,
+                );
+                p.rect = layout
+                    .panels
+                    .iter()
+                    .find(|q| (q.dock, q.group) == (dock, group))?
+                    .rect;
                 if let Some(viewport) = layout.side_docks.get(&dock) {
-                    let bottom = layout.panels.iter().filter(|q| q.dock == dock)
-                        .map(|q| q.rect.y + q.rect.h).fold(viewport.y, f32::max);
+                    let bottom = layout
+                        .panels
+                        .iter()
+                        .filter(|q| q.dock == dock)
+                        .map(|q| q.rect.y + q.rect.h)
+                        .fold(viewport.y, f32::max);
                     let max = (bottom - viewport.y - viewport.h).max(0.);
-                    let offset = self.dock_scroll.get(&next.docks[dock].id).copied().unwrap_or(0.);
+                    let offset = self
+                        .dock_scroll
+                        .get(&next.docks[dock].id)
+                        .copied()
+                        .unwrap_or(0.);
                     p.rect.y -= if max <= 1. { 0. } else { offset.min(max) };
                     p.rect = p.rect.intersection(*viewport);
                 }
             }
             Some(p)
         });
-
     }
     /// While a drag is held near the top or bottom of a scrolling column,
     /// the column scrolls towards that edge and the target follows.
@@ -2270,17 +2314,26 @@ impl Editor {
     }
 
     fn shell_history_focus(&self, window: &Window, cx: &App) -> bool {
-        window.focused(cx).is_none_or(|f| f == self.focus || f == self.workspace_focus)
-            && self.host.as_ref().is_none_or(|h| h.borrow().shell_owns_history())
+        window
+            .focused(cx)
+            .is_none_or(|f| f == self.focus || f == self.workspace_focus)
+            && self
+                .host
+                .as_ref()
+                .is_none_or(|h| h.borrow().shell_owns_history())
     }
     fn can_restore_panel_drop(&self, redo: bool) -> bool {
         if self.gesture.is_some() {
             return false;
         }
         if redo {
-            self.panel_redo.last().is_some_and(|(before, _)| *before == self.layout)
+            self.panel_redo
+                .last()
+                .is_some_and(|(before, _)| *before == self.layout)
         } else {
-            self.panel_undo.last().is_some_and(|(_, after)| *after == self.layout)
+            self.panel_undo
+                .last()
+                .is_some_and(|(_, after)| *after == self.layout)
         }
     }
     fn restore_panel_drop(&mut self, redo: bool) -> bool {
@@ -2327,7 +2380,8 @@ impl Editor {
                     self.sync_workspaces(cx);
                     if self.layout.workspace == draft.workspace {
                         let column = &draft.docks[d.dock];
-                        if let Some(dock) = self.layout.docks.iter_mut().find(|d| d.id == column.id) {
+                        if let Some(dock) = self.layout.docks.iter_mut().find(|d| d.id == column.id)
+                        {
                             dock.size = column.size.map(f32::round);
                         }
                     }
@@ -2381,7 +2435,9 @@ impl Editor {
             }
         }
         if let Gesture::Panel(drag) = g {
-            if !drag.stack && let Some((d, g, i)) = self.layout.find(&drag.id) {
+            if !drag.stack
+                && let Some((d, g, i)) = self.layout.find(&drag.id)
+            {
                 self.layout.docks[d].groups[g].active = i;
                 self.save();
             }
@@ -2456,7 +2512,10 @@ impl Editor {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(50))
                     .await;
+                #[cfg(target_os = "macos")]
                 let held = crate::macos::left_button_held();
+                #[cfg(not(target_os = "macos"))]
+                let held = crate::linux::left_button_held();
                 let Ok(going) = this.update(cx, |v, cx| {
                     if v.gesture.is_none() {
                         return false;
@@ -2907,10 +2966,15 @@ fn tab_label(title: &str, natural: f32, room: f32, measure: impl Fn(&str) -> f32
 }
 
 fn panel_switcher_entries(group: &layout::Group, panels: &layout::Panels) -> Vec<MenuEntry> {
-    group.tabs.iter().enumerate().map(|(index, id)| {
-        MenuEntry::item(panels.title(id), format!("panel:activate:{id}"))
-            .checked(index == group.active)
-    }).collect()
+    group
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            MenuEntry::item(panels.title(id), format!("panel:activate:{id}"))
+                .checked(index == group.active)
+        })
+        .collect()
 }
 
 pub use crate::kit::ink as tint;
@@ -3014,12 +3078,30 @@ fn area_grip(
     let smoothing = t.radius.smoothing;
     // The corner curve's whole reach, so the stroke is the curve alone.
     let side = (radius * (1. + smoothing)).ceil();
-    let x = if corner.left() { panel.x } else { panel.x + panel.w - side };
-    let y = if corner.top() { panel.y } else { panel.y + panel.h - side };
-    let round = |left: bool, top: bool| {
-        if corner.left() == left && corner.top() == top { px(radius) } else { Pixels::ZERO }
+    let x = if corner.left() {
+        panel.x
+    } else {
+        panel.x + panel.w - side
     };
-    let stroke = |on: bool| if on { px(t.metrics.border) } else { Pixels::ZERO };
+    let y = if corner.top() {
+        panel.y
+    } else {
+        panel.y + panel.h - side
+    };
+    let round = |left: bool, top: bool| {
+        if corner.left() == left && corner.top() == top {
+            px(radius)
+        } else {
+            Pixels::ZERO
+        }
+    };
+    let stroke = |on: bool| {
+        if on {
+            px(t.metrics.border)
+        } else {
+            Pixels::ZERO
+        }
+    };
     let quad = PaintQuad::new(Bounds::new(point(px(x), px(y)), size(px(side), px(side))))
         .corner_radii(Corners {
             top_left: round(true, true),
@@ -3124,7 +3206,8 @@ impl Editor {
                     |_, _, _| (),
                     move |bounds, _, window, _| {
                         if let Some(host) = host {
-                            host.borrow().stage_native_panels(&NativePanelGeometry::default());
+                            host.borrow()
+                                .stage_native_panels(&NativePanelGeometry::default());
                         }
                         window.paint_quad(
                             PaintQuad::new(Bounds::new(
@@ -3170,15 +3253,25 @@ fn control_has_keyboard(focused_elsewhere: bool, in_viewer: bool) -> bool {
 mod control_focus_tests {
     #[test]
     fn the_viewer_canvas_is_not_a_control() {
-        assert!(super::control_has_keyboard(true, false), "a panel's field or list");
-        assert!(!super::control_has_keyboard(true, true), "a layer clicked in the viewer");
-        assert!(!super::control_has_keyboard(false, false), "the editor itself");
+        assert!(
+            super::control_has_keyboard(true, false),
+            "a panel's field or list"
+        );
+        assert!(
+            !super::control_has_keyboard(true, true),
+            "a layer clicked in the viewer"
+        );
+        assert!(
+            !super::control_has_keyboard(false, false),
+            "the editor itself"
+        );
     }
 }
 impl Render for Editor {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scrolling = if matches!(&self.gesture, Some(Gesture::Panel(d)) if d.live && d.moved) {
-            self.guard_panel_drag(cx, |editor, _| editor.drag_edge_scroll(w)).unwrap_or(false)
+            self.guard_panel_drag(cx, |editor, _| editor.drag_edge_scroll(w))
+                .unwrap_or(false)
         } else {
             false
         };
@@ -3188,11 +3281,17 @@ impl Render for Editor {
         // Cache the workspace as a sibling of the chip. Pointer and preview
         // frames replace only the overlay; edge scrolling can refresh the scene.
         let scene = if dragging && !scrolling {
-            scene.cached(div().size_full().style().clone()).into_any_element()
+            scene
+                .cached(div().size_full().style().clone())
+                .into_any_element()
         } else {
             scene.into_any_element()
         };
-        div().relative().size_full().child(scene).children(self.drag_overlay(w, cx))
+        div()
+            .relative()
+            .size_full()
+            .child(scene)
+            .children(self.drag_overlay(w, cx))
     }
 }
 
@@ -3236,7 +3335,9 @@ impl Editor {
             .as_ref()
             .map_or(m.toolbar, |h| h.borrow().toolbar_inset());
         let integration = self.integration.clone();
-        let extension_menus = integration.as_ref().is_some_and(|i| i.has_extension_context_menus(cx));
+        let extension_menus = integration
+            .as_ref()
+            .is_some_and(|i| i.has_extension_context_menus(cx));
         if let Some(host) = &self.host {
             host.borrow().extension_toolbar_context.set(extension_menus);
         }
@@ -3254,31 +3355,35 @@ impl Editor {
                 .right_0()
                 .top(px(native_top))
                 .h(px(m.control))
-                .when(extension_menus, |d| d.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                        if let Some(i) = this.integration.clone() {
-                            i.surface_context_menu("toolbar:context", (e.position.x.into(), e.position.y.into()), cx);
-                        }
-                    }),
-                ))
+                .when(extension_menus, |d| {
+                    d.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                            if let Some(i) = this.integration.clone() {
+                                i.surface_context_menu(
+                                    "toolbar:context",
+                                    (e.position.x.into(), e.position.y.into()),
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
+                })
                 .flex()
                 .items_center()
                 .gap(px(m.gap))
                 .px(px(m.inset))
                 .overflow_hidden()
-                .children(toolbar_slots.into_iter().enumerate().map(
-                    |(index, zone)| {
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .items_center()
-                            .when(index == 1, |d| d.justify_center())
-                            .when(index == 2, |d| d.justify_end())
-                            .children(zone)
-                    },
-                ))
+                .children(toolbar_slots.into_iter().enumerate().map(|(index, zone)| {
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .when(index == 1, |d| d.justify_center())
+                        .when(index == 2, |d| d.justify_end())
+                        .children(zone)
+                }))
         });
         let top = native_top
             + if toolbar_strip.is_some() {
@@ -3550,8 +3655,7 @@ impl Editor {
                 .get("viewer")
                 .is_some_and(|p| p.contains_focused(w, cx));
             h.canvas_focus.set(
-                viewer.is_some()
-                    && (in_viewer || w.focused(cx).is_none_or(|f| f == self.focus)),
+                viewer.is_some() && (in_viewer || w.focused(cx).is_none_or(|f| f == self.focus)),
             );
             h.publish_menu_state(&self.menu_state_with_focus(w, cx));
             h.keyboard_control_focus.set(control_has_keyboard(
@@ -3586,326 +3690,335 @@ impl Editor {
             Some(Gesture::Area(..)) => Some(CursorStyle::Crosshair),
             _ => None,
         };
-        let mut root = div()
-            .id("editor")
-            .on_scroll_wheel(
-                cx.listener(|this, e: &ScrollWheelEvent, window, cx| {
+        let mut root =
+            div()
+                .id("editor")
+                .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, window, cx| {
                     this.dock_wheel(e, window, cx)
-                }),
-            )
-            .role(Role::Group)
-            .accessibility_id("shell.editor")
-            .aria_label("Powermove editor")
-            .size_full()
-            .font_family(pm_design::TEXT_FONT)
-            .text_size(px(t.typography.body))
-            .text_color(rgb(c.text))
-            .track_focus(&self.focus)
-            .when(dragging, |d| d.cursor(CursorStyle::ClosedHand))
-            .when_some(resizing, |d, cursor| d.cursor(cursor))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                if let Some(i) = &this.integration {
-                    i.drop_paths(paths.paths().to_vec(), cx);
-                }
-            }))
-            .child(
-                canvas(
-                    move |_, _, _| (),
-                    move |b, _, window, _| {
-                        let (width, height) = (f32::from(b.size.width), f32::from(b.size.height));
-                        let mut holes: Vec<Rect> =
-                            canvas_viewer.filter(|_| native).into_iter().collect();
-                        let panels = paint_geometry.get().expect("panel layout before paint");
-                        holes.extend(
-                            panels.clips.iter().filter_map(|(_, clip)| {
+                }))
+                .role(Role::Group)
+                .accessibility_id("shell.editor")
+                .aria_label("Powermove editor")
+                .size_full()
+                .font_family(pm_design::TEXT_FONT)
+                .text_size(px(t.typography.body))
+                .text_color(rgb(c.text))
+                .track_focus(&self.focus)
+                .when(dragging, |d| d.cursor(CursorStyle::ClosedHand))
+                .when_some(resizing, |d, cursor| d.cursor(cursor))
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    if let Some(i) = &this.integration {
+                        i.drop_paths(paths.paths().to_vec(), cx);
+                    }
+                }))
+                .child(
+                    canvas(
+                        move |_, _, _| (),
+                        move |b, _, window, _| {
+                            let (width, height) =
+                                (f32::from(b.size.width), f32::from(b.size.height));
+                            let mut holes: Vec<Rect> =
+                                canvas_viewer.filter(|_| native).into_iter().collect();
+                            let panels = paint_geometry.get().expect("panel layout before paint");
+                            holes.extend(panels.clips.iter().filter_map(|(_, clip)| {
                                 (clip.w > 0. && clip.h > 0.).then_some(*clip)
-                            }),
-                        );
-                        #[cfg(test)]
-                        native_ground_holes.replace(holes.clone());
-                        let rects = layout::outside(
-                            Rect {
-                                x: 0.,
-                                y: 0.,
-                                w: width,
-                                h: height,
-                            },
-                            &holes,
-                        );
-                        for r in rects {
-                            window.paint_quad(
-                                PaintQuad::new(Bounds::new(
-                                    point(px(r.x), px(r.y)),
-                                    gpui::size(px(r.w), px(r.h)),
-                                ))
-                                .background(tint(ground, ground_alpha)),
+                            }));
+                            #[cfg(test)]
+                            native_ground_holes.replace(holes.clone());
+                            let rects = layout::outside(
+                                Rect {
+                                    x: 0.,
+                                    y: 0.,
+                                    w: width,
+                                    h: height,
+                                },
+                                &holes,
                             );
-                        }
-                        // The ground also fills what those layers round off.
-                        let fill = tint(ground, ground_alpha);
-                        if let Some(r) = canvas_viewer.filter(|_| native) {
-                            fill_rounded_off(window, r, viewer_radius, viewer_corners, fill);
-                        }
-                        for (_, body) in &panels.bodies {
-                            fill_rounded_off(window, *body, body_radius, [true, true], fill);
-                        }
-                        // Native/compat panel clips punch holes through `ground`
-                        // so the views below show through. Paint the matching
-                        // ground gradient over any faded aperture edge so the
-                        // native mask blends into the dock ground rather than
-                        // exposing raw behind-window vibrancy as a grey band.
-                        let fade_depth = pm_design::DOCK_SCROLL_FADE.max(1.);
-                        for (id, clip) in &panels.clips {
-                            if clip.w <= 0. || clip.h <= 0. {
-                                continue;
-                            }
-                            let Some((_, [top, bottom])) =
-                                panels.fades.iter().find(|(owner, _)| owner == id)
-                            else {
-                                continue;
-                            };
-                            let top = (*top as f32).clamp(0., clip.h);
-                            let bottom = (*bottom as f32).clamp(0., clip.h);
-                            if top > 0. {
-                                let edge = ground_alpha * (top / fade_depth).clamp(0., 1.);
+                            for r in rects {
                                 window.paint_quad(
                                     PaintQuad::new(Bounds::new(
-                                        point(px(clip.x), px(clip.y)),
-                                        gpui::size(px(clip.w), px(top)),
+                                        point(px(r.x), px(r.y)),
+                                        gpui::size(px(r.w), px(r.h)),
                                     ))
-                                    .background(linear_gradient(
-                                        180.,
-                                        linear_color_stop(tint(ground, edge), 0.),
-                                        linear_color_stop(tint(ground, 0.), 1.),
-                                    )),
+                                    .background(tint(ground, ground_alpha)),
                                 );
                             }
-                            if bottom > 0. {
-                                let edge = ground_alpha * (bottom / fade_depth).clamp(0., 1.);
-                                window.paint_quad(
-                                    PaintQuad::new(Bounds::new(
-                                        point(px(clip.x), px(clip.y + clip.h - bottom)),
-                                        gpui::size(px(clip.w), px(bottom)),
-                                    ))
-                                    .background(linear_gradient(
-                                        180.,
-                                        linear_color_stop(tint(ground, 0.), 0.),
-                                        linear_color_stop(tint(ground, edge), 1.),
-                                    )),
-                                );
+                            // The ground also fills what those layers round off.
+                            let fill = tint(ground, ground_alpha);
+                            if let Some(r) = canvas_viewer.filter(|_| native) {
+                                fill_rounded_off(window, r, viewer_radius, viewer_corners, fill);
                             }
-                        }
-                        if let Some(host) = &host {
-                            host.borrow().stage_native_panels(panels);
-                        }
-                    },
+                            for (_, body) in &panels.bodies {
+                                fill_rounded_off(window, *body, body_radius, [true, true], fill);
+                            }
+                            // Native/compat panel clips punch holes through `ground`
+                            // so the views below show through. Paint the matching
+                            // ground gradient over any faded aperture edge so the
+                            // native mask blends into the dock ground rather than
+                            // exposing raw behind-window vibrancy as a grey band.
+                            let fade_depth = pm_design::DOCK_SCROLL_FADE.max(1.);
+                            for (id, clip) in &panels.clips {
+                                if clip.w <= 0. || clip.h <= 0. {
+                                    continue;
+                                }
+                                let Some((_, [top, bottom])) =
+                                    panels.fades.iter().find(|(owner, _)| owner == id)
+                                else {
+                                    continue;
+                                };
+                                let top = (*top as f32).clamp(0., clip.h);
+                                let bottom = (*bottom as f32).clamp(0., clip.h);
+                                if top > 0. {
+                                    let edge = ground_alpha * (top / fade_depth).clamp(0., 1.);
+                                    window.paint_quad(
+                                        PaintQuad::new(Bounds::new(
+                                            point(px(clip.x), px(clip.y)),
+                                            gpui::size(px(clip.w), px(top)),
+                                        ))
+                                        .background(
+                                            linear_gradient(
+                                                180.,
+                                                linear_color_stop(tint(ground, edge), 0.),
+                                                linear_color_stop(tint(ground, 0.), 1.),
+                                            ),
+                                        ),
+                                    );
+                                }
+                                if bottom > 0. {
+                                    let edge = ground_alpha * (bottom / fade_depth).clamp(0., 1.);
+                                    window.paint_quad(
+                                        PaintQuad::new(Bounds::new(
+                                            point(px(clip.x), px(clip.y + clip.h - bottom)),
+                                            gpui::size(px(clip.w), px(bottom)),
+                                        ))
+                                        .background(
+                                            linear_gradient(
+                                                180.,
+                                                linear_color_stop(tint(ground, 0.), 0.),
+                                                linear_color_stop(tint(ground, edge), 1.),
+                                            ),
+                                        ),
+                                    );
+                                }
+                            }
+                            if let Some(host) = &host {
+                                host.borrow().stage_native_panels(panels);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
                 )
-                .absolute()
-                .size_full(),
-            )
-            .on_mouse_move_all({
-                let listener = cx.listener(|this, (e, phase): &(MouseMoveEvent, DispatchPhase), _, cx| {
-                    if *phase == DispatchPhase::Capture
-                        && this.cancelled_press && e.pressed_button.is_some()
-                    {
-                        cx.stop_propagation();
-                        return;
+                .on_mouse_move_all({
+                    let listener = cx.listener(
+                        |this, (e, phase): &(MouseMoveEvent, DispatchPhase), _, cx| {
+                            if *phase == DispatchPhase::Capture
+                                && this.cancelled_press
+                                && e.pressed_button.is_some()
+                            {
+                                cx.stop_propagation();
+                                return;
+                            }
+                            // An already-pressed shell gesture owns motion even over
+                            // a panel whose own pointer handlers consume the bubble.
+                            if (*phase == DispatchPhase::Capture) != this.gesture.is_some() {
+                                return;
+                            }
+                            let at = (f32::from(e.position.x), f32::from(e.position.y));
+                            let hover = (!this.dragging_panel())
+                                .then(|| {
+                                    this.geometry
+                                        .panels
+                                        .iter()
+                                        .find(|p| p.rect.contains(at.0, at.1))
+                                        .and_then(|p| {
+                                            let id = this.layout.placed(p)?.active().to_string();
+                                            Some((
+                                                id,
+                                                crate::area::Corner::ALL
+                                                    .into_iter()
+                                                    .find(|c| c.rect(p.rect).contains(at.0, at.1)),
+                                            ))
+                                        })
+                                })
+                                .flatten();
+                            if this.area_hover != hover {
+                                this.area_hover = hover;
+                                cx.notify();
+                            }
+                            if !e.dragging() {
+                                // The button is up: a release that never reached
+                                // this window ends the drag here, where it showed.
+                                if this.gesture.is_some() {
+                                    this.end_gesture(None, cx);
+                                }
+                                return;
+                            }
+                            match &mut this.gesture {
+                                Some(Gesture::Area(drag)) => {
+                                    drag.at = e.position;
+                                    drag.moved |= f32::from(e.position.x - drag.start.x)
+                                        .hypot(f32::from(e.position.y - drag.start.y))
+                                        >= 4.;
+                                    if drag.moved {
+                                        drag.action = this.layout.area_action(
+                                            &this.geometry,
+                                            &drag.id,
+                                            drag.corner,
+                                            at.0,
+                                            at.1,
+                                            this.tokens.metrics.gap,
+                                        );
+                                    }
+                                    cx.notify();
+                                }
+                                Some(Gesture::Resize(d, start, original)) => {
+                                    let delta = if d.horizontal {
+                                        f32::from(e.position.y - start.y)
+                                    } else {
+                                        f32::from(e.position.x - start.x)
+                                    };
+                                    // The glow follows the pointer along the gap.
+                                    let along = if d.horizontal {
+                                        f32::from(e.position.x) - d.rect.x
+                                    } else {
+                                        f32::from(e.position.y) - d.rect.y
+                                    };
+                                    this.split_hover =
+                                        Some(((d.dock, d.group, d.horizontal), along));
+                                    // Between two panels the original app waits for
+                                    // 2 pt before it resizes.
+                                    if d.group.is_some()
+                                        && !this.resize_live
+                                        && delta.abs() < this.tokens.metrics.splitter_dead_zone
+                                    {
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.resize_live = true;
+                                    let mut layout = original.clone();
+                                    if let Some(geometry) = &this.resize_geometry {
+                                        layout.resize_from_geometry(
+                                            d,
+                                            delta,
+                                            this.dock_bounds,
+                                            &this.tokens,
+                                            geometry,
+                                            Some(&this.dock_natural_heights),
+                                        );
+                                    }
+                                    if layout != this.layout {
+                                        this.layout = layout;
+                                    }
+                                    cx.notify();
+                                }
+                                Some(Gesture::Panel(drag)) => {
+                                    drag.at = e.position;
+                                    drag.moved |= crate::drag::lifted(
+                                        (f32::from(drag.start.x), f32::from(drag.start.y)),
+                                        (f32::from(e.position.x), f32::from(e.position.y)),
+                                        this.tokens.metrics.panel_drag_threshold,
+                                    );
+                                    this.guard_panel_drag(cx, |editor, _| editor.retarget(false));
+                                    cx.notify();
+                                }
+                                None => {}
+                            }
+                        },
+                    );
+                    move |e, phase, _, w, cx| {
+                        listener(&(e.clone(), phase), w, cx);
                     }
-                    // An already-pressed shell gesture owns motion even over
-                    // a panel whose own pointer handlers consume the bubble.
-                    if (*phase == DispatchPhase::Capture) != this.gesture.is_some() {
-                        return;
-                    }
-                    let at = (f32::from(e.position.x), f32::from(e.position.y));
-                    let hover = (!this.dragging_panel()).then(|| this
-                        .geometry
-                        .panels
-                        .iter()
-                        .find(|p| p.rect.contains(at.0, at.1))
-                        .and_then(|p| {
-                            let id = this.layout.placed(p)?.active().to_string();
-                            Some((
-                                id,
-                                crate::area::Corner::ALL
-                                    .into_iter()
-                                    .find(|c| c.rect(p.rect).contains(at.0, at.1)),
-                            ))
-                        })).flatten();
-                    if this.area_hover != hover {
-                        this.area_hover = hover;
-                        cx.notify();
-                    }
-                    if !e.dragging() {
-                        // The button is up: a release that never reached
-                        // this window ends the drag here, where it showed.
-                        if this.gesture.is_some() {
-                            this.end_gesture(None, cx);
+                })
+                .on_mouse_up_all({
+                    let listener = cx.listener(|this, e: &MouseUpEvent, _, cx| {
+                        if e.button == MouseButton::Right && this.cancelled_press {
+                            cx.stop_propagation();
+                            return;
                         }
-                        return;
-                    }
-                    match &mut this.gesture {
-                        Some(Gesture::Area(drag)) => {
+                        if e.button != MouseButton::Left {
+                            return;
+                        }
+                        if std::mem::take(&mut this.cancelled_press) {
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if let Some(Gesture::Area(drag)) = &mut this.gesture {
                             drag.at = e.position;
-                            drag.moved |= f32::from(e.position.x - drag.start.x)
-                                .hypot(f32::from(e.position.y - drag.start.y))
-                                >= 4.;
                             if drag.moved {
                                 drag.action = this.layout.area_action(
                                     &this.geometry,
                                     &drag.id,
                                     drag.corner,
-                                    at.0,
-                                    at.1,
+                                    f32::from(e.position.x),
+                                    f32::from(e.position.y),
                                     this.tokens.metrics.gap,
                                 );
                             }
+                        }
+                        this.end_gesture(Some(e.position), cx);
+                    });
+                    move |e: &MouseUpEvent, phase, _, w, cx| {
+                        if phase == DispatchPhase::Capture {
+                            listener(e, w, cx);
+                        }
+                    }
+                })
+                .on_mouse_down_all({
+                    let listener = cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        crate::input::noted();
+                        if e.button == MouseButton::Right
+                            && (this.gesture.is_some() || this.cancelled_press)
+                        {
+                            this.cancel_gesture(cx);
+                            this.cancelled_press = true;
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if e.button == MouseButton::Left {
+                            this.cancelled_press = false;
+                            // A release that never came ends where the drag showed.
+                            this.end_gesture(None, cx);
+                        }
+                        if this.ringed_panel.take().is_some() {
                             cx.notify();
                         }
-                        Some(Gesture::Resize(d, start, original)) => {
-                            let delta = if d.horizontal {
-                                f32::from(e.position.y - start.y)
-                            } else {
-                                f32::from(e.position.x - start.x)
-                            };
-                            // The glow follows the pointer along the gap.
-                            let along = if d.horizontal {
-                                f32::from(e.position.x) - d.rect.x
-                            } else {
-                                f32::from(e.position.y) - d.rect.y
-                            };
-                            this.split_hover = Some(((d.dock, d.group, d.horizontal), along));
-                            // Between two panels the original app waits for
-                            // 2 pt before it resizes.
-                            if d.group.is_some()
-                                && !this.resize_live
-                                && delta.abs() < this.tokens.metrics.splitter_dead_zone
-                            {
-                                cx.notify();
-                                return;
-                            }
-                            this.resize_live = true;
-                            let mut layout = original.clone();
-                            if let Some(geometry) = &this.resize_geometry {
-                                layout.resize_from_geometry(
-                                    d,
-                                    delta,
-                                    this.dock_bounds,
-                                    &this.tokens,
-                                    geometry,
-                                    Some(&this.dock_natural_heights),
-                                );
-                            }
-                            if layout != this.layout {
-                                this.layout = layout;
-                            }
-                            cx.notify();
-                        }
-                        Some(Gesture::Panel(drag)) => {
-                            drag.at = e.position;
-                            drag.moved |= crate::drag::lifted(
-                                (f32::from(drag.start.x), f32::from(drag.start.y)),
-                                (f32::from(e.position.x), f32::from(e.position.y)),
-                                this.tokens.metrics.panel_drag_threshold,
-                            );
-                            this.guard_panel_drag(cx, |editor, _| editor.retarget(false));
-                            cx.notify();
-                        }
-                        None => {}
-                    }
-                });
-                move |e, phase, _, w, cx| {
-                    listener(&(e.clone(), phase), w, cx);
-                }
-            })
-            .on_mouse_up_all({
-                let listener = cx.listener(|this, e: &MouseUpEvent, _, cx| {
-                    if e.button == MouseButton::Right && this.cancelled_press {
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if e.button != MouseButton::Left {
-                        return;
-                    }
-                    if std::mem::take(&mut this.cancelled_press) {
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if let Some(Gesture::Area(drag)) = &mut this.gesture {
-                        drag.at = e.position;
-                        if drag.moved {
-                            drag.action = this.layout.area_action(
-                                &this.geometry,
-                                &drag.id,
-                                drag.corner,
-                                f32::from(e.position.x),
-                                f32::from(e.position.y),
-                                this.tokens.metrics.gap,
-                            );
+                    });
+                    move |e, phase, _, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            listener(e, window, cx);
                         }
                     }
-                    this.end_gesture(Some(e.position), cx);
-                });
-                move |e: &MouseUpEvent, phase, _, w, cx| {
-                    if phase == DispatchPhase::Capture {
-                        listener(e, w, cx);
-                    }
-                }
-            })
-            .on_mouse_down_all({
-                let listener = cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    crate::input::noted();
-                    if e.button == MouseButton::Right
-                        && (this.gesture.is_some() || this.cancelled_press)
-                    {
+                })
+                .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                    if e.keystroke.key == "escape" {
                         this.cancel_gesture(cx);
-                        this.cancelled_press = true;
-                        cx.stop_propagation();
                         return;
                     }
-                    if e.button == MouseButton::Left {
-                        this.cancelled_press = false;
-                        // A release that never came ends where the drag showed.
-                        this.end_gesture(None, cx);
-                    }
-                    if this.ringed_panel.take().is_some() {
+                    if let Some(d) = this.split_focus.clone() {
+                        let key = e.keystroke.key.as_str();
+                        let delta = match key {
+                            "left" | "up" => -this.tokens.metrics.keyboard_step,
+                            "right" | "down" => this.tokens.metrics.keyboard_step,
+                            // Return puts a dock back at its size (the original app).
+                            "enter" => {
+                                this.layout.reset_dock(&d);
+                                0.
+                            }
+                            _ => return,
+                        };
+                        this.layout.resize_from_geometry(
+                            &d,
+                            delta,
+                            this.dock_bounds,
+                            &this.tokens,
+                            &this.geometry,
+                            Some(&this.dock_natural_heights),
+                        );
+                        this.save();
                         cx.notify();
                     }
-                });
-                move |e, phase, _, window, cx| {
-                    if phase == DispatchPhase::Capture {
-                        listener(e, window, cx);
-                    }
-                }
-            })
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" {
-                    this.cancel_gesture(cx);
-                    return;
-                }
-                if let Some(d) = this.split_focus.clone() {
-                    let key = e.keystroke.key.as_str();
-                    let delta = match key {
-                        "left" | "up" => -this.tokens.metrics.keyboard_step,
-                        "right" | "down" => this.tokens.metrics.keyboard_step,
-                        // Return puts a dock back at its size (the original app).
-                        "enter" => {
-                            this.layout.reset_dock(&d);
-                            0.
-                        }
-                        _ => return,
-                    };
-                    this.layout.resize_from_geometry(
-                        &d,
-                        delta,
-                        this.dock_bounds,
-                        &this.tokens,
-                        &this.geometry,
-                        Some(&this.dock_natural_heights),
-                    );
-                    this.save();
-                    cx.notify();
-                }
-            }));
+                }));
         if self.host.is_none() {
             root = root.child(
                 positioned(Rect {
@@ -4070,7 +4183,9 @@ impl Editor {
                         clip
                     });
                 native_panels.clips.push((native_id.clone(), clip));
-                native_panels.fades.push((native_id.clone(), self.dock_body_fade(p.dock, clip)));
+                native_panels
+                    .fades
+                    .push((native_id.clone(), self.dock_body_fade(p.dock, clip)));
                 native_panels.bodies.push((native_id, body));
                 // The panel's material everywhere around the page (its header
                 // and the edge it leaves the dividers), and in the corners the
@@ -4555,8 +4670,9 @@ impl Editor {
                                 .h(px(m.control))
                                 .overflow_hidden()
                                 .overflow_fade(Edges::<AbsoluteLength> {
-                                    left: px(TAB_EDGE_FADE * (offset / TAB_EDGE_FADE).clamp(0., 1.))
-                                        .into(),
+                                    left:
+                                        px(TAB_EDGE_FADE * (offset / TAB_EDGE_FADE).clamp(0., 1.))
+                                            .into(),
                                     right: px(TAB_EDGE_FADE
                                         * ((limit - offset) / TAB_EDGE_FADE).clamp(0., 1.))
                                     .into(),
@@ -4612,8 +4728,10 @@ impl Editor {
                             .items_center()
                             .justify_center()
                             .rounded(px(m.control_radius))
-                            .when(!dragging, |d| d.tooltip(tooltip(&t, "Switch Panel"))
-                                .hover_style(|s| s.bg(rgb(c.hover))))
+                            .when(!dragging, |d| {
+                                d.tooltip(tooltip(&t, "Switch Panel"))
+                                    .hover_style(|s| s.bg(rgb(c.hover)))
+                            })
                             .child(crate::symbol::symbol(
                                 "chevron.down",
                                 m.symbol_inline,
@@ -4676,7 +4794,9 @@ impl Editor {
                                 .on_children_prepainted(move |children, w, _| {
                                     if let Some(bounds) = children.first() {
                                         let width = f32::from(bounds.size.width).ceil();
-                                        if widths.borrow_mut().insert(id.clone(), width) != Some(width) {
+                                        if widths.borrow_mut().insert(id.clone(), width)
+                                            != Some(width)
+                                        {
                                             w.on_next_frame(|w, _| w.refresh());
                                         }
                                     }
@@ -4784,23 +4904,25 @@ impl Editor {
                             w,
                         ))
                         // `text` on hover (language §8): a second glyph fades in.
-                        .when(!dragging, |d| d.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .opacity(0.)
-                                .group_hover_style(options_group, |s| s.opacity(1.))
-                                .child(crate::symbol::symbol(
-                                    "ellipsis",
-                                    m.symbol_panel,
-                                    crate::symbol::Weight::Medium,
-                                    c.text,
-                                    w,
-                                )),
-                        ))
+                        .when(!dragging, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .opacity(0.)
+                                    .group_hover_style(options_group, |s| s.opacity(1.))
+                                    .child(crate::symbol::symbol(
+                                        "ellipsis",
+                                        m.symbol_panel,
+                                        crate::symbol::Weight::Medium,
+                                        c.text,
+                                        w,
+                                    )),
+                            )
+                        })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                 );
             }
@@ -4810,7 +4932,11 @@ impl Editor {
             // elsewhere. Open panels show nothing here.
             if collapsed {
                 let pushed = (!has_custom && !is_viewer) || (has_custom && multi);
-                let bottom = self.layout.docks.get(p.dock).is_some_and(|d| d.id == "bottom");
+                let bottom = self
+                    .layout
+                    .docks
+                    .get(p.dock)
+                    .is_some_and(|d| d.id == "bottom");
                 let unfold_id = id.clone();
                 let label = format!("Unfold {}", panels.title(&id));
                 header = header.child(
@@ -4830,8 +4956,10 @@ impl Editor {
                         .items_center()
                         .justify_center()
                         .rounded(px(m.control_radius))
-                        .when(!dragging, |d| d.tooltip(tooltip(&t, &label))
-                            .hover_style(|s| s.bg(rgb(c.hover))))
+                        .when(!dragging, |d| {
+                            d.tooltip(tooltip(&t, &label))
+                                .hover_style(|s| s.bg(rgb(c.hover)))
+                        })
                         .child(crate::symbol::symbol(
                             if bottom { "chevron.up" } else { "chevron.down" },
                             m.symbol_inline,
@@ -4884,7 +5012,12 @@ impl Editor {
                     local.x -= bounds.x;
                     local.y -= bounds.y;
                     panel = panel.left(px(local.x)).top(px(local.y));
-                    root = root.child(positioned(*bounds).overflow_hidden().overflow_fade(self.dock_fade_edges(p.dock, header_offset > 0.)).child(panel));
+                    root = root.child(
+                        positioned(*bounds)
+                            .overflow_hidden()
+                            .overflow_fade(self.dock_fade_edges(p.dock, header_offset > 0.))
+                            .child(panel),
+                    );
                 } else {
                     root = root.child(panel);
                 }
@@ -4901,7 +5034,11 @@ impl Editor {
                 h: body_height + m.header,
                 ..p.rect
             };
-            let hud = if is_viewer { slot("viewer.hud", w, cx) } else { vec![] };
+            let hud = if is_viewer {
+                slot("viewer.hud", w, cx)
+            } else {
+                vec![]
+            };
             let has_slots = top_slot.is_some() || bottom_slot.is_some() || !hud.is_empty();
             let content = self
                 .integration
@@ -4924,17 +5061,19 @@ impl Editor {
                                 .min_h(px(0.))
                                 .overflow_hidden()
                                 .children(content)
-                                .when(!hud.is_empty(), |body| body.child(
-                                    div()
-                                        .absolute()
-                                        .bottom(px(t.space.md))
-                                        .left(px(t.space.md))
-                                        .right(px(t.space.md))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(t.space.xs))
-                                        .children(hud),
-                                )),
+                                .when(!hud.is_empty(), |body| {
+                                    body.child(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(t.space.md))
+                                            .left(px(t.space.md))
+                                            .right(px(t.space.md))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(t.space.xs))
+                                            .children(hud),
+                                    )
+                                }),
                         )
                         .children(bottom_slot)
                         .into_any_element(),
@@ -4951,36 +5090,36 @@ impl Editor {
                     // Keep the body's layout origin while the sticky header
                     // occludes its first rows. AppKit slots also read this mask.
                     panel = panel.child(
-                        div()
-                            .relative()
-                            .flex_none()
-                            .h(px(height))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(clip_start))
-                                    .w_full()
-                                    .h(px((clip_end - clip_start).max(0.)))
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .left_0()
-                                            .top(px(-clip_start))
-                                            .w_full()
-                                            .h(px(height))
-                                            .child(content),
-                                    ),
-                            ),
+                        div().relative().flex_none().h(px(height)).child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(clip_start))
+                                .w_full()
+                                .h(px((clip_end - clip_start).max(0.)))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top(px(-clip_start))
+                                        .w_full()
+                                        .h(px(height))
+                                        .child(content),
+                                ),
+                        ),
                     );
                 } else {
                     panel = panel.child(content);
                 }
             } else if !native_body_visible {
                 let unknown = format!("No installed extension provides “{id}”.");
-                let loading = self.integration.as_ref().is_some_and(|i| i.panels_loading(cx));
-                let coming = !panels.contains(&id) && self.awaiting_panels && self.integration.is_some();
+                let loading = self
+                    .integration
+                    .as_ref()
+                    .is_some_and(|i| i.panels_loading(cx));
+                let coming =
+                    !panels.contains(&id) && self.awaiting_panels && self.integration.is_some();
                 let (heading, line, action) = if loading && !layout::PANELS.contains(&id.as_str()) {
                     ("Loading…", "", None)
                 } else if panels.contains(&id) {
@@ -5051,14 +5190,20 @@ impl Editor {
                 local.x -= bounds.x;
                 local.y -= bounds.y;
                 panel = panel.left(px(local.x)).top(px(local.y));
-                root = root.child(positioned(*bounds).overflow_hidden().overflow_fade(self.dock_fade_edges(p.dock, header_offset > 0.)).child(panel));
+                root = root.child(
+                    positioned(*bounds)
+                        .overflow_hidden()
+                        .overflow_fade(self.dock_fade_edges(p.dock, header_offset > 0.))
+                        .child(panel),
+                );
             } else {
                 root = root.child(panel);
             }
         }
         // Electron v1.2.0 hides side-column scrollbar chrome. Wheel and
         // momentum still move the column; no idle scrollbar timer is needed.
-        self.tab_scrolls.retain(|id, _| self.layout.find(id).is_some());
+        self.tab_scrolls
+            .retain(|id, _| self.layout.find(id).is_some());
         self.header_tools_widths
             .borrow_mut()
             .retain(|id, _| self.layout.find(id).is_some());
@@ -5244,7 +5389,9 @@ impl Editor {
                         }
                         // A folded panel beside it opens first, so the
                         // drag has room to work with.
-                        let next = divd.group.and_then(|g| this.geometry.next_group(divd.dock, g));
+                        let next = divd
+                            .group
+                            .and_then(|g| this.geometry.next_group(divd.dock, g));
                         if this.layout.expand_visible_beside(&divd, next) {
                             this.save();
                         }
@@ -5279,9 +5426,16 @@ impl Editor {
                     .active()
                     .to_string();
                 for (i, corner) in crate::area::Corner::ALL.into_iter().enumerate() {
-                    let corner_rect = self.geometry.side_docks.get(&p.dock)
-                        .map_or(corner.rect(p.rect), |clip| corner.rect(p.rect).intersection(*clip));
-                    if corner_rect.w <= 0. || corner_rect.h <= 0. { continue; }
+                    let corner_rect = self
+                        .geometry
+                        .side_docks
+                        .get(&p.dock)
+                        .map_or(corner.rect(p.rect), |clip| {
+                            corner.rect(p.rect).intersection(*clip)
+                        });
+                    if corner_rect.w <= 0. || corner_rect.h <= 0. {
+                        continue;
+                    }
                     let active = self
                         .area_hover
                         .as_ref()
@@ -5483,14 +5637,15 @@ impl Editor {
             ("center", "statusBar.center"),
             ("right", "statusBar.right"),
         ]
-            .map(|(side, slot_id)| {
-                let slots = slot(slot_id, w, cx);
-                let items = status_items(&status_items_list, side);
-                if slots.is_empty() && items.is_empty() {
-                    return None;
-                }
-                has_center |= side == "center";
-                Some(div()
+        .map(|(side, slot_id)| {
+            let slots = slot(slot_id, w, cx);
+            let items = status_items(&status_items_list, side);
+            if slots.is_empty() && items.is_empty() {
+                return None;
+            }
+            has_center |= side == "center";
+            Some(
+                div()
                     .flex()
                     .items_center()
                     .gap(px(m.gap))
@@ -5540,9 +5695,10 @@ impl Editor {
                             }))
                             .child(item.text.clone())
                     }))
-                    .children(slots))
-            })
-            .into_iter();
+                    .children(slots),
+            )
+        })
+        .into_iter();
         root = root
             .child(Self::titlebar_band(native_top))
             .children(toolbar_strip);
@@ -5557,14 +5713,20 @@ impl Editor {
                 h: m.status,
             })
             .id("status-bar")
-            .when(extension_menus, |d| d.on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    if let Some(i) = this.integration.clone() {
-                        i.surface_context_menu("statusBar:context", (e.position.x.into(), e.position.y.into()), cx);
-                    }
-                }),
-            ))
+            .when(extension_menus, |d| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        if let Some(i) = this.integration.clone() {
+                            i.surface_context_menu(
+                                "statusBar:context",
+                                (e.position.x.into(), e.position.y.into()),
+                                cx,
+                            );
+                        }
+                    }),
+                )
+            })
             .accessibility_id("shell.status")
             .role(Role::Status)
             .aria_label("Status")
@@ -5738,8 +5900,9 @@ mod keyboard_tests {
         assert!(ids.len() >= 4, "{ids:?}");
         let original = view.read_with(cx, |v, _| v.layout.clone());
         for id in ids {
-            let rects: Vec<Rect> =
-                view.read_with(cx, |v, _| v.geometry.panels.iter().map(|p| p.rect).collect());
+            let rects: Vec<Rect> = view.read_with(cx, |v, _| {
+                v.geometry.panels.iter().map(|p| p.rect).collect()
+            });
             // As AppKit does after the menu closes: the moves arrive before
             // the window draws the new layout.
             cx.update(|window, cx| {
@@ -5817,10 +5980,11 @@ mod keyboard_tests {
                     || v < 0.
                     || (u < extent
                         && v < extent
-                        && ((extent - u) / extent).powf(power) + ((extent - v) / extent).powf(power)
+                        && ((extent - u) / extent).powf(power)
+                            + ((extent - v) / extent).powf(power)
                             > 1.)
             };
-            objc2::rc::autoreleasepool(|_| {
+            autoreleasepool(|_| {
                 let mut cx = HeadlessAppContext::with_platform(
                     Arc::new(gpui_parley::ParleyTextSystem::new(
                         gpui_parley::SystemFonts::Load,
@@ -5872,12 +6036,21 @@ mod keyboard_tests {
                     for i in -4..n {
                         for j in -4..n {
                             let (u, v) = ((i as f32 + 0.5) / scale, (j as f32 + 0.5) / scale);
-                            let x = if corner.left() { r.x + u } else { r.x + r.w - u };
+                            let x = if corner.left() {
+                                r.x + u
+                            } else {
+                                r.x + r.w - u
+                            };
                             let y = if corner.top() { r.y + v } else { r.y + r.h - v };
                             let (px_, py) = ((x * scale) as u32, (y * scale) as u32);
                             let a = rest.get_pixel(px_, py);
                             let b = image.get_pixel(px_, py);
-                            let d = a.0.iter().zip(b.0).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+                            let d =
+                                a.0.iter()
+                                    .zip(b.0)
+                                    .map(|(a, b)| a.abs_diff(b))
+                                    .max()
+                                    .unwrap();
                             out.push((u, v, d));
                         }
                     }
@@ -5900,7 +6073,10 @@ mod keyboard_tests {
                                 .filter(|c| c.2 > 2)
                                 .collect();
                             if corner != grip {
-                                assert!(changed.is_empty(), "{scheme:?} {id} {corner:?} changed for {grip:?}");
+                                assert!(
+                                    changed.is_empty(),
+                                    "{scheme:?} {id} {corner:?} changed for {grip:?}"
+                                );
                                 continue;
                             }
                             assert!(changed.len() > 10, "{scheme:?} {id} {grip:?}: no grip");
@@ -5929,7 +6105,7 @@ mod keyboard_tests {
         } else {
             pm_design::Scheme::Dark
         };
-        objc2::rc::autoreleasepool(|_| {
+        autoreleasepool(|_| {
             let mut cx = HeadlessAppContext::with_platform(
                 Arc::new(gpui_parley::ParleyTextSystem::new(
                     gpui_parley::SystemFonts::Load,
@@ -5943,23 +6119,14 @@ mod keyboard_tests {
             );
             let w = cx
                 .open_window(size(px(1440.), px(900.)), |_, cx| {
-                    cx.new(|cx| {
-                        Editor::new(
-                            Tokens::new(scheme, Default::default()),
-                            None,
-                            cx,
-                        )
-                    })
+                    cx.new(|cx| Editor::new(Tokens::new(scheme, Default::default()), None, cx))
                 })
                 .unwrap();
             cx.run_until_parked();
             let (id, r) = w
                 .update(&mut cx, |v, _, _| {
                     let p = &v.geometry.panels[0];
-                    (
-                        v.layout.placed(p).unwrap().active().to_string(),
-                        p.rect,
-                    )
+                    (v.layout.placed(p).unwrap().active().to_string(), p.rect)
                 })
                 .unwrap();
             for (name, hover) in [("rest", None), ("panel-hover", Some((id.clone(), None)))]
@@ -5994,7 +6161,9 @@ mod keyboard_tests {
                 let image = cx.capture_screenshot(w.into()).unwrap();
                 let scale = image.width() as f32 / 1440.;
                 let path = std::path::Path::new(&dir);
-                image.save(path.join(format!("{scheme:?}-{name}.png"))).unwrap();
+                image
+                    .save(path.join(format!("{scheme:?}-{name}.png")))
+                    .unwrap();
                 for (i, c) in crate::area::Corner::ALL.into_iter().enumerate() {
                     // 28 pt from 4 pt outside the corner: the whole curve.
                     let x = if c.left() { r.x - 4. } else { r.x + r.w - 24. };
@@ -6312,74 +6481,132 @@ mod keyboard_tests {
                 assert!(v.layout.find("ext.voice").is_some(), "back in its place");
                 assert_eq!(showing(v), "ext.pexels");
                 assert!(v.shell_command("panel:background-close:ext.pexels", cx));
-                assert_eq!(showing(v), "ext.pexels", "a background close keeps the front tab");
+                assert_eq!(
+                    showing(v),
+                    "ext.pexels",
+                    "a background close keeps the front tab"
+                );
                 v.show_library_panel("ext.voice", cx).unwrap();
-                assert_eq!(showing(v), "ext.voice", "Window › Panels still reveals the chosen tab");
+                assert_eq!(
+                    showing(v),
+                    "ext.voice",
+                    "Window › Panels still reveals the chosen tab"
+                );
             })
             .unwrap();
     }
     #[::core::prelude::v1::test]
     fn late_panels_keep_separate_groups_sizes_and_active_tabs() {
         let mut cx = app();
-        let window = cx.open_window(size(px(1440.), px(900.)), |_, cx| {
-            cx.new(|cx| Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx))
-        }).unwrap();
-        window.update(&mut cx, |v, _, cx| {
-            v.integration = Some(Rc::new(Contributions(vec![
-                ("ext.one".into(), "One".into()), ("ext.two".into(), "Two".into())
-            ])));
-            v.show_record(serde_json::json!({"id":"custom", "layout":{"docks":[
+        let window = cx
+            .open_window(size(px(1440.), px(900.)), |_, cx| {
+                cx.new(|cx| {
+                    Editor::new(
+                        Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                        None,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        window
+            .update(&mut cx, |v, _, cx| {
+                v.integration = Some(Rc::new(Contributions(vec![
+                    ("ext.one".into(), "One".into()),
+                    ("ext.two".into(), "Two".into()),
+                ])));
+                v.show_record(serde_json::json!({"id":"custom", "layout":{"docks":[
                 {"id":"center","panels":[{"id":"viewer","flex":true}]},
                 {"id":"right","size":340,"panels":[
                     {"id":"ext.one","size":230}, {"id":"inspector","size":210},
                     {"id":"ext.two","tabbed":true,"active":true}]}]}}));
-            let original = v.layout.clone();
-            for id in ["ext.one", "ext.two"] {
-                assert!(v.shell_command(&format!("panel:park:{id}"), cx));
-            }
-            assert_eq!(v.layout, original);
-            for id in ["ext.two", "ext.one"] {
-                assert!(v.shell_command(&format!("panel:registered:{id}"), cx));
-            }
-            assert_eq!(v.layout, original);
-            assert_eq!(workspace::layout(&v.record), original);
-            assert!(v.shell_command("panel:park:ext.one", cx));
-            assert!(v.shell_command("panel:close:ext.one", cx));
-            let closed = v.layout.clone();
-            assert!(v.shell_command("panel:registered:ext.one", cx));
-            assert_eq!(v.layout, closed, "registration does not reopen a closed panel");
-            assert!(v.shell_command("panel:park:ext.two", cx));
-            v.bind_project("another-project".into());
-            v.show_record(workspace::preset("review").unwrap());
-            v.save();
-            assert!(v.shell_command("panel:registered:ext.two", cx));
-            assert!(v.layout.find("ext.two").is_none());
-            assert!(v.layout.find("ext.one").is_none());
-            assert!(workspace::layout(&v.record).find("ext.one").is_none(),
-                "a suspended panel from another project cannot enter this workspace");
-        }).unwrap();
+                let original = v.layout.clone();
+                for id in ["ext.one", "ext.two"] {
+                    assert!(v.shell_command(&format!("panel:park:{id}"), cx));
+                }
+                assert_eq!(v.layout, original);
+                for id in ["ext.two", "ext.one"] {
+                    assert!(v.shell_command(&format!("panel:registered:{id}"), cx));
+                }
+                assert_eq!(v.layout, original);
+                assert_eq!(workspace::layout(&v.record), original);
+                assert!(v.shell_command("panel:park:ext.one", cx));
+                assert!(v.shell_command("panel:close:ext.one", cx));
+                let closed = v.layout.clone();
+                assert!(v.shell_command("panel:registered:ext.one", cx));
+                assert_eq!(
+                    v.layout, closed,
+                    "registration does not reopen a closed panel"
+                );
+                assert!(v.shell_command("panel:park:ext.two", cx));
+                v.bind_project("another-project".into());
+                v.show_record(workspace::preset("review").unwrap());
+                v.save();
+                assert!(v.shell_command("panel:registered:ext.two", cx));
+                assert!(v.layout.find("ext.two").is_none());
+                assert!(v.layout.find("ext.one").is_none());
+                assert!(
+                    workspace::layout(&v.record).find("ext.one").is_none(),
+                    "a suspended panel from another project cannot enter this workspace"
+                );
+            })
+            .unwrap();
     }
 
     #[::core::prelude::v1::test]
     fn native_dock_bodies_fade_from_the_visible_aperture_edges() {
         let mut cx = app();
-        let window = cx.open_window(size(px(1000.), px(800.)), |_, cx| {
-            cx.new(|cx| Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx))
-        }).unwrap();
-        window.update(&mut cx, |v, _, _| {
-            let dock = v.layout.docks.iter().position(|dock| dock.id == "right").unwrap();
-            let viewport = Rect { x: 0., y: 10., w: 100., h: 100. };
-            v.geometry.side_docks.insert(dock, viewport);
-            v.dock_scroll_max.insert("right".into(), 80.);
-            let clip = Rect { y: 15., h: 90., ..viewport };
-            // The ramp grows with the offset: a quarter point in fades nothing yet.
-            for (offset, expected) in [(0., [0., 23.]), (0.25, [0., 23.]), (40., [23., 23.]), (79.5, [23., 0.]), (80., [23., 0.])] {
-                v.dock_scroll.insert("right".into(), offset);
-                assert_eq!(v.dock_body_fade(dock, clip), expected);
-                let middle = Rect { y: 40., h: 20., ..viewport };
-                assert_eq!(v.dock_body_fade(dock, middle), [0., 0.]);
-            }
-        }).unwrap();
+        let window = cx
+            .open_window(size(px(1000.), px(800.)), |_, cx| {
+                cx.new(|cx| {
+                    Editor::new(
+                        Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                        None,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        window
+            .update(&mut cx, |v, _, _| {
+                let dock = v
+                    .layout
+                    .docks
+                    .iter()
+                    .position(|dock| dock.id == "right")
+                    .unwrap();
+                let viewport = Rect {
+                    x: 0.,
+                    y: 10.,
+                    w: 100.,
+                    h: 100.,
+                };
+                v.geometry.side_docks.insert(dock, viewport);
+                v.dock_scroll_max.insert("right".into(), 80.);
+                let clip = Rect {
+                    y: 15.,
+                    h: 90.,
+                    ..viewport
+                };
+                // The ramp grows with the offset: a quarter point in fades nothing yet.
+                for (offset, expected) in [
+                    (0., [0., 23.]),
+                    (0.25, [0., 23.]),
+                    (40., [23., 23.]),
+                    (79.5, [23., 0.]),
+                    (80., [23., 0.]),
+                ] {
+                    v.dock_scroll.insert("right".into(), offset);
+                    assert_eq!(v.dock_body_fade(dock, clip), expected);
+                    let middle = Rect {
+                        y: 40.,
+                        h: 20.,
+                        ..viewport
+                    };
+                    assert_eq!(v.dock_body_fade(dock, middle), [0., 0.]);
+                }
+            })
+            .unwrap();
     }
 
     /// The host removing an extension's panel (disable, uninstall) is not the
@@ -6388,86 +6615,114 @@ mod keyboard_tests {
     #[::core::prelude::v1::test]
     fn extension_teardown_keeps_the_persons_dismissal_choice() {
         let mut cx = app();
-        let window = cx.open_window(size(px(1000.), px(800.)), |_, cx| {
-            cx.new(|cx| Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx))
-        }).unwrap();
-        window.update(&mut cx, |v, _, cx| {
-            let contributions = Rc::new(Contributions(vec![
-                ("ext.kept".into(), "Kept".into()),
-                ("ext.closed".into(), "Closed".into()),
-            ]));
-            v.integration = Some(contributions.clone());
-            assert!(v.shell_command("panel:restore:ext.kept", cx));
-            assert!(v.shell_command("panel:tabwith:ext.kept:ext.closed", cx));
-            assert!(v.shell_command("panel:close:ext.closed", cx));
-            // Disabled: the host removes both surfaces (the commands
-            // extensions.rs sends).
-            for id in ["ext.kept", "ext.closed"] {
-                v.shell_command(&format!("panel:remove:{id}"), cx);
-                assert!(v.layout.find(id).is_none(), "{id} removed");
-            }
-            let saved = v.record.clone();
-            assert_eq!(
-                workspace::dismissed_panels(&saved).into_iter().collect::<Vec<_>>(),
-                ["ext.closed"],
-                "only the person's close is saved"
-            );
-            // Re-enabled, in this editor and in the next one to restore.
-            for reload in [false, true] {
-                if reload {
-                    v.integration = None;
-                    v.show_record(saved.clone());
-                    v.integration = Some(contributions.clone());
-                }
+        let window = cx
+            .open_window(size(px(1000.), px(800.)), |_, cx| {
+                cx.new(|cx| {
+                    Editor::new(
+                        Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                        None,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        window
+            .update(&mut cx, |v, _, cx| {
+                let contributions = Rc::new(Contributions(vec![
+                    ("ext.kept".into(), "Kept".into()),
+                    ("ext.closed".into(), "Closed".into()),
+                ]));
+                v.integration = Some(contributions.clone());
+                assert!(v.shell_command("panel:restore:ext.kept", cx));
+                assert!(v.shell_command("panel:tabwith:ext.kept:ext.closed", cx));
+                assert!(v.shell_command("panel:close:ext.closed", cx));
+                // Disabled: the host removes both surfaces (the commands
+                // extensions.rs sends).
                 for id in ["ext.kept", "ext.closed"] {
-                    assert!(v.shell_command(&format!("panel:registered:{id}"), cx));
-                    assert!(v.shell_command(&format!("panel:restore:{id}"), cx));
+                    v.shell_command(&format!("panel:remove:{id}"), cx);
+                    assert!(v.layout.find(id).is_none(), "{id} removed");
                 }
-                assert!(v.layout.find("ext.kept").is_some(), "kept panel back, reload {reload}");
-                assert!(v.layout.find("ext.closed").is_none(), "closed panel stays closed, reload {reload}");
-                v.shell_command("panel:remove:ext.kept", cx);
-            }
-        }).unwrap();
+                let saved = v.record.clone();
+                assert_eq!(
+                    workspace::dismissed_panels(&saved)
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                    ["ext.closed"],
+                    "only the person's close is saved"
+                );
+                // Re-enabled, in this editor and in the next one to restore.
+                for reload in [false, true] {
+                    if reload {
+                        v.integration = None;
+                        v.show_record(saved.clone());
+                        v.integration = Some(contributions.clone());
+                    }
+                    for id in ["ext.kept", "ext.closed"] {
+                        assert!(v.shell_command(&format!("panel:registered:{id}"), cx));
+                        assert!(v.shell_command(&format!("panel:restore:{id}"), cx));
+                    }
+                    assert!(
+                        v.layout.find("ext.kept").is_some(),
+                        "kept panel back, reload {reload}"
+                    );
+                    assert!(
+                        v.layout.find("ext.closed").is_none(),
+                        "closed panel stays closed, reload {reload}"
+                    );
+                    v.shell_command("panel:remove:ext.kept", cx);
+                }
+            })
+            .unwrap();
     }
 
     #[::core::prelude::v1::test]
     fn dismissed_extension_panels_survive_workspace_reload_until_explicitly_opened() {
         let mut cx = app();
-        let window = cx.open_window(size(px(1000.), px(800.)), |_, cx| {
-            cx.new(|cx| Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx))
-        }).unwrap();
-        window.update(&mut cx, |v, _, cx| {
-            let contributions = Rc::new(Contributions(vec![
-                ("ext.one".into(), "One".into()),
-                ("ext.two".into(), "Two".into()),
-            ]));
-            v.integration = Some(contributions.clone());
-            assert!(v.shell_command("panel:restore:ext.one", cx));
-            assert!(v.shell_command("panel:tabwith:ext.one:ext.two", cx));
-            assert!(v.shell_command("panel:closeothers:ext.two", cx));
-            assert!(v.shell_command("panel:close:ext.two", cx));
-            let saved = serde_json::to_vec(&v.record).unwrap();
-            v.integration = None;
-            v.show_record(serde_json::from_slice(&saved).unwrap());
-            assert!(v.shell_command("panel:restore:ext.one", cx));
-            v.integration = Some(contributions);
-            assert!(v.shell_command("panel:registered:ext.one", cx));
-            assert!(v.shell_command("panels:ready", cx));
-            for id in ["ext.one", "ext.two"] {
-                assert!(v.shell_command(&format!("panel:restore:{id}"), cx));
-                assert!(v.layout.find(id).is_none(), "{id} stayed dismissed");
-            }
-            assert!(v.shell_command("panel:activate:ext.one", cx));
-            assert!(v.shell_command("panel:show:ext.two", cx));
-            let saved = v.record.clone();
-            assert!(workspace::dismissed_panels(&saved).is_empty());
-            v.show_record(saved);
-            let opened = v.layout.clone();
-            assert!(v.shell_command("panel:park:ext.one", cx));
-            assert!(v.shell_command("panel:restore:ext.one", cx));
-            assert_eq!(v.layout, opened);
-            assert!(v.layout.find("ext.two").is_some());
-        }).unwrap();
+        let window = cx
+            .open_window(size(px(1000.), px(800.)), |_, cx| {
+                cx.new(|cx| {
+                    Editor::new(
+                        Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                        None,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        window
+            .update(&mut cx, |v, _, cx| {
+                let contributions = Rc::new(Contributions(vec![
+                    ("ext.one".into(), "One".into()),
+                    ("ext.two".into(), "Two".into()),
+                ]));
+                v.integration = Some(contributions.clone());
+                assert!(v.shell_command("panel:restore:ext.one", cx));
+                assert!(v.shell_command("panel:tabwith:ext.one:ext.two", cx));
+                assert!(v.shell_command("panel:closeothers:ext.two", cx));
+                assert!(v.shell_command("panel:close:ext.two", cx));
+                let saved = serde_json::to_vec(&v.record).unwrap();
+                v.integration = None;
+                v.show_record(serde_json::from_slice(&saved).unwrap());
+                assert!(v.shell_command("panel:restore:ext.one", cx));
+                v.integration = Some(contributions);
+                assert!(v.shell_command("panel:registered:ext.one", cx));
+                assert!(v.shell_command("panels:ready", cx));
+                for id in ["ext.one", "ext.two"] {
+                    assert!(v.shell_command(&format!("panel:restore:{id}"), cx));
+                    assert!(v.layout.find(id).is_none(), "{id} stayed dismissed");
+                }
+                assert!(v.shell_command("panel:activate:ext.one", cx));
+                assert!(v.shell_command("panel:show:ext.two", cx));
+                let saved = v.record.clone();
+                assert!(workspace::dismissed_panels(&saved).is_empty());
+                v.show_record(saved);
+                let opened = v.layout.clone();
+                assert!(v.shell_command("panel:park:ext.one", cx));
+                assert!(v.shell_command("panel:restore:ext.one", cx));
+                assert_eq!(v.layout, opened);
+                assert!(v.layout.find("ext.two").is_some());
+            })
+            .unwrap();
     }
 
     /// A project whose saved stack shows an extension's panel that is not
@@ -6506,7 +6761,11 @@ mod keyboard_tests {
                 };
                 assert_eq!(showing(&workspace::layout(&saved)), "ext.voice");
                 assert!(v.shell_command("panel:park:ext.voice", cx));
-                assert_eq!(showing(&v.layout), "ext.voice", "the placeholder keeps its saved tab");
+                assert_eq!(
+                    showing(&v.layout),
+                    "ext.voice",
+                    "the placeholder keeps its saved tab"
+                );
                 v.save();
                 assert_eq!(
                     showing(&workspace::layout(&v.record)),
@@ -6674,7 +6933,10 @@ mod tests {
     // Not a glob: gpui's own `test` attribute would shadow the standard one.
     use super::{Editor, Layout, Rc, Tokens, layout, native_body, workspace};
     use crate::layout::Rect;
-    use gpui::{AnyElement, App, Context, IntoElement, ParentElement, Styled, TestAppContext, Window, div, px};
+    use gpui::{
+        AnyElement, App, Context, IntoElement, ParentElement, Styled, TestAppContext, Window, div,
+        px,
+    };
     use std::cell::RefCell;
 
     /// The kernel's store as a window reads it, and what the window writes.
@@ -6720,15 +6982,23 @@ mod tests {
             self.0.writes.borrow_mut().push(write);
         }
         fn contributed_panels(&self, _: &App) -> Vec<(String, String)> {
-            assert!(!self.0.panic_on_panel_catalog.replace(false), "test panel catalog panic");
+            assert!(
+                !self.0.panic_on_panel_catalog.replace(false),
+                "test panel catalog panic"
+            );
             self.0.contributed.borrow().clone()
         }
         fn native_panel(&self, id: &str, _: &App) -> bool {
             id == "fixture.pexels" && self.0.native_pexels.get()
         }
         fn project_id(&self, _: &App) -> Option<String> {
-            (!self.0.home.get())
-                .then(|| self.0.project.borrow().clone().unwrap_or_else(|| "p".into()))
+            (!self.0.home.get()).then(|| {
+                self.0
+                    .project
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| "p".into())
+            })
         }
         fn status(&self, _: &App) -> String {
             String::new()
@@ -6774,11 +7044,17 @@ mod tests {
             .update(cx, |v, _, cx| {
                 v.sync_workspaces(cx);
                 v.settle_absent_panels(cx);
-                assert!(v.layout.open_panels().contains(&ID), "waits while extensions load");
+                assert!(
+                    v.layout.open_panels().contains(&ID),
+                    "waits while extensions load"
+                );
                 assert_eq!(v.panels(cx).title(ID), "Background Remover");
                 let layout = v.layout.clone();
                 assert!(v.run_shell_command("panels:ready", cx));
-                assert!(!v.panels(cx).contains(ID), "no extension provides the panel");
+                assert!(
+                    !v.panels(cx).contains(ID),
+                    "no extension provides the panel"
+                );
                 assert!(v.absent.contains(ID), "the placeholder remains unavailable");
                 assert_eq!(v.layout, layout, "its saved place and active tab remain");
                 assert!(v.layout.open_panels().contains(&"inspector"));
@@ -6791,7 +7067,12 @@ mod tests {
                 assert!(!v.absent.contains(ID));
                 assert_eq!(v.layout, layout);
                 let (dock, group, _) = v.layout.find(ID).expect("back");
-                assert!(v.layout.docks[dock].groups[group].tabs.iter().any(|t| t == "inspector"));
+                assert!(
+                    v.layout.docks[dock].groups[group]
+                        .tabs
+                        .iter()
+                        .any(|t| t == "inspector")
+                );
             })
             .unwrap();
     }
@@ -6889,7 +7170,11 @@ mod tests {
                 let r = resized(&v.record, 340);
                 v.commit(r);
                 v.sync_workspaces(cx);
-                assert!(active_ids(&kernel).is_empty(), "{:?}", kernel.writes.borrow());
+                assert!(
+                    active_ids(&kernel).is_empty(),
+                    "{:?}",
+                    kernel.writes.borrow()
+                );
                 // The store's answer: a project with no workspace of its own.
                 *kernel.store.borrow_mut() = Rc::new(workspace::Store {
                     project_id: Some("new".into()),
@@ -6988,30 +7273,45 @@ mod tests {
         });
         let stub = kernel.clone();
         let window = cx.add_window(|_, cx| {
-            let mut e = Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx);
+            let mut e = Editor::new(
+                Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                None,
+                cx,
+            );
             e.preferred = Some("review".into());
             e.preferred_for = Some("old-project".into());
             e.integration = Some(Rc::new(Stub(stub)));
             e
         });
-        window.update(cx, |v, _, cx| {
-            v.sync_workspaces(cx);
-            assert_eq!(v.layout.workspace, "review");
-            v.sync_workspaces(cx);
-            v.sync_workspaces(cx);
-            let writes = kernel.writes.borrow();
-            assert!(matches!(&writes[..], [workspace::Write::Active { before, after }]
-                if before.is_null() && workspace::record_id(after) == Some("review")));
-            let workspace::Write::Active { after, .. } = writes[0].clone() else { panic!() };
-            drop(writes);
-            let old = (**kernel.store.borrow()).clone();
-            *kernel.store.borrow_mut() = Rc::new(workspace::Store {
-                project: Some(after), current: Some("design".into()), ..old
-            });
-            v.sync_workspaces(cx);
-            assert!(v.pending.is_empty(), "the actual project publication acknowledges the snapshot");
-            assert_eq!(v.layout.workspace, "review");
-        }).unwrap();
+        window
+            .update(cx, |v, _, cx| {
+                v.sync_workspaces(cx);
+                assert_eq!(v.layout.workspace, "review");
+                v.sync_workspaces(cx);
+                v.sync_workspaces(cx);
+                let writes = kernel.writes.borrow();
+                assert!(
+                    matches!(&writes[..], [workspace::Write::Active { before, after }]
+                if before.is_null() && workspace::record_id(after) == Some("review"))
+                );
+                let workspace::Write::Active { after, .. } = writes[0].clone() else {
+                    panic!()
+                };
+                drop(writes);
+                let old = (**kernel.store.borrow()).clone();
+                *kernel.store.borrow_mut() = Rc::new(workspace::Store {
+                    project: Some(after),
+                    current: Some("design".into()),
+                    ..old
+                });
+                v.sync_workspaces(cx);
+                assert!(
+                    v.pending.is_empty(),
+                    "the actual project publication acknowledges the snapshot"
+                );
+                assert_eq!(v.layout.workspace, "review");
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -7066,15 +7366,24 @@ mod tests {
 
     #[gpui::test]
     fn invalid_outside_drop_does_not_save_a_fallback_group(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| Editor::new(
-            Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            Editor::new(
+                Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                None,
+                cx,
+            )
+        });
         view.update(cx, |v, cx| {
             let before = v.layout.clone();
             let at = gpui::point(gpui::px(0.), gpui::px(0.));
             let mut drag = v.new_drag("agent", at, false, false);
             drag.moved = true;
             drag.preview = Some(crate::layout::DropPreview {
-                target: crate::layout::DropTarget::Tab { dock: usize::MAX, group: 0, index: 0 },
+                target: crate::layout::DropTarget::Tab {
+                    dock: usize::MAX,
+                    group: 0,
+                    index: 0,
+                },
                 rect: crate::layout::Rect::default(),
                 near: crate::layout::Near::Nothing,
             });
@@ -7524,16 +7833,23 @@ mod tests {
 
     #[gpui::test]
     fn panel_calm_drag_leaves_the_source_layout_intact_until_release(cx: &mut TestAppContext) {
-        let tokens = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility {
-            reduce_motion: true,
-            ..Default::default()
-        });
+        let tokens = Tokens::new(
+            pm_design::Scheme::Dark,
+            pm_design::Accessibility {
+                reduce_motion: true,
+                ..Default::default()
+            },
+        );
         let (view, cx) = cx.add_window_view(|_, cx| Editor::new(tokens, None, cx));
         cx.run_until_parked();
         view.update(cx, |v, _| {
             let before = v.layout.clone();
             let viewer = v.panel_rect("viewer").unwrap();
-            v.simulate_drag("inspector", viewer.x + viewer.w * 0.5, viewer.y + viewer.h * 0.85);
+            v.simulate_drag(
+                "inspector",
+                viewer.x + viewer.w * 0.5,
+                viewer.y + viewer.h * 0.85,
+            );
             assert!(matches!(&v.gesture, Some(super::Gesture::Panel(d)) if d.preview.is_some()));
             assert_eq!(v.layout, before);
             assert!(v.simulate_drop().is_some());
@@ -7545,7 +7861,10 @@ mod tests {
         let mut v = Editor::new(
             Tokens::new(
                 pm_design::Scheme::Dark,
-                pm_design::Accessibility { reduce_motion: true, ..Default::default() },
+                pm_design::Accessibility {
+                    reduce_motion: true,
+                    ..Default::default()
+                },
             ),
             None,
             cx,
@@ -7577,7 +7896,13 @@ mod tests {
         cx.run_until_parked();
         let from = view.read_with(cx, |v, _| {
             let d = v.layout.find("inspector").unwrap().0;
-            let r = v.geometry.dividers.iter().find(|s| s.dock == d && !s.horizontal).unwrap().rect;
+            let r = v
+                .geometry
+                .dividers
+                .iter()
+                .find(|s| s.dock == d && !s.horizontal)
+                .unwrap()
+                .rect;
             (r.x + r.w / 2., r.y + 100.)
         });
         let to = (from.0 - 75., from.1);
@@ -7586,7 +7911,11 @@ mod tests {
         view.read_with(cx, |v, _| {
             let (d, _, _) = v.layout.find("inspector").unwrap();
             assert_eq!(v.layout.docks[d].groups.len(), 2);
-            assert_eq!(v.layout.docks[d].size, Some(375.), "viewer must not eat divider motion");
+            assert_eq!(
+                v.layout.docks[d].size,
+                Some(375.),
+                "viewer must not eat divider motion"
+            );
         });
         cx.simulate_mouse_up(at(to), gpui::MouseButton::Left, drag_none());
         view.read_with(cx, |v, _| {
@@ -7618,7 +7947,10 @@ mod tests {
             assert!(v.gesture.is_none());
             assert_ne!(v.layout, before, "drop commits in the release dispatch");
         });
-        eprintln!("PANEL_AWAY release-to-observed-commit {:?}", released.elapsed());
+        eprintln!(
+            "PANEL_AWAY release-to-observed-commit {:?}",
+            released.elapsed()
+        );
     }
 
     #[gpui::test]
@@ -7627,7 +7959,11 @@ mod tests {
         cx.run_until_parked();
         let (before, start, to) = view.read_with(cx, |v, _| {
             let r = stack_rect(v, "viewer");
-            (v.layout.clone(), tab_middle(v, "fxbrowser"), (r.x + r.w / 2., r.y + r.h * 0.8))
+            (
+                v.layout.clone(),
+                tab_middle(v, "fxbrowser"),
+                (r.x + r.w / 2., r.y + r.h * 0.8),
+            )
         });
         press(cx, start);
         pull(cx, start, to);
@@ -7638,18 +7974,36 @@ mod tests {
         });
         cx.update(|w, cx| {
             view.update(cx, |v, cx| {
-                v.command(crate::native::Command {
-                    name: "undo".into(), args: vec![], token: None,
-                }, w, cx);
+                v.command(
+                    crate::native::Command {
+                        name: "undo".into(),
+                        args: vec![],
+                        token: None,
+                    },
+                    w,
+                    cx,
+                );
                 assert_eq!(v.layout, before);
-                v.command(crate::native::Command {
-                    name: "contextRedo".into(), args: vec![], token: None,
-                }, w, cx);
+                v.command(
+                    crate::native::Command {
+                        name: "contextRedo".into(),
+                        args: vec![],
+                        token: None,
+                    },
+                    w,
+                    cx,
+                );
                 assert_eq!(v.layout, dropped);
                 w.focus(&v.panel_focus["viewer"], cx);
-                v.command(crate::native::Command {
-                    name: "contextUndo".into(), args: vec![], token: None,
-                }, w, cx);
+                v.command(
+                    crate::native::Command {
+                        name: "contextUndo".into(),
+                        args: vec![],
+                        token: None,
+                    },
+                    w,
+                    cx,
+                );
                 assert_eq!(v.layout, dropped, "panel content is not workspace focus");
             });
         });
@@ -7658,7 +8012,10 @@ mod tests {
     #[gpui::test]
     fn panel_away_show_extension_from_menu_reveals_its_body(cx: &mut TestAppContext) {
         let kernel = Rc::new(Kernel::default());
-        kernel.contributed.borrow_mut().push(("fixture.pexels".into(), "Pexels".into()));
+        kernel
+            .contributed
+            .borrow_mut()
+            .push(("fixture.pexels".into(), "Pexels".into()));
         let (view, cx) = cx.add_window_view(|_, cx| away_fixture(cx, kernel));
         cx.run_until_parked();
         view.update(cx, |v, cx| {
@@ -7668,20 +8025,32 @@ mod tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |v, cx| {
-            assert!(v.menu_state(cx).open.iter().any(|id| id == "fixture.pexels"));
+            assert!(
+                v.menu_state(cx)
+                    .open
+                    .iter()
+                    .any(|id| id == "fixture.pexels")
+            );
             let dock = v.layout.find("fixture.pexels").unwrap().0;
             let viewport = v.geometry.side_docks[&dock];
             let group = stack_rect(v, "fixture.pexels");
-            assert!(group.intersection(viewport).h > v.tokens.metrics.header,
-                "a newly checked panel must be brought into the viewport");
+            assert!(
+                group.intersection(viewport).h > v.tokens.metrics.header,
+                "a newly checked panel must be brought into the viewport"
+            );
         });
     }
 
     #[gpui::test]
-    fn panel_away_revealed_web_panel_has_one_native_body_at_each_resize_width(cx: &mut TestAppContext) {
+    fn panel_away_revealed_web_panel_has_one_native_body_at_each_resize_width(
+        cx: &mut TestAppContext,
+    ) {
         let kernel = Rc::new(Kernel::default());
         kernel.native_pexels.set(true);
-        kernel.contributed.borrow_mut().push(("fixture.pexels".into(), "Pexels".into()));
+        kernel
+            .contributed
+            .borrow_mut()
+            .push(("fixture.pexels".into(), "Pexels".into()));
         let (view, cx) = cx.add_window_view(|_, cx| away_fixture(cx, kernel));
         view.update(cx, |v, cx| {
             let (d, g, _) = v.layout.find("inspector").unwrap();
@@ -7690,14 +8059,28 @@ mod tests {
         });
         cx.run_until_parked();
         let body = |v: &Editor| {
-            let slots: Vec<_> = v.native_body_rects.iter()
-                .filter(|(id, _)| id == "fixture.pexels").map(|(_, r)| *r).collect();
-            assert_eq!(slots.len(), 1, "the shown extension owns exactly one native body");
+            let slots: Vec<_> = v
+                .native_body_rects
+                .iter()
+                .filter(|(id, _)| id == "fixture.pexels")
+                .map(|(_, r)| *r)
+                .collect();
+            assert_eq!(
+                slots.len(),
+                1,
+                "the shown extension owns exactly one native body"
+            );
             slots[0]
         };
         let (start, initial) = view.read_with(cx, |v, _| {
             let dock = v.layout.find("fixture.pexels").unwrap().0;
-            let r = v.geometry.dividers.iter().find(|s| s.dock == dock && !s.horizontal).unwrap().rect;
+            let r = v
+                .geometry
+                .dividers
+                .iter()
+                .find(|s| s.dock == dock && !s.horizontal)
+                .unwrap()
+                .rect;
             let initial = body(v);
             ((r.x + r.w / 2., initial.y + 10.), initial)
         });
@@ -7708,7 +8091,11 @@ mod tests {
             cx.run_until_parked();
             view.read_with(cx, |v, _| assert_eq!(body(v).w, initial.w + delta));
         }
-        cx.simulate_mouse_up(at((start.0 - 72., start.1)), gpui::MouseButton::Left, drag_none());
+        cx.simulate_mouse_up(
+            at((start.0 - 72., start.1)),
+            gpui::MouseButton::Left,
+            drag_none(),
+        );
         cx.run_until_parked();
         view.read_with(cx, |v, _| assert_eq!(body(v).w, initial.w + 72.));
     }
@@ -7721,23 +8108,33 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, cx| away_fixture(cx, stub));
         view.update(cx, |v, cx| {
             let mut record = v.record.clone();
-            record["layout"]["docks"][0]["panels"].as_array_mut().unwrap().push(
-                serde_json::json!({"id": RETIRED,"size":356}),
-            );
+            record["layout"]["docks"][0]["panels"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"id": RETIRED,"size":356}));
             v.show_record(record);
             cx.notify();
         });
         cx.run_until_parked();
-        view.read_with(cx, |v, _| assert!(v.panel_rect(RETIRED).is_some(), "wait for discovery"));
-        view.update(cx, |v, cx| { assert!(v.shell_command("panels:ready", cx)); });
+        view.read_with(cx, |v, _| {
+            assert!(v.panel_rect(RETIRED).is_some(), "wait for discovery")
+        });
+        view.update(cx, |v, cx| {
+            assert!(v.shell_command("panels:ready", cx));
+        });
         cx.run_until_parked();
         view.read_with(cx, |v, cx| {
-            assert!(workspace::layout(&v.record).find(RETIRED).is_some(),
-                "keep the saved slot for an owner that may return");
+            assert!(
+                workspace::layout(&v.record).find(RETIRED).is_some(),
+                "keep the saved slot for an owner that may return"
+            );
             assert!(v.panel_rect(RETIRED).is_none());
             assert!(!v.menu_state(cx).open.iter().any(|id| id == RETIRED));
         });
-        kernel.contributed.borrow_mut().push((RETIRED.into(), "Import".into()));
+        kernel
+            .contributed
+            .borrow_mut()
+            .push((RETIRED.into(), "Import".into()));
         view.update(cx, |v, cx| {
             assert!(v.shell_command(&format!("panel:registered:{RETIRED}"), cx));
         });
@@ -7758,16 +8155,29 @@ mod tests {
             let (d, g, _) = v.layout.find("inspector").unwrap();
             v.layout.docks[d].size = Some(215.);
             let group = &mut v.layout.docks[d].groups[g];
-            group.tabs.extend(["anchor", "three-long-extra-tabs", "four-extra-tabs"].map(str::to_owned));
+            group
+                .tabs
+                .extend(["anchor", "three-long-extra-tabs", "four-extra-tabs"].map(str::to_owned));
             cx.notify();
         });
         cx.run_until_parked();
         let (from, key) = view.read_with(cx, |v, _| {
             let (dock, group, _) = v.layout.find("inspector").unwrap();
-            let r = v.geometry.dividers.iter().find(|d| d.dock == dock && !d.horizontal).unwrap().rect;
+            let r = v
+                .geometry
+                .dividers
+                .iter()
+                .find(|d| d.dock == dock && !d.horizontal)
+                .unwrap()
+                .rect;
             ((r.x + r.w / 2., r.y + 100.), (dock, group))
         });
-        let visible = |v: &Editor| v.geometry.tabs[&key].iter().map(|s| s.0).collect::<Vec<_>>();
+        let visible = |v: &Editor| {
+            v.geometry.tabs[&key]
+                .iter()
+                .map(|s| s.0)
+                .collect::<Vec<_>>()
+        };
         let initial = view.read_with(cx, |v, _| visible(v));
         assert_eq!(initial, [0, 1, 2, 3], "all tabs must be laid out at rest");
         press(cx, from);
@@ -7789,15 +8199,25 @@ mod tests {
         let content: f32 = widths.iter().sum::<f32>() + 4. * super::TAB_SPACING;
         let max = content - 250.;
         scroll.reveal("pexels", 4, 250., &widths, max);
-        assert_eq!(scroll.offset, max, "the last tab ends at the viewport's right edge");
+        assert_eq!(
+            scroll.offset, max,
+            "the last tab ends at the viewport's right edge"
+        );
         // Scrolling follows the trackpad point for point, never by whole tabs.
         assert!(scroll.scroll(3.5, max));
         assert_eq!(scroll.offset, max - 3.5);
         scroll.reveal("pexels", 4, 250., &widths, max);
-        assert_eq!(scroll.offset, max - 3.5, "manual scrolling is kept for the same selection");
+        assert_eq!(
+            scroll.offset,
+            max - 3.5,
+            "manual scrolling is kept for the same selection"
+        );
         scroll.reveal("properties", 0, 250., &widths, max);
         assert_eq!(scroll.offset, 0.);
-        assert!(!scroll.scroll(10., max), "the offset stops at the first tab");
+        assert!(
+            !scroll.scroll(10., max),
+            "the offset stops at the first tab"
+        );
         assert!(scroll.scroll(-1000., max));
         assert_eq!(scroll.offset, max, "and at the last");
     }
@@ -7817,7 +8237,8 @@ mod tests {
     fn dock_tabs_switcher_lists_every_panel_in_order_and_marks_the_selection() {
         let group = crate::layout::Group {
             tabs: ["inspector", "fxbrowser", "notes", "captions", "easing"]
-                .map(str::to_owned).into(),
+                .map(str::to_owned)
+                .into(),
             active: 2,
             size: None,
             collapsed: false,
@@ -7831,7 +8252,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn panel_calm_release_saves_width_through_an_async_workspace_publication(cx: &mut TestAppContext) {
+    fn panel_calm_release_saves_width_through_an_async_workspace_publication(
+        cx: &mut TestAppContext,
+    ) {
         let mut record = workspace::preset("design").unwrap();
         record["id"] = "resize".into();
         record["builtin"] = false.into();
@@ -7844,7 +8267,11 @@ mod tests {
         });
         *kernel.project.borrow_mut() = Some("p".into());
         let (view, cx) = cx.add_window_view(|_, cx| {
-            let mut e = Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx);
+            let mut e = Editor::new(
+                Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                None,
+                cx,
+            );
             e.project = "p".into();
             e.integration = Some(Rc::new(Stub(kernel.clone())));
             e
@@ -7852,10 +8279,23 @@ mod tests {
         cx.run_until_parked();
         let from = view.read_with(cx, |v, _| {
             let (dock, _, _) = v.layout.find("inspector").unwrap();
-            let r = v.geometry.dividers.iter().find(|d| d.dock == dock && !d.horizontal).unwrap().rect;
+            let r = v
+                .geometry
+                .dividers
+                .iter()
+                .find(|d| d.dock == dock && !d.horizontal)
+                .unwrap()
+                .rect;
             (r.x + r.w / 2., r.y + 100.)
         });
-        let width = |l: &Layout| l.docks.iter().find(|d| d.id == "right").unwrap().size.unwrap();
+        let width = |l: &Layout| {
+            l.docks
+                .iter()
+                .find(|d| d.id == "right")
+                .unwrap()
+                .size
+                .unwrap()
+        };
         let initial = view.read_with(cx, |v, _| width(&v.layout));
         press(cx, from);
         let to = (from.0 - 72., from.1);
@@ -7889,10 +8329,13 @@ mod tests {
     ) {
         use gpui::{Modifiers, MouseButton, point, px};
         // Exercise input recovery at rest, independently of layout animation.
-        let tokens = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility {
-            reduce_motion: true,
-            ..Default::default()
-        });
+        let tokens = Tokens::new(
+            pm_design::Scheme::Dark,
+            pm_design::Accessibility {
+                reduce_motion: true,
+                ..Default::default()
+            },
+        );
         let (view, cx) = cx.add_window_view(|_, cx| Editor::new(tokens, None, cx));
         cx.run_until_parked();
         // The panels' travel after a drop runs on this clock: each press
@@ -8141,11 +8584,15 @@ mod tests {
                             // owns the press; the rest of the splitter grab is unchanged.
                             let corner = view.read_with(cx, |v, _| {
                                 v.geometry.panels.iter().any(|p| {
-                                    crate::area::Corner::ALL
-                                        .into_iter()
-                                        .any(|c| v.geometry.side_docks.get(&p.dock)
-                                            .map_or(c.rect(p.rect), |clip| c.rect(p.rect).intersection(*clip))
-                                            .contains(x, y))
+                                    crate::area::Corner::ALL.into_iter().any(|c| {
+                                        v.geometry
+                                            .side_docks
+                                            .get(&p.dock)
+                                            .map_or(c.rect(p.rect), |clip| {
+                                                c.rect(p.rect).intersection(*clip)
+                                            })
+                                            .contains(x, y)
+                                    })
                                 })
                             });
                             cx.simulate_mouse_move(point(px(x), px(y)), None, none);
@@ -8398,15 +8845,26 @@ mod tests {
     #[ignore = "writes review captures"]
     fn capture_folded_timeline() {
         use gpui::AppContext as _;
-        let Some(dir) = std::env::var_os("PM_FOLD_CAPTURE") else { return };
+        let Some(dir) = std::env::var_os("PM_FOLD_CAPTURE") else {
+            return;
+        };
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, scheme) in [("dark", pm_design::Scheme::Dark), ("light", pm_design::Scheme::Light)] {
-            objc2::rc::autoreleasepool(|_| {
+        for (name, scheme) in [
+            ("dark", pm_design::Scheme::Dark),
+            ("light", pm_design::Scheme::Light),
+        ] {
+            autoreleasepool(|_| {
                 let mut cx = gpui::HeadlessAppContext::with_platform(
-                    std::sync::Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)),
+                    std::sync::Arc::new(gpui_parley::ParleyTextSystem::new(
+                        gpui_parley::SystemFonts::Load,
+                    )),
                     std::sync::Arc::new(()),
-                    || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+                    || {
+                        Some(Box::new(
+                            gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+                        ))
+                    },
                 );
                 let w = cx
                     .open_window(gpui::size(px(1440.), px(900.)), |_, cx| {
@@ -8433,16 +8891,25 @@ mod tests {
     #[gpui::test]
     fn a_folded_panel_shows_an_unfold_button_that_opens_it(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, cx| {
-            Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx)
+            Editor::new(
+                Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                None,
+                cx,
+            )
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("unfold-timeline").is_none(), "open: no button");
+        assert!(
+            cx.debug_bounds("unfold-timeline").is_none(),
+            "open: no button"
+        );
         view.update(cx, |v, cx| {
             assert!(v.layout.toggle_collapsed("timeline"));
             cx.notify();
         });
         cx.run_until_parked();
-        let button = cx.debug_bounds("unfold-timeline").expect("folded: the button");
+        let button = cx
+            .debug_bounds("unfold-timeline")
+            .expect("folded: the button");
         let header = view.read_with(cx, |v, _| v.panel_header_rect("timeline").unwrap());
         assert!(
             f32::from(button.origin.x) > header.x + header.w * 0.8,
@@ -8551,8 +9018,10 @@ mod tests {
                 assert!(editor.run_shell_command("panel:tabwith:inspector:agent", cx));
                 assert!(editor.run_shell_command("panel:activate:inspector", cx));
                 let (dock, group, _) = editor.layout.find("agent").expect("Agent is docked");
-                let (inspector_dock, inspector_group, _) =
-                    editor.layout.find("inspector").expect("Properties is docked");
+                let (inspector_dock, inspector_group, _) = editor
+                    .layout
+                    .find("inspector")
+                    .expect("Properties is docked");
                 assert_eq!((dock, group), (inspector_dock, inspector_group));
             })
             .unwrap();
@@ -8630,24 +9099,40 @@ mod tests {
         let from = view.read_with(cx, |v, _| tab_middle(v, "inspector"));
         let before = view.read_with(cx, |v, _| v.layout.clone());
         press(cx, from);
-        cx.simulate_mouse_move(at((from.0 + 3., from.1 + 2.)), gpui::MouseButton::Left, drag_none());
+        cx.simulate_mouse_move(
+            at((from.0 + 3., from.1 + 2.)),
+            gpui::MouseButton::Left,
+            drag_none(),
+        );
         view.read_with(cx, |v, _| {
             assert!(v.gesture.is_some(), "the press is held");
             assert!(!v.dragging_panel(), "3 pt is still a click");
             assert_eq!(v.layout, before);
         });
-        cx.simulate_mouse_up(at((from.0 + 3., from.1 + 2.)), gpui::MouseButton::Left, drag_none());
+        cx.simulate_mouse_up(
+            at((from.0 + 3., from.1 + 2.)),
+            gpui::MouseButton::Left,
+            drag_none(),
+        );
         view.read_with(cx, |v, _| {
             assert!(v.gesture.is_none());
             assert_eq!(v.layout, before);
         });
         press(cx, from);
-        cx.simulate_mouse_move(at((from.0 + 6., from.1)), gpui::MouseButton::Left, drag_none());
+        cx.simulate_mouse_move(
+            at((from.0 + 6., from.1)),
+            gpui::MouseButton::Left,
+            drag_none(),
+        );
         view.read_with(cx, |v, _| {
             assert!(v.dragging_panel(), "6 pt lifts it");
             assert_eq!(v.layout, before, "over its own place nothing moves");
         });
-        cx.simulate_mouse_up(at((from.0 + 6., from.1)), gpui::MouseButton::Left, drag_none());
+        cx.simulate_mouse_up(
+            at((from.0 + 6., from.1)),
+            gpui::MouseButton::Left,
+            drag_none(),
+        );
         view.read_with(cx, |v, _| assert_eq!(v.layout, before));
     }
 
@@ -8680,7 +9165,12 @@ mod tests {
         });
 
         let d = view.read_with(cx, |v, _| {
-            v.geometry.dividers.iter().find(|d| !d.horizontal).unwrap().clone()
+            v.geometry
+                .dividers
+                .iter()
+                .find(|d| !d.horizontal)
+                .unwrap()
+                .clone()
         });
         let from = (d.rect.x + d.rect.w / 2., d.rect.y + d.rect.h / 2.);
         let to = (from.0 + 50., from.1);
@@ -8739,11 +9229,17 @@ mod tests {
             let from = view.read_with(cx, |v, _| tab_middle(v, id));
             press(cx, from);
             pull(cx, from, to);
-            assert_eq!(view.read_with(cx, |v, _| v.layout.clone()), before, "{kind}: in passing");
+            assert_eq!(
+                view.read_with(cx, |v, _| v.layout.clone()),
+                before,
+                "{kind}: in passing"
+            );
             rest(cx, &view);
             let (shown, aimed) = view.read_with(cx, |v, _| {
                 assert_eq!(v.layout, before, "{kind}: even after a pause");
-                let Some(super::Gesture::Panel(d)) = &v.gesture else { panic!("no drag") };
+                let Some(super::Gesture::Panel(d)) = &v.gesture else {
+                    panic!("no drag")
+                };
                 let preview = d.preview.unwrap();
                 let mut shown = before.clone();
                 shown.apply_drop(id, &preview, false).unwrap();
@@ -8771,12 +9267,20 @@ mod tests {
                 }
                 _ => assert_eq!(shown.docks[dock].id, "bottom"),
             }
-            assert_eq!(view.read_with(cx, |v, _| v.outbox.len()), written, "nothing saved yet");
+            assert_eq!(
+                view.read_with(cx, |v, _| v.outbox.len()),
+                written,
+                "nothing saved yet"
+            );
             cx.simulate_mouse_up(at(to), gpui::MouseButton::Left, drag_none());
             view.read_with(cx, |v, _| {
                 assert!(v.gesture.is_none());
                 assert_eq!(v.layout, shown, "{kind}: the release keeps what showed");
-                assert_eq!(v.outbox.len(), written + 1, "{kind}: one change, one undo step");
+                assert_eq!(
+                    v.outbox.len(),
+                    written + 1,
+                    "{kind}: one change, one undo step"
+                );
             });
             cx.run_until_parked();
         }
@@ -8802,7 +9306,10 @@ mod tests {
             v.cancel_gesture(cx);
             assert_eq!(v.layout, before, "a cancel restores the layout");
             assert_eq!(v.outbox.len(), written, "and writes nothing");
-            assert!(!v.dragging_panel(), "the chip and preview disappear instantly");
+            assert!(
+                !v.dragging_panel(),
+                "the chip and preview disappear instantly"
+            );
             assert!(!v.slides.armed, "cancel leaves the layout still");
         });
         cx.simulate_mouse_up(at(to), gpui::MouseButton::Left, drag_none());
@@ -8820,7 +9327,11 @@ mod tests {
             assert_eq!(target(v), None, "over its own place");
             assert_eq!(v.layout, before, "the layout shown is the original again");
         });
-        cx.simulate_mouse_up(at((from.0 + 8., from.1)), gpui::MouseButton::Left, drag_none());
+        cx.simulate_mouse_up(
+            at((from.0 + 8., from.1)),
+            gpui::MouseButton::Left,
+            drag_none(),
+        );
         view.read_with(cx, |v, _| {
             assert_eq!(v.layout, before);
             assert_eq!(v.outbox.len(), written);
@@ -8837,7 +9348,10 @@ mod tests {
         assert!(matches!(aimed, Some(DropTarget::Split { .. })), "{aimed:?}");
         cx.simulate_mouse_up(at(to), gpui::MouseButton::Left, drag_none());
         view.read_with(cx, |v, _| {
-            assert_eq!(v.layout.find("inspector").map(|(d, g, _)| (d, g)), Some((0, 1)));
+            assert_eq!(
+                v.layout.find("inspector").map(|(d, g, _)| (d, g)),
+                Some((0, 1))
+            );
             assert_eq!(v.outbox.len(), written + 1);
         });
         crate::drag::set_frame_time(None);
@@ -8895,10 +9409,15 @@ mod tests {
         let home = view.read_with(cx, |v, _| stack_rect(v, "fxbrowser"));
         // A menu move can still animate. Dragging it takes ownership
         // from the command at the header's actual painted location.
-        view.update(cx, |v, cx| assert!(v.run_shell_command("panel:below:inspector:fxbrowser", cx)));
+        view.update(cx, |v, cx| {
+            assert!(v.run_shell_command("panel:below:inspector:fxbrowser", cx))
+        });
         cx.run_until_parked();
         let place = view.read_with(cx, |v, _| stack_rect(v, "fxbrowser"));
-        assert!(home.y - place.y > 100., "the stack has a new place above: {place:?}");
+        assert!(
+            home.y - place.y > 100.,
+            "the stack has a new place above: {place:?}"
+        );
         // On its way, the header still more than its own height from rest.
         let mut shown = place;
         for _ in 0..40 {
@@ -8910,12 +9429,22 @@ mod tests {
                 break;
             }
         }
-        assert!(shown.y - place.y > 18., "in mid-slide: {shown:?} on its way to {place:?}");
+        assert!(
+            shown.y - place.y > 18.,
+            "in mid-slide: {shown:?} on its way to {place:?}"
+        );
         // Its header where it shows now: its body, were it already at rest.
         let header = (shown.x + shown.w * 0.6, shown.y + m.header / 2.);
-        assert!(header.1 > place.y + m.header, "not where the header will rest");
+        assert!(
+            header.1 > place.y + m.header,
+            "not where the header will rest"
+        );
         press(cx, header);
-        cx.simulate_mouse_move(at((header.0 + 8., header.1)), gpui::MouseButton::Left, drag_none());
+        cx.simulate_mouse_move(
+            at((header.0 + 8., header.1)),
+            gpui::MouseButton::Left,
+            drag_none(),
+        );
         view.read_with(cx, |v, _| match &v.gesture {
             Some(super::Gesture::Panel(d)) => {
                 assert!(
@@ -8967,22 +9496,30 @@ mod tests {
     #[gpui::test]
     fn panel_calm_native_slot_is_published_once_per_body(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, cx| {
-            let mut e = Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx);
+            let mut e = Editor::new(
+                Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                None,
+                cx,
+            );
             e.integration = Some(Rc::new(NativeBody { aliases: true }));
             e
         });
         cx.run_until_parked();
         view.read_with(cx, |v, _| {
-            assert_eq!(v.native_body_rects.iter().filter(|(id, _)| id == "inspector").count(), 1);
+            assert_eq!(
+                v.native_body_rects
+                    .iter()
+                    .filter(|(id, _)| id == "inspector")
+                    .count(),
+                1
+            );
         });
     }
 
     /// The native body and its shell header occupy the same slot on pickup,
     /// through target changes and on the first frame of a committed drop.
     #[gpui::test]
-    fn dock_tabs_drag_drop_presents_final_body_in_one_frame(
-        cx: &mut TestAppContext,
-    ) {
+    fn dock_tabs_drag_drop_presents_final_body_in_one_frame(cx: &mut TestAppContext) {
         for reduced in [false, true] {
             let tokens = Tokens::new(
                 pm_design::Scheme::Dark,
@@ -9206,20 +9743,15 @@ mod tests {
                             .iter_mut()
                             .find(|d| d.id == "right")
                             .unwrap();
-                        right.groups = [
-                            "inspector",
-                            "easing",
-                            "fxbrowser",
-                            "fixture.anchor-point",
-                        ]
-                        .into_iter()
-                        .map(|id| layout::Group {
-                            tabs: vec![id.into()],
-                            active: 0,
-                            size: Some(420.),
-                            collapsed: false,
-                        })
-                        .collect();
+                        right.groups = ["inspector", "easing", "fxbrowser", "fixture.anchor-point"]
+                            .into_iter()
+                            .map(|id| layout::Group {
+                                tabs: vec![id.into()],
+                                active: 0,
+                                size: Some(420.),
+                                collapsed: false,
+                            })
+                            .collect();
                         editor
                     })
                 })
@@ -9345,35 +9877,71 @@ mod dock_tab_capture_tests {
         };
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
-        for (scheme, name) in [(pm_design::Scheme::Light, "light"), (pm_design::Scheme::Dark, "dark")] {
+        for (scheme, name) in [
+            (pm_design::Scheme::Light, "light"),
+            (pm_design::Scheme::Dark, "dark"),
+        ] {
             let mut cx = HeadlessAppContext::with_platform(
-                Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)),
+                Arc::new(gpui_parley::ParleyTextSystem::new(
+                    gpui_parley::SystemFonts::Load,
+                )),
                 Arc::new(()),
-                || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+                || {
+                    Some(Box::new(
+                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+                    ))
+                },
             );
-            let tokens = Tokens::new(scheme, pm_design::Accessibility {
-                reduce_motion: true,
-                ..Default::default()
-            });
-            let window = cx.open_window(size(px(1280.), px(720.)), |_, cx| cx.new(|cx| {
-                let mut editor = Editor::new(tokens, None, cx);
-                editor.layout = Layout::preset("design");
-                let right = editor.layout.docks.iter_mut().find(|dock| dock.id == "right").unwrap();
-                right.groups[0] = layout::Group {
-                    tabs: ["inspector", "anchor-point", "remove-background", "commons-logos", "pexels"].map(str::to_owned).into(),
-                    active: 4,
-                    size: Some(200.),
-                    collapsed: false,
-                };
-                editor
-            })).unwrap();
+            let tokens = Tokens::new(
+                scheme,
+                pm_design::Accessibility {
+                    reduce_motion: true,
+                    ..Default::default()
+                },
+            );
+            let window = cx
+                .open_window(size(px(1280.), px(720.)), |_, cx| {
+                    cx.new(|cx| {
+                        let mut editor = Editor::new(tokens, None, cx);
+                        editor.layout = Layout::preset("design");
+                        let right = editor
+                            .layout
+                            .docks
+                            .iter_mut()
+                            .find(|dock| dock.id == "right")
+                            .unwrap();
+                        right.groups[0] = layout::Group {
+                            tabs: [
+                                "inspector",
+                                "anchor-point",
+                                "remove-background",
+                                "commons-logos",
+                                "pexels",
+                            ]
+                            .map(str::to_owned)
+                            .into(),
+                            active: 4,
+                            size: Some(200.),
+                            collapsed: false,
+                        };
+                        editor
+                    })
+                })
+                .unwrap();
             for (index, width) in [550., 420., 330., 260., 180., 260.].into_iter().enumerate() {
-                window.update(&mut cx, |editor, _, cx| {
-                    let dock = editor.layout.docks.iter_mut().find(|dock| dock.id == "right").unwrap();
-                    dock.size = Some(width);
-                    dock.groups[0].size = Some(if index == 5 { 88. } else { 200. });
-                    cx.notify();
-                }).unwrap();
+                window
+                    .update(&mut cx, |editor, _, cx| {
+                        let dock = editor
+                            .layout
+                            .docks
+                            .iter_mut()
+                            .find(|dock| dock.id == "right")
+                            .unwrap();
+                        dock.size = Some(width);
+                        dock.groups[0].size = Some(if index == 5 { 88. } else { 200. });
+                        cx.notify();
+                    })
+                    .unwrap();
                 cx.run_until_parked();
                 window
                     .update(&mut cx, |editor, _, _| {
@@ -9412,29 +9980,45 @@ mod dock_tab_capture_tests {
                     })
                     .unwrap();
                 if index == 4 {
-                    let menu = window.update(&mut cx, |editor, _, cx| {
-                        let (dock, group, _) = editor.layout.find("pexels").unwrap();
-                        let group = &editor.layout.docks[dock].groups[group];
-                        panel_switcher_entries(group, &editor.panels(cx))
-                    }).unwrap();
+                    let menu = window
+                        .update(&mut cx, |editor, _, cx| {
+                            let (dock, group, _) = editor.layout.find("pexels").unwrap();
+                            let group = &editor.layout.docks[dock].groups[group];
+                            panel_switcher_entries(group, &editor.panels(cx))
+                        })
+                        .unwrap();
                     assert_eq!(menu.len(), 5);
                     assert_eq!(menu.iter().filter(|item| item.checked).count(), 1);
                     assert_eq!(menu.last().unwrap().command, "panel:activate:pexels");
-                    let rows: Vec<_> = menu.iter().map(|item| (&item.label, item.checked)).collect();
-                    std::fs::write(dir.join(format!("{name}-switcher.json")),
-                        serde_json::to_vec(&rows).unwrap()).unwrap();
+                    let rows: Vec<_> = menu
+                        .iter()
+                        .map(|item| (&item.label, item.checked))
+                        .collect();
+                    std::fs::write(
+                        dir.join(format!("{name}-switcher.json")),
+                        serde_json::to_vec(&rows).unwrap(),
+                    )
+                    .unwrap();
                 }
-                let rect = window.update(&mut cx, |editor, _, _| editor.panel_rect("pexels").unwrap()).unwrap();
+                let rect = window
+                    .update(&mut cx, |editor, _, _| editor.panel_rect("pexels").unwrap())
+                    .unwrap();
                 let screenshot = cx.capture_screenshot(window.into()).unwrap();
                 let scale = screenshot.width() as f32 / 1280.;
                 let crop_height = rect.h + if index == 5 { 50. } else { 0. };
-                let crop = image::imageops::crop_imm(&screenshot,
+                let crop = image::imageops::crop_imm(
+                    &screenshot,
                     (rect.x * scale).round() as u32,
                     (rect.y * scale).round() as u32,
                     (rect.w * scale).round() as u32,
                     (crop_height * scale).round() as u32,
-                ).to_image();
-                let file = if index == 5 { format!("{name}-short-stack.png") } else { format!("{name}-width-{index}.png") };
+                )
+                .to_image();
+                let file = if index == 5 {
+                    format!("{name}-short-stack.png")
+                } else {
+                    format!("{name}-width-{index}.png")
+                };
                 crop.save(dir.join(file)).unwrap();
             }
         }
@@ -9445,7 +10029,7 @@ mod dock_tab_capture_tests {
         let Ok(dir) = std::env::var("PM_DOCK_CAPTURE") else {
             return;
         };
-        objc2::rc::autoreleasepool(|_| {
+        autoreleasepool(|_| {
             let mut cx = HeadlessAppContext::with_platform(
                 Arc::new(gpui_parley::ParleyTextSystem::new(
                     gpui_parley::SystemFonts::Load,
@@ -9481,24 +10065,32 @@ mod dock_tab_capture_tests {
                         assert_eq!(v.geometry.tabs[&(p.dock, p.group)].len(), group.tabs.len());
                     }
                 }
-                let restored = window.update(&mut cx, |v, _, _| {
-                    assert_strips(v);
-                    serde_json::to_string(&v.layout).unwrap()
-                }).unwrap();
-                window.update(&mut cx, |v, _, cx| {
-                    assert!(v.run_shell_command("panel:close:fxbrowser", cx));
-                }).unwrap();
+                let restored = window
+                    .update(&mut cx, |v, _, _| {
+                        assert_strips(v);
+                        serde_json::to_string(&v.layout).unwrap()
+                    })
+                    .unwrap();
+                window
+                    .update(&mut cx, |v, _, cx| {
+                        assert!(v.run_shell_command("panel:close:fxbrowser", cx));
+                    })
+                    .unwrap();
                 cx.run_until_parked();
-                window.update(&mut cx, |v, _, cx| {
-                    assert_strips(v);
-                    v.layout = serde_json::from_str(&restored).unwrap();
-                    cx.notify();
-                }).unwrap();
+                window
+                    .update(&mut cx, |v, _, cx| {
+                        assert_strips(v);
+                        v.layout = serde_json::from_str(&restored).unwrap();
+                        cx.notify();
+                    })
+                    .unwrap();
                 cx.run_until_parked();
-                window.update(&mut cx, |v, _, cx| {
-                    assert_strips(v);
-                    assert!(v.run_shell_command("panel:activate:layer-effects", cx));
-                }).unwrap();
+                window
+                    .update(&mut cx, |v, _, cx| {
+                        assert_strips(v);
+                        assert!(v.run_shell_command("panel:activate:layer-effects", cx));
+                    })
+                    .unwrap();
                 cx.run_until_parked();
                 window.update(&mut cx, |v, _, _| assert_strips(v)).unwrap();
             }
@@ -9522,7 +10114,7 @@ mod library_capture_tests {
             ("dark", pm_design::Scheme::Dark),
         ] {
             for reduced in [false, true] {
-                objc2::rc::autoreleasepool(|_| {
+                autoreleasepool(|_| {
                     let mut cx = HeadlessAppContext::with_platform(
                         Arc::new(gpui_parley::ParleyTextSystem::new(
                             gpui_parley::SystemFonts::Load,

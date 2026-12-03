@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! Headless pictures of the built-in panels (language §16 review loop): the
 //! real V8 panels and kernel on a synthetic project, painted by GPUI's Metal
 //! renderer without a screen. AppKit control slots are absent, as in the host

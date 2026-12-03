@@ -452,7 +452,9 @@ pub(crate) struct Facts {
 }
 /// `None` for what is not a plain media file (a folder, an unknown kind).
 fn file_facts(path: &Path) -> Option<Facts> {
-    let meta = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
+    let meta = std::fs::metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)?;
     let kind = kind(path)?;
     Some(Facts {
         name: path.file_name()?.to_string_lossy().into_owned(),
@@ -554,7 +556,9 @@ fn siblings(
         let fingerprint = record.get("fingerprint").and_then(Value::as_str);
         let size = record.get("size").and_then(Value::as_f64).map(|s| s as u64);
         let is = |path: &Path, len: u64| match fingerprint {
-            Some(f) => pm_kernel::media_archive::sampled_fingerprint(path, len).is_ok_and(|g| g == f),
+            Some(f) => {
+                pm_kernel::media_archive::sampled_fingerprint(path, len).is_ok_and(|g| g == f)
+            }
             None => size == Some(len),
         };
         let named = files.iter().find(|(path, len)| {
@@ -654,7 +658,7 @@ fn choose_sequence(
     decodes(first, "image")?;
     // Every frame is drawn at that size: one of another size is refused now
     // (read from each file's header, not decoded).
-    let size_of = |path: &Path| pm_media::image::imageio::pixel_size(path).ok();
+    let size_of = |path: &Path| pm_media::image::pixel_size(path).ok();
     if let Some(expected) = size_of(first) {
         for (_, path) in &chosen.frames[1..] {
             if cancel.load(Ordering::Acquire) {
@@ -861,7 +865,11 @@ impl Builtins {
         cancel: &AtomicBool,
     ) -> Result<Outcome, String> {
         let assets = || -> Result<Value, String> {
-            let published = self.broker.kernel.published(&self.broker.project).ok_or(SWITCHED)?;
+            let published = self
+                .broker
+                .kernel
+                .published(&self.broker.project)
+                .ok_or(SWITCHED)?;
             Ok(published
                 .snapshot
                 .root()
@@ -918,9 +926,9 @@ impl Builtins {
                 }
             }
             if more > 0 {
-                outcome.notes.push(format!(
-                    "Relinked {more} more from the same folder"
-                ));
+                outcome
+                    .notes
+                    .push(format!("Relinked {more} more from the same folder"));
             }
             return Ok(outcome);
         }
@@ -1010,7 +1018,11 @@ impl Builtins {
     /// Where the layers of `assets` just placed from `at` end (`at` when none
     /// did): the next part of a Tracks run starts there.
     fn run_end(&self, assets: &[String], at: f64) -> Result<f64, String> {
-        let published = self.broker.kernel.published(&self.broker.project).ok_or(SWITCHED)?;
+        let published = self
+            .broker
+            .kernel
+            .published(&self.broker.project)
+            .ok_or(SWITCHED)?;
         let root = published.snapshot.root().ok_or(SWITCHED)?;
         let layers = pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref())
             .and_then(|c| c.get("layers"))
@@ -1092,7 +1104,10 @@ impl Builtins {
         match self
             .broker
             .kernel
-            .call(project, Request::new(Caller::native(), call).with_document(document))
+            .call(
+                project,
+                Request::new(Caller::native(), call).with_document(document),
+            )
             .wait()
         {
             Some(Ok(ack)) => {
@@ -1103,11 +1118,17 @@ impl Builtins {
             Some(Err(error)) => return Err(format!("{error:?}")),
             None => return Err("Project closed".into()),
         }
-        let selection = SelectionCall::Layers { ids: layers, add: false };
+        let selection = SelectionCall::Layers {
+            ids: layers,
+            add: false,
+        };
         let _ = self
             .broker
             .kernel
-            .call(project, Request::new(Caller::native(), selection).with_document(document))
+            .call(
+                project,
+                Request::new(Caller::native(), selection).with_document(document),
+            )
             .wait();
         Ok(notices)
     }
@@ -1656,15 +1677,12 @@ fn is_svg_asset(published: &Published, id: &str, asset: &Value) -> bool {
     {
         return true;
     }
-    published
-        .media
-        .get(id)
-        .is_some_and(|entry| {
-            entry
-                .media_type
-                .as_str()
-                .is_some_and(|m| m.eq_ignore_ascii_case("image/svg+xml"))
-        })
+    published.media.get(id).is_some_and(|entry| {
+        entry
+            .media_type
+            .as_str()
+            .is_some_and(|m| m.eq_ignore_ascii_case("image/svg+xml"))
+    })
 }
 
 fn read_svg_bytes(
@@ -1751,7 +1769,10 @@ fn svg_shape_content(bytes: &[u8], fit: Option<(f64, f64)>) -> Option<Map> {
             "fillOpacity",
             svg_property(Value::from(svg_path.fill_opacity)),
         );
-        p.insert("stroke", svg_property(Value::from(svg_path.stroke.as_str())));
+        p.insert(
+            "stroke",
+            svg_property(Value::from(svg_path.stroke.as_str())),
+        );
         p.insert(
             "strokeWidth",
             svg_property(Value::from(svg_path.stroke_width * scale)),
@@ -1923,12 +1944,16 @@ fn placement(
             starts[n]
         };
         let file = asset.get("name").and_then(Value::as_str).unwrap_or("SVG");
-        if is_svg && placed_as.is_none()
+        if is_svg
+            && placed_as.is_none()
             && let Some(bytes) = read_svg_bytes(published, id, asset, retained_paths)
         {
             let place = svg_import::Placement {
                 file,
-                source: asset.get("sourcePath").and_then(Value::as_str).map(Path::new),
+                source: asset
+                    .get("sourcePath")
+                    .and_then(Value::as_str)
+                    .map(Path::new),
                 asset: id,
                 at: start,
                 duration: length(asset, start),
@@ -1952,7 +1977,8 @@ fn placement(
                 }
                 SvgMode::Image => {
                     if let Ok(doc) = pm_media::image::svg::SvgDocument::from_data(&bytes)
-                        && let Ok((layer, command)) = svg_import::flat_image(id, file, doc.size(), &place)
+                        && let Ok((layer, command)) =
+                            svg_import::flat_image(id, file, doc.size(), &place)
                     {
                         added_rows += 1;
                         layers.push(layer);
@@ -1973,7 +1999,9 @@ fn placement(
             content.insert("asset", Value::from(id));
             match kind {
                 "audio" => {
-                    for (key, value) in [("trim", 0.), ("gain", 1.), ("fadeIn", 0.), ("fadeOut", 0.)] {
+                    for (key, value) in
+                        [("trim", 0.), ("gain", 1.), ("fadeIn", 0.), ("fadeOut", 0.)]
+                    {
                         content.insert(key, Value::from(value));
                     }
                 }
@@ -2122,17 +2150,20 @@ mod tests {
         // Reusing identical retained bytes still links the group to the file
         // the person actually chose this time.
         let copied_file = write(&f.root, "copy.svg", &std::fs::read(&path).unwrap());
-        let reused = f.runtime.import_media(
-            document(&f),
-            &f.root,
-            ImportRequest {
-                paths: vec![copied_file.clone()],
-                originals: [(outcome.assets[0].clone(), path)].into(),
-                place_at: Some(2.),
-                ..Default::default()
-            },
-            &AtomicBool::new(false),
-        ).unwrap();
+        let reused = f
+            .runtime
+            .import_media(
+                document(&f),
+                &f.root,
+                ImportRequest {
+                    paths: vec![copied_file.clone()],
+                    originals: [(outcome.assets[0].clone(), path)].into(),
+                    place_at: Some(2.),
+                    ..Default::default()
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
         assert_eq!(reused.assets, outcome.assets);
         let layers = svg_layers(&f.actor.handle().published("p").unwrap());
         let copy = layers.iter().find(|layer| layer["name"] == "copy").unwrap();
@@ -2306,7 +2337,8 @@ mod tests {
                 path_id: mark["d"]["paths"][0]["id"].as_str().unwrap().to_owned(),
                 time: 2.,
                 edit: PathEdit::Key,
-            }.into(),
+            }
+            .into(),
             VectorCommand::AddAnimator {
                 layer_id: mark_id.to_owned(),
                 animator: ShapeAnimator {
@@ -2314,7 +2346,8 @@ mod tests {
                     kind: Some(ShapeAnimatorKind::Trim),
                     ..Default::default()
                 },
-            }.into(),
+            }
+            .into(),
         ];
         let ack = kernel
             .call(
@@ -2368,7 +2401,10 @@ mod tests {
         assert_eq!(mark["group"], frame["id"]);
         assert_eq!(mark["d"]["paths"][0]["p"]["fill"]["v"], "#abcdef");
         let before_layers = svg_layers(&before);
-        let old = before_layers.iter().find(|layer| layer["id"] == mark_id).unwrap();
+        let old = before_layers
+            .iter()
+            .find(|layer| layer["id"] == mark_id)
+            .unwrap();
         let old_channel = &old["d"]["paths"][0]["p"]["path"];
         let new_channel = &mark["d"]["paths"][0]["p"]["path"];
         assert_eq!(old_channel["kf"].as_array().unwrap().len(), 1);
@@ -2487,7 +2523,8 @@ mod tests {
             let comp = pm_kernel::model::comp_node(
                 published.snapshot.root().unwrap(),
                 published.snapshot.open_comp().as_deref(),
-            ).unwrap();
+            )
+            .unwrap();
             let composition = crate::data::wire(&comp.to_value());
             assert!(
                 composition["layers"]
@@ -2679,7 +2716,11 @@ mod tests {
             catalog.assets.keys().cloned().collect::<Vec<_>>()
         };
         assert_eq!(items("p"), first.assets, "the first keeps its item");
-        assert!(items("q").is_empty(), "the second never had one: {:?}", items("q"));
+        assert!(
+            items("q").is_empty(),
+            "the second never had one: {:?}",
+            items("q")
+        );
         // Importing the same file into the second makes its own item there.
         let second = Builtins::new(kernel.clone(), "q", || {}).unwrap();
         let document = kernel.published("q").unwrap().snapshot.doc_id;
@@ -2687,7 +2728,10 @@ mod tests {
             .import_media(
                 document,
                 &f.root,
-                ImportRequest { paths: vec![a], ..Default::default() },
+                ImportRequest {
+                    paths: vec![a],
+                    ..Default::default()
+                },
                 &AtomicBool::new(false),
             )
             .unwrap();
@@ -2725,13 +2769,30 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.imported, ["B.png", "A.png"], "{outcome:?}");
         let p = f.actor.handle().published("p").unwrap();
-        let layers = pm_kernel::model::comp_node(p.snapshot.root().unwrap(), p.snapshot.open_comp().as_deref())
-            .unwrap().to_value().get("layers").unwrap().as_array().unwrap().clone();
+        let layers = pm_kernel::model::comp_node(
+            p.snapshot.root().unwrap(),
+            p.snapshot.open_comp().as_deref(),
+        )
+        .unwrap()
+        .to_value()
+        .get("layers")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone();
         let placed: Vec<(String, f64, f64, f64)> = layers
             .iter()
             .map(|l| {
                 let n = |k: &str| l.get(k).and_then(Value::as_f64).unwrap_or(-1.);
-                (l.get("name").and_then(Value::as_str).unwrap_or("").to_owned(), n("from"), n("dur"), n("track"))
+                (
+                    l.get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    n("from"),
+                    n("dur"),
+                    n("track"),
+                )
             })
             .collect();
         assert!(placed.contains(&("B.png".into(), 1., 2., 1.)), "{placed:?}");
@@ -2750,9 +2811,12 @@ mod tests {
                     paths: vec![f.root.join("B.png"), f.root.join("A.png")],
                     place_at: Some(20.),
                     still: Some(2.),
-                    originals: [(ids[0].clone(), f.root.join("B.png")), (ids[1].clone(), f.root.join("A.png"))]
-                        .into_iter()
-                        .collect(),
+                    originals: [
+                        (ids[0].clone(), f.root.join("B.png")),
+                        (ids[1].clone(), f.root.join("A.png")),
+                    ]
+                    .into_iter()
+                    .collect(),
                     track_run: Some(TrackRun {
                         occupied: vec![(false, 0, 0., 30.), (false, 1, 0., 30.)],
                     }),
@@ -2763,12 +2827,33 @@ mod tests {
             .unwrap();
         assert!(again.imported.is_empty(), "{again:?}");
         let p = f.actor.handle().published("p").unwrap();
-        let later: Vec<(f64, f64)> = pm_kernel::model::comp_node(p.snapshot.root().unwrap(), p.snapshot.open_comp().as_deref())
-            .unwrap().to_value().get("layers").unwrap().as_array().unwrap().iter()
-            .filter(|l| l.get("from").and_then(Value::as_f64).is_some_and(|t| t >= 20.))
-            .map(|l| (l.get("from").and_then(Value::as_f64).unwrap(), l.get("track").and_then(Value::as_f64).unwrap_or(-1.)))
-            .collect();
-        assert!(later.contains(&(20., 2.)) && later.contains(&(22., 2.)), "{later:?}");
+        let later: Vec<(f64, f64)> = pm_kernel::model::comp_node(
+            p.snapshot.root().unwrap(),
+            p.snapshot.open_comp().as_deref(),
+        )
+        .unwrap()
+        .to_value()
+        .get("layers")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| {
+            l.get("from")
+                .and_then(Value::as_f64)
+                .is_some_and(|t| t >= 20.)
+        })
+        .map(|l| {
+            (
+                l.get("from").and_then(Value::as_f64).unwrap(),
+                l.get("track").and_then(Value::as_f64).unwrap_or(-1.),
+            )
+        })
+        .collect();
+        assert!(
+            later.contains(&(20., 2.)) && later.contains(&(22., 2.)),
+            "{later:?}"
+        );
     }
     /// Imports `paths` as the Project panel does, with `originals` the
     /// files the project's items play from now.
@@ -2798,12 +2883,24 @@ mod tests {
             .unwrap()
     }
     fn assets_now(f: &Fixture) -> Value {
-        f.actor.handle().published("p").unwrap().snapshot.root().unwrap()
-            .get("assets").unwrap().to_value()
+        f.actor
+            .handle()
+            .published("p")
+            .unwrap()
+            .snapshot
+            .root()
+            .unwrap()
+            .get("assets")
+            .unwrap()
+            .to_value()
     }
     fn source_of(f: &Fixture, id: &str) -> String {
-        assets_now(f).get(id).and_then(|a| a.get("sourcePath")).and_then(Value::as_str)
-            .unwrap_or_default().to_owned()
+        assets_now(f)
+            .get(id)
+            .and_then(|a| a.get("sourcePath"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
     }
     /// The same file imported again is the item it already is (v1 kept one
     /// per file, by content): nothing new in the Project panel, said so;
@@ -2814,21 +2911,52 @@ mod tests {
         let a = write(&f.root, "A.png", PNG);
         let first = import_with(&f, vec![a.clone()], None, &[], None);
         let id = first.assets[0].clone();
-        let again = import_with(&f, vec![a.clone()], None, &[(id.as_str(), a.as_path())], None);
+        let again = import_with(
+            &f,
+            vec![a.clone()],
+            None,
+            &[(id.as_str(), a.as_path())],
+            None,
+        );
         assert!(again.imported.is_empty(), "{again:?}");
         assert_eq!(again.reused, ["A.png"]);
         assert_eq!(again.assets, [id.clone()]);
         assert_eq!(again.summary(), "A.png is already in the project");
         // A copy under another name is the same content.
         let copy = write(&f.root, "A copy.png", PNG);
-        let placed = import_with(&f, vec![copy], None, &[(id.as_str(), a.as_path())], Some(0.));
+        let placed = import_with(
+            &f,
+            vec![copy],
+            None,
+            &[(id.as_str(), a.as_path())],
+            Some(0.),
+        );
         assert_eq!(placed.assets, [id.clone()]);
-        assert_eq!(assets_now(&f).as_object().unwrap().len(), 1, "one item per file");
+        assert_eq!(
+            assets_now(&f).as_object().unwrap().len(),
+            1,
+            "one item per file"
+        );
         let p = f.actor.handle().published("p").unwrap();
-        let layers = pm_kernel::model::comp_node(p.snapshot.root().unwrap(), p.snapshot.open_comp().as_deref())
-            .unwrap().to_value().get("layers").unwrap().as_array().unwrap().clone();
+        let layers = pm_kernel::model::comp_node(
+            p.snapshot.root().unwrap(),
+            p.snapshot.open_comp().as_deref(),
+        )
+        .unwrap()
+        .to_value()
+        .get("layers")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone();
         assert_eq!(layers.len(), 1, "placed again");
-        assert_eq!(layers[0].get("d").and_then(|d| d.get("asset")).and_then(Value::as_str), Some(id.as_str()));
+        assert_eq!(
+            layers[0]
+                .get("d")
+                .and_then(|d| d.get("asset"))
+                .and_then(Value::as_str),
+            Some(id.as_str())
+        );
     }
     /// A missing item's file imported again, renamed or not, relinks the
     /// item instead of adding one (v1: "relinked N missing assets") (PM-494).
@@ -2864,9 +2992,14 @@ mod tests {
         let b2 = write(&moved, "B renamed.png", &b_bytes);
         write(&moved, "C.png", &[PNG, b"unrelated"].concat());
         let outcome = import_with(&f, vec![a2.clone()], Some(&ids[0]), &[], None);
-        assert_eq!(outcome.summary(), "Relinked A.png · Relinked 1 more from the same folder");
+        assert_eq!(
+            outcome.summary(),
+            "Relinked A.png · Relinked 1 more from the same folder"
+        );
         assert!(
-            outcome.notes.contains(&"Relinked 1 more from the same folder".to_owned()),
+            outcome
+                .notes
+                .contains(&"Relinked 1 more from the same folder".to_owned()),
             "{outcome:?}"
         );
         assert_eq!(source_of(&f, &ids[0]), a2.to_string_lossy());
@@ -3017,9 +3150,15 @@ mod tests {
         );
         let held = made.get("layers").unwrap().as_array().unwrap().clone();
         assert_eq!(held.len(), 1);
-        assert_eq!(held[0].get("id").and_then(Value::as_str), Some(layers[0].as_str()));
         assert_eq!(
-            held[0].get("d").and_then(|c| c.get("asset")).and_then(Value::as_str),
+            held[0].get("id").and_then(Value::as_str),
+            Some(layers[0].as_str())
+        );
+        assert_eq!(
+            held[0]
+                .get("d")
+                .and_then(|c| c.get("asset"))
+                .and_then(Value::as_str),
             Some("a")
         );
         assert_eq!(held[0].get("from").and_then(Value::as_f64), Some(0.));
@@ -3031,13 +3170,22 @@ mod tests {
             "the open composition is left as it was"
         );
         kernel
-            .call("p", Request::new(Caller::native(), pm_kernel::HistoryCall::Undo))
+            .call(
+                "p",
+                Request::new(Caller::native(), pm_kernel::HistoryCall::Undo),
+            )
             .wait()
             .unwrap()
             .unwrap();
         let p = kernel.published("p").unwrap();
         assert!(
-            p.snapshot.root().unwrap().get("comps").unwrap().get(&comp).is_none(),
+            p.snapshot
+                .root()
+                .unwrap()
+                .get("comps")
+                .unwrap()
+                .get(&comp)
+                .is_none(),
             "one Undo step"
         );
     }

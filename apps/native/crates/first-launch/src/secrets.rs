@@ -2,6 +2,8 @@
 //! default first launch. Plaintext exists only in zeroizing buffers and Keychain.
 use crate::disk;
 use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+#[cfg(not(target_os = "macos"))]
+use anyhow::Context;
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -40,7 +42,10 @@ impl std::fmt::Display for KeychainError {
 }
 impl std::error::Error for KeychainError {}
 
+#[cfg(target_os = "macos")]
 pub const PROMPT: &str = "Powermove can keep your extension secrets and sign-ins. Continue to allow one macOS Keychain request for Powermove Safe Storage. Your original app stays unchanged.";
+#[cfg(not(target_os = "macos"))]
+pub const PROMPT: &str = "Powermove can keep your extension secrets and sign-ins. Continue to copy them from the original app into this profile's private secret store. Your original app stays unchanged.";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum SecretStep {
@@ -56,6 +61,9 @@ pub enum SecretStep {
 pub trait SecretAccess {
     fn legacy_password(&mut self) -> Result<Zeroizing<Vec<u8>>>;
     fn put_native(&mut self, id: &str, plaintext: &[u8]) -> Result<()>;
+    /// Backends that store items inside the native profile learn its path
+    /// here; the macOS Keychain ignores it.
+    fn bind_profile(&mut self, _profile: &Path) {}
 }
 pub(crate) struct Payload {
     pub id: String,
@@ -131,15 +139,27 @@ pub(crate) fn inventory(profile: &Path) -> Result<Vec<Payload>> {
     out.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(out)
 }
-/// Chromium OSCrypt macOS v10: PBKDF2-SHA1/1003, AES-128-CBC, space IV.
-/// No Linux fallback, no lossy text conversion, no plaintext in error strings.
+/// Chromium OSCrypt v10: PBKDF2-SHA1, AES-128-CBC, space IV.
+/// macOS derives with 1003 iterations; Linux uses 1 (newer builds match
+/// macOS, so both are tried). No lossy text conversion, no plaintext in
+/// error strings.
 pub fn decrypt_mac(password: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    #[cfg(target_os = "macos")]
+    {
+        decrypt_v10(password, ciphertext, 1003)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        decrypt_v10(password, ciphertext, 1).or_else(|_| decrypt_v10(password, ciphertext, 1003))
+    }
+}
+fn decrypt_v10(password: &[u8], ciphertext: &[u8], iterations: u32) -> Result<Zeroizing<Vec<u8>>> {
     ensure!(
         ciphertext.starts_with(b"v10") && ciphertext.len() > 3,
         "unsupported safeStorage ciphertext"
     );
     let mut key = Zeroizing::new([0u8; 16]);
-    pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password, b"saltysalt", 1003, &mut *key);
+    pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password, b"saltysalt", iterations, &mut *key);
     let mut plain = Zeroizing::new(ciphertext[3..].to_vec());
     let len = cbc::Decryptor::<aes::Aes128>::new((&*key).into(), &[b' '; 16].into())
         .decrypt_padded_mut::<Pkcs7>(&mut plain)
@@ -291,15 +311,104 @@ mod mac {
         }
     }
 }
+/// Linux backend, same API as the macOS Keychain. Items this launch publishes
+/// are owner-only files in the native profile's `cloud/secrets` store — the
+/// layout the app's own profile secret store reads back through the locators
+/// recorded here. The legacy OSCrypt password comes from the desktop Secret
+/// Service when `secret-tool` can answer, else Chromium's fixed fallback.
 #[cfg(not(target_os = "macos"))]
-pub struct MacKeychain;
+pub struct MacKeychain {
+    service: String,
+    dir: Option<std::path::PathBuf>,
+    reader: Option<Box<dyn FnMut() -> Result<Zeroizing<Vec<u8>>> + Send>>,
+}
+#[cfg(not(target_os = "macos"))]
+impl MacKeychain {
+    /// Same marshalling hook the macOS backend offers; no main-thread work is
+    /// needed here, but the shared host flow calls it the same way.
+    pub fn with_legacy_reader(
+        reader: impl FnMut() -> Result<Zeroizing<Vec<u8>>> + Send + 'static,
+    ) -> Self {
+        let mut access = Self::after_user_consent();
+        access.reader = Some(Box::new(reader));
+        access
+    }
+    pub fn read_on_main_thread() -> Result<Zeroizing<Vec<u8>>> {
+        Self::after_user_consent().legacy_password()
+    }
+    pub fn after_user_consent() -> Self {
+        Self {
+            reader: None,
+            dir: None,
+            service: format!("{} migration secrets", crate::BETA_BUNDLE_ID),
+        }
+    }
+    /// `<profile>/cloud/secrets/<blake3(service\naccount)>`, the file name the
+    /// app's profile secret store derives for the same locator.
+    fn file(&self, account: &str) -> Result<std::path::PathBuf> {
+        let dir = self
+            .dir
+            .clone()
+            .context("secret store is not bound to a profile")?;
+        Ok(dir.join(
+            blake3::hash(format!("{}\n{account}", self.service).as_bytes())
+                .to_hex()
+                .as_str(),
+        ))
+    }
+}
+/// The OSCrypt password Electron apps keep in the desktop Secret Service
+/// (schema `chrome_libsecret_os_crypt_password_v2`), read through
+/// `secret-tool` when the desktop ships it.
+#[cfg(not(target_os = "macos"))]
+fn secret_service_password() -> Option<Zeroizing<Vec<u8>>> {
+    for application in ["Powermove", "powermove"] {
+        let output = std::process::Command::new("secret-tool")
+            .args([
+                "lookup",
+                "schema",
+                "chrome_libsecret_os_crypt_password_v2",
+                "application",
+                application,
+            ])
+            .output()
+            .ok()?;
+        if output.status.success() && !output.stdout.is_empty() {
+            let mut password = output.stdout;
+            while matches!(password.last(), Some(b'\n' | b'\r')) {
+                password.pop();
+            }
+            if !password.is_empty() {
+                return Some(Zeroizing::new(password));
+            }
+        }
+    }
+    None
+}
 #[cfg(not(target_os = "macos"))]
 impl SecretAccess for MacKeychain {
-    fn legacy_password(&mut self) -> Result<Zeroizing<Vec<u8>>> {
-        anyhow::bail!("macOS Keychain required")
+    fn bind_profile(&mut self, profile: &Path) {
+        self.dir = Some(profile.join("cloud/secrets"));
     }
-    fn put_native(&mut self, _: &str, _: &[u8]) -> Result<()> {
-        anyhow::bail!("macOS Keychain required")
+    fn legacy_password(&mut self) -> Result<Zeroizing<Vec<u8>>> {
+        if let Some(reader) = self.reader.as_mut() {
+            return reader();
+        }
+        // Chromium's fixed OSCrypt password when no keyring holds one.
+        Ok(secret_service_password().unwrap_or_else(|| Zeroizing::new(b"peanuts".to_vec())))
+    }
+    fn put_native(&mut self, id: &str, plaintext: &[u8]) -> Result<()> {
+        let account = blake3::hash(id.as_bytes()).to_hex().to_string();
+        let file = self.file(&account)?;
+        if let Ok(existing) = std::fs::read(&file) {
+            ensure!(
+                existing.as_slice() == plaintext,
+                "native secret conflict; both identities retained"
+            );
+            return Ok(());
+        }
+        disk::private_dir(file.parent().context("secret file has no parent")?)?;
+        disk::bytes(&file, plaintext)
     }
 }
 

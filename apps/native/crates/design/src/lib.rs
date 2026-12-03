@@ -887,12 +887,24 @@ impl Colors {
         }
     }
 }
+#[cfg(target_os = "macos")]
 pub const TEXT_FONT: &str = ".SystemUIFont";
+#[cfg(not(target_os = "macos"))]
+pub const TEXT_FONT: &str = "Inter, Cantarell, Noto Sans, DejaVu Sans";
+#[cfg(target_os = "macos")]
 pub const DISPLAY_FONT: &str = "SF Pro Display";
+#[cfg(not(target_os = "macos"))]
+pub const DISPLAY_FONT: &str = "Inter, Cantarell, Noto Sans, DejaVu Sans";
+#[cfg(target_os = "macos")]
 pub const MONO_FONT: &str = "SF Mono";
+#[cfg(not(target_os = "macos"))]
+pub const MONO_FONT: &str = "JetBrains Mono, DejaVu Sans Mono, Liberation Mono, monospace";
 /// The installed monospaced face for rendered code and version labels.
 /// AppKit text editors use this as the fallback for SF Mono.
+#[cfg(target_os = "macos")]
 pub const CODE_FONT: &str = "Menlo";
+#[cfg(not(target_os = "macos"))]
+pub const CODE_FONT: &str = "DejaVu Sans Mono, Liberation Mono, monospace";
 
 /// A theme patch named a field pm-design does not have, or gave it an unusable value.
 #[derive(Clone, Debug, PartialEq, Eq)]

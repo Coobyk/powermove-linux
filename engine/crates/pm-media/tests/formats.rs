@@ -1405,6 +1405,7 @@ fn audio_seeks() {
 /// to sRGB (sips) within 1.6 CV wherever that conversion did not clip, and
 /// the ColorSync-converted ones match the profile's matrix/TRC (or gray
 /// TRC) evaluated in f64 within 0.5 CV.
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore]
 fn icc_stills() {

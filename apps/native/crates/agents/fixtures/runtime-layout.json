@@ -588,6 +588,54 @@
           "size": 151
         }
       ]
+    },
+    {
+      "package": "@anthropic-ai/claude-code-linux-x64@2.1.334",
+      "integrity": "sha512-yTE0god52MSUmvLiIasNaY2H3ZRaeP5Utdke0WhmmrZA4QrekCh8ZvzYCDRaYSBNFCwbsAOtz4i7cWrbQH5EHw==",
+      "entries": [
+        {
+          "name": "package/claude",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 417153592
+        }
+      ]
+    },
+    {
+      "package": "@anthropic-ai/claude-code-linux-arm64@2.1.334",
+      "integrity": "sha512-usyLSi9ubwuQgJJTG6yJ0jJZ4V6eGT/13gBTf+eSch45BN6FuF/WbFxr4ZKlT6YWFOctwAm7YApglGWXHuIheQ==",
+      "entries": [
+        {
+          "name": "package/claude",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 400025168
+        }
+      ]
+    },
+    {
+      "package": "@openai/codex@0.169.0-linux-x64",
+      "integrity": "sha512-o05NyAOCDygSPRo1yinzxvkRSdmsZyBD9E7mbpmjRanSfM8lypqWtQgEo4XfNkwhuCR2aFu8mlGOsQGFXVbVww==",
+      "entries": [
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/bin/codex",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 294277432
+        }
+      ]
+    },
+    {
+      "package": "@openai/codex@0.169.0-linux-arm64",
+      "integrity": "sha512-NZ/DaQUpcQmxmqee7Z9uC1rzw3GhSbooawcaTe1LN5Yk+WlinUKGdTXJgClRT/9ogQEEM9TWxYzvxPfj5G/xFg==",
+      "entries": [
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/bin/codex",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 290069784
+        }
+      ]
     }
   ]
 }

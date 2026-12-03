@@ -7,6 +7,8 @@ use std::{marker::PhantomData, rc::Rc};
 pub struct StartPriority {
     #[cfg(target_os = "macos")]
     previous: Option<(libc::qos_class_t, i32)>,
+    #[cfg(target_os = "linux")]
+    previous_nice: Option<i32>,
     // A priority guard must stay on its creating thread.
     _thread: PhantomData<Rc<()>>,
 }
@@ -36,7 +38,24 @@ impl StartPriority {
                 _thread: PhantomData,
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            // Linux has no QoS class for a pthread. A small negative nice
+            // value is the portable unprivileged-or-capability-mediated
+            // equivalent; lack of CAP_SYS_NICE/RLIMIT_NICE is a clean no-op.
+            // SAFETY: priority calls affect only the calling thread on Linux.
+            let previous_nice = unsafe {
+                *libc::__errno_location() = 0;
+                let current = libc::getpriority(libc::PRIO_PROCESS, 0);
+                let valid = *libc::__errno_location() == 0;
+                (valid && libc::setpriority(libc::PRIO_PROCESS, 0, -5) == 0).then_some(current)
+            };
+            Self {
+                previous_nice,
+                _thread: PhantomData,
+            }
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
         Self {
             _thread: PhantomData,
         }
@@ -54,6 +73,13 @@ impl Drop for StartPriority {
             // SAFETY: the guard cannot move to another thread.
             unsafe {
                 libc::pthread_set_qos_class_self_np(class, relative);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(nice) = self.previous_nice {
+            // SAFETY: the guard cannot move to another thread.
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, nice);
             }
         }
     }

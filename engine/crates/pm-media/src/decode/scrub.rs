@@ -546,7 +546,11 @@ impl ViewerDecode {
                     .presented
                     .as_ref()
                     .filter(|(n, _)| st.latest.as_ref().is_none_or(|(m, _)| m != n));
-                st.latest.iter().chain(presented).map(|(_, f)| f.bytes()).sum::<usize>()
+                st.latest
+                    .iter()
+                    .chain(presented)
+                    .map(|(_, f)| f.bytes())
+                    .sum::<usize>()
             })
             .sum();
         (workers.len(), bytes)
@@ -726,6 +730,7 @@ impl Shared {
     }
 
     fn run(self: Arc<Self>) {
+        #[cfg(target_os = "macos")]
         unsafe {
             libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
         }
@@ -914,7 +919,8 @@ impl Shared {
             let base = (frames / 2).max(usize::from(free_slot));
             let max_ahead = match active {
                 Some(readers) if readers > 1 && stride == 1 => {
-                    let share = self.service.cache().stats().budget / readers / st.frame_bytes.max(1);
+                    let share =
+                        self.service.cache().stats().budget / readers / st.frame_bytes.max(1);
                     // Keep a slot for a near frame while the active workers
                     // are decoding and the shared cache is fitted.
                     share.saturating_sub(1).clamp(1, 3)

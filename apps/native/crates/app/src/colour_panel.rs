@@ -1,16 +1,21 @@
 //! S035 native colour choice: the system panel, whose eyedropper needs no code,
 //! and `NSColorSampler` directly. Values come back as `#RRGGBB`, and only the
 //! final colour is written, so one choice is one Undo step.
+#[cfg(target_os = "macos")]
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, NSObject, NSObjectProtocol},
     sel,
 };
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{NSColor, NSColorPanel, NSColorSampler, NSColorSpace};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSString};
+#[cfg(target_os = "macos")]
 use std::cell::RefCell;
 
+#[cfg(target_os = "macos")]
 pub fn hex(colour: &NSColor) -> Option<String> {
     let colour = colour.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())?;
     let channel = |v: f64| (v.clamp(0., 1.) * 255.).round() as u8;
@@ -21,11 +26,13 @@ pub fn hex(colour: &NSColor) -> Option<String> {
         channel(colour.blueComponent())
     ))
 }
+#[cfg(target_os = "macos")]
 pub struct WatchState {
     tx: async_channel::Sender<Option<String>>,
     /// The panel has no Cancel, so closing it unchanged must write nothing.
     seeded: Option<String>,
 }
+#[cfg(target_os = "macos")]
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -49,12 +56,14 @@ define_class!(
         }
     }
 );
+#[cfg(target_os = "macos")]
 thread_local! { static WATCH: RefCell<Option<Retained<Watch>>> = const { RefCell::new(None) }; }
 /// Shows the panel over the editor window that asked; resolves when the person
 /// closes it (or that window closes), with the colour if they changed it.
+#[cfg(target_os = "macos")]
 pub fn choose(
     initial: Option<u32>,
-    parent: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+    parent: Option<crate::platform::Retained<crate::platform::NSWindow>>,
 ) -> async_channel::Receiver<Option<String>> {
     let mtm = MainThreadMarker::new().unwrap();
     let (tx, rx) = async_channel::bounded(1);
@@ -102,6 +111,7 @@ pub fn choose(
     rx
 }
 /// The system loupe. `None` when the person cancels with Escape.
+#[cfg(target_os = "macos")]
 pub fn sample() -> async_channel::Receiver<Option<String>> {
     let (tx, rx) = async_channel::bounded(1);
     let sampler = NSColorSampler::new();
@@ -141,7 +151,8 @@ pub fn menu(
     });
 }
 /// The AppKit window behind a GPUI window.
-fn editor_window(window: &gpui::Window) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+#[cfg(target_os = "macos")]
+fn editor_window(window: &gpui::Window) -> Option<crate::platform::Retained<crate::platform::NSWindow>> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
     else {
@@ -151,6 +162,7 @@ fn editor_window(window: &gpui::Window) -> Option<objc2::rc::Retained<objc2_app_
     view.window()
 }
 /// Installed families, for the font menu.
+#[cfg(target_os = "macos")]
 pub fn font_families() -> Vec<String> {
     let mtm = MainThreadMarker::new().unwrap();
     objc2_app_kit::NSFontManager::sharedFontManager(mtm)
@@ -158,4 +170,89 @@ pub fn font_families() -> Vec<String> {
         .iter()
         .map(|name| name.to_string())
         .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn parse_hex_rgb(text: &str) -> Option<String> {
+    let channel = |part: Option<&str>| part?.trim().parse::<u8>().ok();
+    if let Some(inner) = text.strip_prefix("rgb(").and_then(|v| v.strip_suffix(')')) {
+        let mut parts = inner.split(',');
+        let r = channel(parts.next())?;
+        let g = channel(parts.next())?;
+        let b = channel(parts.next())?;
+        return Some(format!("#{r:02X}{g:02X}{b:02X}"));
+    }
+    let hex = text.trim().trim_start_matches('#');
+    (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("#{}", hex.to_ascii_uppercase()))
+}
+
+/// Linux uses the desktop colour chooser when zenity is present. It is a
+/// process-level dialog rather than a child window, so `parent` is positional
+/// context only and cancellation returns `None` on the same channel contract.
+#[cfg(not(target_os = "macos"))]
+pub fn choose(
+    initial: Option<u32>,
+    _parent: Option<crate::platform::Retained<crate::platform::NSWindow>>,
+) -> async_channel::Receiver<Option<String>> {
+    let initial = initial.map(|rgb| format!("rgb({},{},{})", (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255));
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let answer = (|| {
+            if !crate::platform::command_available("zenity") {
+                return None;
+            }
+            let mut command = std::process::Command::new("zenity");
+            command.arg("--color-selection");
+            if let Some(initial) = initial {
+                command.arg(format!("--color={initial}"));
+            }
+            let output = command.stderr(std::process::Stdio::null()).output().ok()?;
+            output
+                .status
+                .success()
+                .then(|| parse_hex_rgb(String::from_utf8_lossy(&output.stdout).trim()))?
+        })();
+        let _ = tx.try_send(answer);
+    });
+    rx
+}
+
+/// Linux has no cross-desktop screen-colour loupe with this contract.
+#[cfg(not(target_os = "macos"))]
+pub fn sample() -> async_channel::Receiver<Option<String>> {
+    let (tx, rx) = async_channel::bounded(1);
+    let _ = tx.try_send(None);
+    rx
+}
+
+#[cfg(not(target_os = "macos"))]
+fn editor_window(window: &gpui::Window) -> Option<crate::platform::Retained<crate::platform::NSWindow>> {
+    crate::platform::ns_window(window)
+}
+
+/// Installed families, for the font menu. Fontconfig is the Linux desktop's
+/// family registry; when it is absent the picker simply offers no families.
+#[cfg(not(target_os = "macos"))]
+pub fn font_families() -> Vec<String> {
+    let output = std::process::Command::new("fc-list")
+        .args(["--format", "%{family}\n"])
+        .stderr(std::process::Stdio::null())
+        .output();
+    let mut families = output
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .flat_map(|line| line.split(',').next().into_iter())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    families.sort_unstable_by_key(|a| a.to_lowercase());
+    families.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    families
 }

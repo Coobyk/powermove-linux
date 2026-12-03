@@ -10,7 +10,7 @@ use std::{
 };
 
 #[derive(Debug)]
-struct ReceivedMedia(gpui_macos::ReceivedDrop);
+struct ReceivedMedia(crate::platform::ReceivedDrop);
 
 impl pm_builtins::media_import::ReceivedMedia for ReceivedMedia {
     fn owns(&self, path: &std::path::Path) -> bool {
@@ -26,7 +26,7 @@ pub(crate) fn lookup_received_drop(
     paths: &[PathBuf],
 ) -> Option<Arc<dyn pm_builtins::media_import::ReceivedMedia>> {
     Some(Arc::new(ReceivedMedia(
-        gpui_macos::ReceivedDrop::for_paths(paths)?,
+        crate::platform::ReceivedDrop::for_paths(paths)?,
     )))
 }
 
@@ -341,7 +341,14 @@ impl Controller {
             .items
             .iter()
             .filter(|i| i.area != Area::Captions)
-            .map(|i| (i.area == Area::Audio, i.lane as u32, i.from, i.from + i.duration))
+            .map(|i| {
+                (
+                    i.area == Area::Audio,
+                    i.lane as u32,
+                    i.from,
+                    i.from + i.duration,
+                )
+            })
             .collect();
         Some(pm_builtins::media_import::TrackRun { occupied })
     }
@@ -659,12 +666,15 @@ impl Controller {
                     unreachable!("add_transition returns a single-edge transition");
                 };
                 return Ok(crate::transitions::Placed {
-                    commands: vec![EffectCommand::SetPairedTransition {
-                        left: outgoing.to_owned(),
-                        right: incoming.to_owned(),
-                        transition,
-                        offset: None,
-                    }.into()],
+                    commands: vec![
+                        EffectCommand::SetPairedTransition {
+                            left: outgoing.to_owned(),
+                            right: incoming.to_owned(),
+                            transition,
+                            offset: None,
+                        }
+                        .into(),
+                    ],
                     notice: None,
                 });
             }
@@ -682,11 +692,21 @@ impl Controller {
         }
         let kind = published.snapshot.root().and_then(|root| {
             let at = pm_kernel::model::find_layer(root, layer)?;
-            Some(pm_kernel::model::layer_at(root, &at)?.get("type")?.to_value().as_str()?.to_owned())
+            Some(
+                pm_kernel::model::layer_at(root, &at)?
+                    .get("type")?
+                    .to_value()
+                    .as_str()?
+                    .to_owned(),
+            )
         });
         let command: pm_kernel::Command = if kind.as_deref() == Some("audio") {
             let mut patch = pm_model::Map::new();
-            let field = if edge == Edge::In { "fadeIn" } else { "fadeOut" };
+            let field = if edge == Edge::In {
+                "fadeIn"
+            } else {
+                "fadeOut"
+            };
             patch.insert(field, pm_model::Value::Number(0.5));
             pm_kernel::ContentCommand::Set {
                 layer_id: layer.to_owned(),
@@ -1309,8 +1329,7 @@ pub(crate) fn import_task(
     if queued > 0 {
         title.push_str(&format!(" · {queued} more waiting"));
     }
-    let progress =
-        (sequence.is_none() && total > 0).then(|| done.min(total) as f32 / total as f32);
+    let progress = (sequence.is_none() && total > 0).then(|| done.min(total) as f32 / total as f32);
     pm_shell::TaskStatus {
         title,
         detail: sequence.filter(|s| !s.is_empty()).unwrap_or(file),
@@ -1329,7 +1348,10 @@ mod task_tests {
         assert_eq!(t.detail, "clip.mov");
         assert_eq!(t.progress, Some(0.25));
         assert_eq!(t.pill(), "25%");
-        assert_eq!(t.cancel.as_ref().map(|c| c.1.as_str()), Some("cancelImport"));
+        assert_eq!(
+            t.cancel.as_ref().map(|c| c.1.as_str()),
+            Some("cancelImport")
+        );
         // Every file read: full, before the project takes them.
         assert_eq!(import_task((8, 8, String::new()), None, 0).pill(), "100%");
     }
@@ -1339,9 +1361,19 @@ mod task_tests {
         assert_eq!(starting.progress, None);
         assert_eq!(starting.pill(), "");
         assert_eq!(starting.title, "Importing… · 2 more waiting");
-        let encode = import_task((0, 1, "a_0001.png".into()), Some("Frame 40 of 300".into()), 0);
-        assert_eq!((encode.progress, encode.detail.as_str()), (None, "Frame 40 of 300"));
-        assert_eq!(import_task((0, 1, "a.mov".into()), None, 0).title, "Importing 1 file");
+        let encode = import_task(
+            (0, 1, "a_0001.png".into()),
+            Some("Frame 40 of 300".into()),
+            0,
+        );
+        assert_eq!(
+            (encode.progress, encode.detail.as_str()),
+            (None, "Frame 40 of 300")
+        );
+        assert_eq!(
+            import_task((0, 1, "a.mov".into()), None, 0).title,
+            "Importing 1 file"
+        );
     }
 }
 /// Whether copied files give the importer anything: a media file, or a

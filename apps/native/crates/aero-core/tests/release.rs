@@ -29,13 +29,16 @@ impl Host for Answers {
 }
 
 fn descriptors() -> usize {
-    std::fs::read_dir("/dev/fd")
-        .map(|dir| dir.count())
-        .unwrap_or(0)
+    #[cfg(target_os = "linux")]
+    let path = "/proc/self/fd";
+    #[cfg(not(target_os = "linux"))]
+    let path = "/dev/fd";
+    std::fs::read_dir(path).map(|dir| dir.count()).unwrap_or(0)
 }
 
 /// Bytes malloc holds for live allocations (RSS also counts what the
 /// allocator caches after a free, so it says nothing about leaks).
+#[cfg(target_os = "macos")]
 fn in_use() -> u64 {
     // SAFETY: an all-zero malloc_statistics_t is valid; a null zone means all.
     unsafe {
@@ -43,6 +46,39 @@ fn in_use() -> u64 {
         libc::malloc_zone_statistics(std::ptr::null_mut(), &mut stats);
         stats.size_in_use as u64
     }
+}
+
+/// Bytes glibc malloc holds for live allocations. `uordblks` excludes free
+/// cached arenas, which is the leak signal this test needs.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn in_use() -> u64 {
+    // SAFETY: mallinfo2 has no preconditions.
+    unsafe { libc::mallinfo2().uordblks as u64 }
+}
+
+/// A non-glibc Linux allocator has no portable live-allocation query. Use the
+/// kernel's data-segment size rather than RSS: it still avoids counting most
+/// cached free pages while remaining a conservative leak bound.
+#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+fn in_use() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("VmData:"))?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+        .unwrap_or(0)
+        .saturating_mul(1024)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn in_use() -> u64 {
+    0
 }
 
 /// Answers every call at once with a changing ~1 KiB result, as fx's

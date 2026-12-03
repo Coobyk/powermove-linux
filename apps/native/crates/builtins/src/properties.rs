@@ -88,7 +88,12 @@ const PART_MATERIAL_FIELDS: &[(&str, &str, Option<(f64, f64, f64)>, &str)] = &[
     ("transmission", "Transmission", Some((0., 1., 0.01)), ""),
     ("ior", "IOR", Some((1., 2.6, 0.01)), ""),
     ("emissionColor", "Emission", None, ""),
-    ("emissionIntensity", "Emission Strength", Some((0., 100., 0.1)), ""),
+    (
+        "emissionIntensity",
+        "Emission Strength",
+        Some((0., 100., 0.1)),
+        "",
+    ),
     ("iridescence", "Iridescence", Some((0., 1200., 10.)), "nm"),
 ];
 
@@ -132,11 +137,7 @@ fn part_material_default(
 
 /// The two transition fields and their slot names.
 const TRANSITION_EDGES: [(&str, &str, pm_kernel::commands::effects::Edge); 2] = [
-    (
-        "transitionIn",
-        "in",
-        pm_kernel::commands::effects::Edge::In,
-    ),
+    ("transitionIn", "in", pm_kernel::commands::effects::Edge::In),
     (
         "transitionOut",
         "out",
@@ -318,13 +319,13 @@ impl Properties {
             // Layers named for their kind usually show the generic 3D label.
             // The inspector uses the Camera label to format camera headings.
             let named = target["first"]["name"].as_str().unwrap_or("") == *label;
-            target["first"]["typeLabel"] = json!(
-                if named && *role != pm_panel_studio3d::properties::Role::Camera {
-                    "3D Layer"
-                } else {
-                    label
-                }
-            );
+            target["first"]["typeLabel"] = json!(if named
+                && *role != pm_panel_studio3d::properties::Role::Camera
+            {
+                "3D Layer"
+            } else {
+                label
+            });
             target["first"]["acceptsEffects"] = json!(false);
             target["first"]["studio"] = json!(true);
         }
@@ -342,7 +343,9 @@ impl Properties {
             let kind = target["first"]["type"].as_str().unwrap_or_default();
             let audio = kind == "audio";
             let vector_sections = self.vector_sections(model, &layer, time)?;
-            let vector_shape = vector_sections.iter().any(|section| section["id"] == "vector-fill");
+            let vector_shape = vector_sections
+                .iter()
+                .any(|section| section["id"] == "vector-fill");
             sections.extend(vector_sections);
             if model.selected_layers().len() == 1 && !audio && studio.is_none() && !vector_shape {
                 sections.extend(self.transition_sections(model, &layer, time)?);
@@ -675,21 +678,19 @@ impl Properties {
                     // Orientation and Rotation are unified into a single 3D
                     // Rotation row; only show legacy Orientation when a layer
                     // already carries non-zero, animated, or scripted values.
-                    let has_legacy_orientation = ["orientation.x", "orientation.y", "orientation.z"]
-                        .iter()
-                        .any(|path| {
-                            let binding = Binding::Property(PropertyId::new(&layer, *path));
-                            model.binding_state(&binding, time).is_ok_and(|state| {
-                                state.animated
-                                    || state.key_at_playhead
-                                    || state.mixed
-                                    || state.expression.is_some()
-                                    || state
-                                        .value
-                                        .as_f64()
-                                        .is_some_and(|v| v.abs() > 1e-6)
-                            })
-                        });
+                    let has_legacy_orientation =
+                        ["orientation.x", "orientation.y", "orientation.z"]
+                            .iter()
+                            .any(|path| {
+                                let binding = Binding::Property(PropertyId::new(&layer, *path));
+                                model.binding_state(&binding, time).is_ok_and(|state| {
+                                    state.animated
+                                        || state.key_at_playhead
+                                        || state.mixed
+                                        || state.expression.is_some()
+                                        || state.value.as_f64().is_some_and(|v| v.abs() > 1e-6)
+                                })
+                            });
                     if has_legacy_orientation {
                         groups.push((
                             "orientation",
@@ -815,8 +816,24 @@ impl Properties {
                     })];
                     if dof_on {
                         for (id, label, path, unit, step, min, max) in [
-                            ("dofFocus", "Focus Distance", "dofFocus", "px", 5., None, None),
-                            ("dofBlur", "Blur Strength", "dofBlur", "%", 1., Some(0.), Some(100.)),
+                            (
+                                "dofFocus",
+                                "Focus Distance",
+                                "dofFocus",
+                                "px",
+                                5.,
+                                None,
+                                None,
+                            ),
+                            (
+                                "dofBlur",
+                                "Blur Strength",
+                                "dofBlur",
+                                "%",
+                                1.,
+                                Some(0.),
+                                Some(100.),
+                            ),
                         ] {
                             let binding = Binding::Property(PropertyId::new(&layer, path));
                             if let Ok(state) = model.binding_state(&binding, time)
@@ -851,9 +868,13 @@ impl Properties {
                                     "animation": animation,
                                     "control": {"kind": "number", "axes": [axis]}
                                 });
-                                if let Some(expression) =
-                                    self.expression(model, id, vec![binding], state.expression.clone(), time)?
-                                {
+                                if let Some(expression) = self.expression(
+                                    model,
+                                    id,
+                                    vec![binding],
+                                    state.expression.clone(),
+                                    time,
+                                )? {
                                     row["expression"] = expression;
                                 }
                                 dof_rows.push(row);
@@ -970,11 +991,14 @@ impl Properties {
                         {
                             continue;
                         }
-                        let pres = model.saved_parameter_presentation(fx, &param.key).or_else(|| {
-                            self.effect_params
-                                .get(&(fx_type.to_owned(), param.key.clone()))
-                                .cloned()
-                        });
+                        let pres =
+                            model
+                                .saved_parameter_presentation(fx, &param.key)
+                                .or_else(|| {
+                                    self.effect_params
+                                        .get(&(fx_type.to_owned(), param.key.clone()))
+                                        .cloned()
+                                });
                         if pres
                             .as_ref()
                             .is_some_and(|p| matches!(p.control.as_str(), "text" | "opaque"))
@@ -1274,10 +1298,9 @@ impl Properties {
                                 let meta = fx_lookup.get(&(fx_id.to_owned(), param_key.to_owned()));
                                 let label = match meta {
                                     Some(m) => format!("{} · {}", m.fx_name, m.param_label),
-                                    None => format!(
-                                        "{fx_id} · {}",
-                                        pm_surface::humanize(param_key)
-                                    ),
+                                    None => {
+                                        format!("{fx_id} · {}", pm_surface::humanize(param_key))
+                                    }
                                 };
                                 let kind = meta.map(|m| m.kind.as_str()).unwrap_or_else(|| {
                                     if wire_val.is_boolean() {
@@ -1372,7 +1395,8 @@ impl Properties {
                             let children: Vec<Value> = controls
                                 .iter()
                                 .map(|ctrl| {
-                                    let channel_key = format!("fx.{}.{}", ctrl.fx_id, ctrl.param_key);
+                                    let channel_key =
+                                        format!("fx.{}.{}", ctrl.fx_id, ctrl.param_key);
                                     let present = animator["p"].get(&channel_key).is_some();
                                     json!({
                                         "id": format!("fx:{}:{}", ctrl.fx_id, ctrl.param_key),
@@ -1385,7 +1409,9 @@ impl Properties {
                             add_items.push(json!({"label":fx_name,"children":children}));
                         }
                     }
-                    animators.push(json!({"id":id,"name":animator["name"],"rows":rows,"addItems":add_items}));
+                    animators.push(
+                        json!({"id":id,"name":animator["name"],"rows":rows,"addItems":add_items}),
+                    );
                 }
                 let presets = pm_panel_inspector::text_animators::preset_menu()
                     .into_iter()
@@ -1460,14 +1486,19 @@ impl Properties {
                 let masks = section["masks"].as_array().into_iter().flatten();
                 let animators = section["animators"].as_array().into_iter().flatten();
                 let vector_animators = section["vectorAnimators"].as_array().into_iter().flatten();
-                let vector_disclosure = section["vectorDisclosure"]["rows"].as_array().into_iter().flatten();
+                let vector_disclosure = section["vectorDisclosure"]["rows"]
+                    .as_array()
+                    .into_iter()
+                    .flatten();
                 section["rows"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .chain(masks.flat_map(|m| m["rows"].as_array().into_iter().flatten()))
                     .chain(animators.flat_map(|a| a["rows"].as_array().into_iter().flatten()))
-                    .chain(vector_animators.flat_map(|a| a["rows"].as_array().into_iter().flatten()))
+                    .chain(
+                        vector_animators.flat_map(|a| a["rows"].as_array().into_iter().flatten()),
+                    )
                     .chain(vector_disclosure)
             })
             .filter_map(|row| {
@@ -1477,7 +1508,8 @@ impl Properties {
                 ))
             })
             .collect();
-        let mut snapshot = json!({"target":target,"sections":sections,"playing":playing,"time":time});
+        let mut snapshot =
+            json!({"target":target,"sections":sections,"playing":playing,"time":time});
         if let Some(items) = self.vector_picker.take() {
             snapshot["vectorPicker"] = json!(items);
         }
@@ -1712,10 +1744,8 @@ impl Properties {
                 let id = format!("3d.part.{key}.{field}");
                 let channel = &part["p"][field];
                 let state = if !channel.is_null() {
-                    let binding = Binding::Property(PropertyId::new(
-                        layer,
-                        format!("pt.{key}.{field}"),
-                    ));
+                    let binding =
+                        Binding::Property(PropertyId::new(layer, format!("pt.{key}.{field}")));
                     model.binding_state(&binding, time).ok()
                 } else {
                     None
@@ -2094,25 +2124,38 @@ impl Properties {
         }
         let sources = pm_panel_studio3d::extrude::sources(model.published(), layer)
             .map_err(|e| e.to_string())?;
-        let surfaces = extrude::SURFACE_LABELS.iter()
+        let surfaces = extrude::SURFACE_LABELS
+            .iter()
             .filter(|(surface, _)| *surface != "bevel" || bevel != "none")
             .map(|(surface, _)| *surface)
             .collect::<Vec<_>>();
-        let surface = model.published().selection.channel()
+        let surface = model
+            .published()
+            .selection
+            .channel()
             .and_then(|channel| channel.strip_prefix("studioSurface:"))
             .and_then(|channel| channel.split_once(':'))
             .filter(|(_, owner)| *owner == layer)
             .and_then(|(side, _)| surfaces.iter().copied().find(|surface| *surface == side))
             .unwrap_or("front");
-        let options: Vec<_> = surfaces.iter().map(|side| json!({
-            "v":side, "label": match *side {
-                "bevel" => "Bevel", "side" => "Side", "back" => "Back", _ => "Front",
-            },
-        })).collect();
+        let options: Vec<_> = surfaces
+            .iter()
+            .map(|side| {
+                json!({
+                    "v":side, "label": match *side {
+                        "bevel" => "Bevel", "side" => "Side", "back" => "Back", _ => "Front",
+                    },
+                })
+            })
+            .collect();
         let selector = "3d.extrude.surface";
         let lease = self.control_lease(selector);
-        let mut rows = vec![row(selector, "Surface", Value::Null,
-            json!({"kind":"choice","binding":lease,"value":surface,"options":options}))];
+        let mut rows = vec![row(
+            selector,
+            "Surface",
+            Value::Null,
+            json!({"kind":"choice","binding":lease,"value":surface,"options":options}),
+        )];
         // Each surface reads like a model's material: Opacity in percent,
         // and Emission (colour) with its strength, as on 3D models.
         for (key, label, range, unit, precision) in [
@@ -2191,7 +2234,8 @@ impl Properties {
         }
         let id = "3d.extrude.material";
         let collapsed = self.collapsed.get(id).copied().unwrap_or(false);
-        sections.push(json!({"id":id,"title":"Surface Material","collapsed":collapsed,"rows":rows}));
+        sections
+            .push(json!({"id":id,"title":"Surface Material","collapsed":collapsed,"rows":rows}));
         Ok(sections)
     }
     /// 3d-studio.md §8: Model, Material and its groups, Light, Camera, Shot
@@ -2562,15 +2606,16 @@ impl Properties {
                 }
                 ("number", Value::Number(_)) => {
                     let fine = field.max.is_some_and(|max| max <= 2.);
-                    let step = if matches!(field.id.as_str(), "camera.fStop" | "camera.focusDistance") {
-                        0.1
-                    } else if field.id == "camera.irisAspect" {
-                        0.05
-                    } else if fine {
-                        0.01
-                    } else {
-                        1.
-                    };
+                    let step =
+                        if matches!(field.id.as_str(), "camera.fStop" | "camera.focusDistance") {
+                            0.1
+                        } else if field.id == "camera.irisAspect" {
+                            0.05
+                        } else if fine {
+                            0.01
+                        } else {
+                            1.
+                        };
                     // A small value (fog density 0.002) shows its first two
                     // significant digits instead of reading "0".
                     let n = value.as_f64().unwrap_or(0.).abs();
@@ -3110,7 +3155,13 @@ impl Properties {
             let duration = t["dur"].as_f64().unwrap_or(0.5);
             let paired = t["paired"].as_str().is_some();
             let offset = t["offset"].as_f64().unwrap_or_else(|| {
-                if paired { -duration / 2. } else if slot == "in" { 0. } else { -duration }
+                if paired {
+                    -duration / 2.
+                } else if slot == "in" {
+                    0.
+                } else {
+                    -duration
+                }
             });
             let mut options: Vec<Value> = self
                 .transitions
@@ -3189,7 +3240,9 @@ impl Properties {
                 rows.push(json!({"id":id,"label":label,"locked":locked,"animation":animation,"control":control}));
             }
             let id = format!("transition-{slot}");
-            let name = registered.as_ref().map_or(kind, |definition| definition.label.as_str());
+            let name = registered
+                .as_ref()
+                .map_or(kind, |definition| definition.label.as_str());
             let title = format!("{name} · {}", if slot == "in" { "In" } else { "Out" });
             let mut section = json!({"id":id,"title":title,
                 "collapsed":self.collapsed.get(&id).copied().unwrap_or(false),
@@ -3199,7 +3252,9 @@ impl Properties {
                 let fitted = published.snapshot.root().and_then(|root| {
                     let loc = pm_kernel::model::find_layer(root, layer)?;
                     pm_kernel::commands::transition_edges::fitted_edge(
-                        root, pm_kernel::model::layer_at(root, &loc)?, edge,
+                        root,
+                        pm_kernel::model::layer_at(root, &loc)?,
+                        edge,
                     )
                 });
                 let actual = fitted.map_or(0., |edge| edge.duration);
@@ -3226,7 +3281,9 @@ impl Properties {
         value: pm_model::Value,
         time: f64,
     ) -> Result<Request, String> {
-        use pm_kernel::commands::effects::{Edge, EffectCommand, TransitionSpec, retime_transition};
+        use pm_kernel::commands::effects::{
+            Edge, EffectCommand, TransitionSpec, retime_transition,
+        };
         if self.document != Some(model.document_id())
             || self.selection != model.selected_layers()
             || self.selection.len() != 1
@@ -3234,7 +3291,8 @@ impl Properties {
             return Err("Transition selection changed".into());
         }
         let (slot, what) = control.split_once('.').ok_or("Invalid transition field")?;
-        let (field, _, edge) = TRANSITION_EDGES.into_iter()
+        let (field, _, edge) = TRANSITION_EDGES
+            .into_iter()
             .find(|(_, candidate, _)| *candidate == slot)
             .ok_or("Invalid transition field")?;
         let layer = model.primary().ok_or("No selected layer")?.to_owned();
@@ -3243,7 +3301,9 @@ impl Properties {
         }
         let record = super::data::wire(&model.layer(&layer).map_err(|e| e.to_string())?);
         let transition = &record[field];
-        let kind = transition["type"].as_str().ok_or("The transition was removed")?;
+        let kind = transition["type"]
+            .as_str()
+            .ok_or("The transition was removed")?;
         let duration = transition["dur"].as_f64().unwrap_or(0.5);
         let old_offset = transition["offset"].as_f64().unwrap_or(-duration / 2.);
         let peer = transition["paired"].as_str();
@@ -3253,43 +3313,72 @@ impl Properties {
             return Err("Its extension is not installed".into());
         }
         let revision = model.revision();
-        let make_request = |label, commands| Ok(Request::new(
-            caller,
-            pm_kernel::Call::Transact {
-                label: Some(label),
-                expected_revision: Some(revision),
-                body: pm_kernel::WriteBody::Commands(commands),
-            },
-        ));
+        let make_request = |label, commands| {
+            Ok(Request::new(
+                caller,
+                pm_kernel::Call::Transact {
+                    label: Some(label),
+                    expected_revision: Some(revision),
+                    body: pm_kernel::WriteBody::Commands(commands),
+                },
+            ))
+        };
         if let Some(param) = what.strip_prefix("p.") {
             let param = param.strip_suffix("#hex").unwrap_or(param);
             if registered.as_ref().is_none_or(|definition| {
-                !definition.definition.params.iter().any(|p| p.key == param && !p.reference)
+                !definition
+                    .definition
+                    .params
+                    .iter()
+                    .any(|p| p.key == param && !p.reference)
             }) {
                 return Err("Transition controls changed; select the transition again.".into());
             }
             if let Some(peer) = peer {
-                let other = if edge == Edge::In { "transitionOut" } else { "transitionIn" };
-                let commands = [(layer.as_str(), field), (peer, other)].into_iter()
+                let other = if edge == Edge::In {
+                    "transitionOut"
+                } else {
+                    "transitionIn"
+                };
+                let commands = [(layer.as_str(), field), (peer, other)]
+                    .into_iter()
                     .map(|(clip, channel)| {
                         pm_kernel::PropertyCommand::Set(
                             pm_kernel::commands::properties::SetProperty::new(
-                                clip, format!("{channel}.p.{param}"), value.clone(), time,
+                                clip,
+                                format!("{channel}.p.{param}"),
+                                value.clone(),
+                                time,
                             ),
-                        ).into()
+                        )
+                        .into()
                     })
                     .collect();
                 return make_request("Edit Transition".into(), commands);
             }
-            return self.adapter.set(model, caller, handle, &[value], time)
+            return self
+                .adapter
+                .set(model, caller, handle, &[value], time)
                 .map_err(|error| error.to_string());
         }
-        let seconds = || value.as_f64().filter(|n| n.is_finite()).ok_or("Expected a finite number");
+        let seconds = || {
+            value
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or("Expected a finite number")
+        };
         let (label, definition, next_duration, offset) = match what {
             "type" => {
                 let id = value.as_str().ok_or("Expected a transition")?;
-                let chosen = self.transition_definition(id).ok_or("That transition is not installed")?;
-                (format!("Set {}", chosen.label), chosen.definition, duration, old_offset)
+                let chosen = self
+                    .transition_definition(id)
+                    .ok_or("That transition is not installed")?;
+                (
+                    format!("Set {}", chosen.label),
+                    chosen.definition,
+                    duration,
+                    old_offset,
+                )
             }
             "duration" => {
                 let next = seconds()?;
@@ -3297,8 +3386,10 @@ impl Properties {
                     return Err("Transition duration must be between 0.02 and 600 seconds".into());
                 }
                 if peer.is_none() {
-                    let params = transition["p"].as_object()
-                        .map(|p| p.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+                    let params = transition["p"]
+                        .as_object()
+                        .map(|p| p.keys().cloned().collect::<Vec<_>>())
+                        .unwrap_or_default();
                     return make_request(
                         "Edit Transition".into(),
                         vec![retime_transition(&layer, edge, kind, &params, next).into()],
@@ -3309,11 +3400,19 @@ impl Properties {
                 } else {
                     old_offset.clamp(-next, 0.)
                 };
-                ("Edit Transition".into(), registered.ok_or("Missing transition")?.definition, next, offset)
+                (
+                    "Edit Transition".into(),
+                    registered.ok_or("Missing transition")?.definition,
+                    next,
+                    offset,
+                )
             }
-            "offset" if peer.is_some() => {
-                ("Edit Transition".into(), registered.ok_or("Missing transition")?.definition, duration, seconds()?)
-            }
+            "offset" if peer.is_some() => (
+                "Edit Transition".into(),
+                registered.ok_or("Missing transition")?.definition,
+                duration,
+                seconds()?,
+            ),
             _ => return Err("Invalid transition field".into()),
         };
         let spec = Box::new(TransitionSpec {
@@ -3425,7 +3524,10 @@ impl Properties {
         {
             return self.write_vector_default(model, caller, address, value, time);
         }
-        if let Some(control) = self.handles.iter().find(|(_, h)| *h == handle)
+        if let Some(control) = self
+            .handles
+            .iter()
+            .find(|(_, h)| *h == handle)
             .and_then(|(path, _)| path.strip_prefix("vector-control."))
         {
             return self.vector_write(model, caller, control, value, time);
@@ -3594,7 +3696,10 @@ impl Properties {
             commands.push(pm_kernel::PropertyCommand::Set(set_blur).into());
             if on
                 && model
-                    .binding_state(&Binding::Property(PropertyId::new(&layer, "dofFocus")), time)
+                    .binding_state(
+                        &Binding::Property(PropertyId::new(&layer, "dofFocus")),
+                        time,
+                    )
                     .is_err()
             {
                 let mut set_focus = pm_kernel::commands::properties::SetProperty::new(
@@ -3630,12 +3735,21 @@ impl Properties {
             }
             if control == "extrude.surface" {
                 let layer = model.primary().ok_or("Choose a layer")?;
-                let surface = value.as_str().filter(|surface| {
-                    pm_panel_studio3d::extrude::SURFACE_LABELS.iter().any(|(name, _)| name == surface)
-                }).ok_or("Choose an extrusion surface")?;
-                return Ok(Request::new(caller, pm_kernel::SelectionCall::Channel(
-                    Some(format!("studioSurface:{surface}:{layer}")),
-                ).user()));
+                let surface = value
+                    .as_str()
+                    .filter(|surface| {
+                        pm_panel_studio3d::extrude::SURFACE_LABELS
+                            .iter()
+                            .any(|(name, _)| name == surface)
+                    })
+                    .ok_or("Choose an extrusion surface")?;
+                return Ok(Request::new(
+                    caller,
+                    pm_kernel::SelectionCall::Channel(Some(format!(
+                        "studioSurface:{surface}:{layer}"
+                    )))
+                    .user(),
+                ));
             }
             let value = super::data::wire(&value);
             let (label, commands) = if let Some((key, field)) = control
@@ -3690,7 +3804,9 @@ impl Properties {
         if intent["type"] == "vector-action" {
             return self.vector_intent(model, caller, intent, time);
         }
-        if intent["type"] == "key" && let Some(row) = intent["row"].as_str() {
+        if intent["type"] == "key"
+            && let Some(row) = intent["row"].as_str()
+        {
             let point = row.strip_prefix("vector-path.position.");
             if row == "vector-point.position" || point.is_some() {
                 return self.key_vector_points(model, caller, time, point).map(Some);
@@ -3710,7 +3826,9 @@ impl Properties {
             if intent["removeAnimation"] == true {
                 return Ok(None);
             }
-            return self.key_vector_default(model, caller, row, default, time).map(Some);
+            return self
+                .key_vector_default(model, caller, row, default, time)
+                .map(Some);
         }
         if intent["type"] == "set-value"
             && let Some(row) = intent["row"].as_str()
@@ -4197,9 +4315,8 @@ impl Properties {
             .strip_prefix("3d.part.")
             .and_then(|rest| rest.split_once('.'))
             && let Ok(index) = idx_str.parse::<u64>()
-            && let Some(&(_, label, range, _)) = PART_MATERIAL_FIELDS
-                .iter()
-                .find(|spec| spec.0 == prop)
+            && let Some(&(_, label, range, _)) =
+                PART_MATERIAL_FIELDS.iter().find(|spec| spec.0 == prop)
             && (intent["type"] == "key"
                 || matches!(
                     intent["action"].as_str(),
@@ -4217,7 +4334,10 @@ impl Properties {
                     return Err("Locked layers can’t be edited.".into());
                 }
                 let clear_or_reset = intent["removeAnimation"] == true
-                    || matches!(intent["action"].as_str(), Some("remove-animation" | "reset"));
+                    || matches!(
+                        intent["action"].as_str(),
+                        Some("remove-animation" | "reset")
+                    );
                 if clear_or_reset {
                     return Ok(None);
                 }
@@ -4245,8 +4365,10 @@ impl Properties {
                     }
                     .into(),
                 );
-                self.commands
-                    .push(("timeline.focusGraph".into(), vec![json!(layer), json!(channel)]));
+                self.commands.push((
+                    "timeline.focusGraph".into(),
+                    vec![json!(layer), json!(channel)],
+                ));
                 return Ok(Some(Request::new(
                     caller,
                     pm_kernel::Call::Transact {
@@ -4264,8 +4386,7 @@ impl Properties {
             .strip_prefix("3d.part.")
             .and_then(|rest| rest.split_once('.'))
             .filter(|(idx, prop)| {
-                idx.parse::<u64>().is_ok()
-                    && pm_scene3d::part_material::PROPERTIES.contains(prop)
+                idx.parse::<u64>().is_ok() && pm_scene3d::part_material::PROPERTIES.contains(prop)
             })
             .map(|(idx, prop)| format!("mi.{idx}.{prop}"))
             .or_else(|| {
@@ -4292,8 +4413,8 @@ impl Properties {
             return self.write(model, caller, handle, value, time).map(Some);
         }
         let group;
-        let has_group = group_channels.as_ref().is_some_and(|c| c.len() > 1)
-            || synthetic_channel.is_some();
+        let has_group =
+            group_channels.as_ref().is_some_and(|c| c.len() > 1) || synthetic_channel.is_some();
         let handle = if let Some(channels) = group_channels.as_ref().filter(|c| c.len() > 1) {
             let layer = model.primary().ok_or("No selected layer")?.to_owned();
             group = self
@@ -4359,7 +4480,8 @@ impl Properties {
             ));
             return Ok(None);
         }
-        if intent["type"] == "row-action" && intent["action"] == "show-graph"
+        if intent["type"] == "row-action"
+            && intent["action"] == "show-graph"
             && row.ends_with(".path")
             && matches!(row.split_once('.'), Some(("g" | "mp", _)))
         {
@@ -4394,8 +4516,10 @@ impl Properties {
             && let Some(layer) = model.primary()
         {
             let focus_path = synthetic_channel.as_deref().unwrap_or(path);
-            self.commands
-                .push(("timeline.focusGraph".into(), vec![json!(layer), json!(focus_path)]));
+            self.commands.push((
+                "timeline.focusGraph".into(),
+                vec![json!(layer), json!(focus_path)],
+            ));
         }
         if has_group {
             self.adapter.dispose(handle);

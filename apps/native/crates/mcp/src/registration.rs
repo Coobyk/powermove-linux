@@ -36,6 +36,32 @@ struct Spec {
     installed: &'static [&'static str],
     restart: &'static str,
 }
+impl Spec {
+    /// The client configuration path relative to the user's home. macOS GUI
+    /// clients use Application Support; their Linux builds follow XDG.
+    fn config(&self) -> &'static str {
+        match (self.id, cfg!(target_os = "linux")) {
+            ("claude-desktop", true) => ".config/Claude/claude_desktop_config.json",
+            ("vscode", true) => ".config/Code/User/mcp.json",
+            _ => self.config,
+        }
+    }
+    fn installed(&self) -> Vec<&'static str> {
+        let mut paths = self.installed.to_vec();
+        if cfg!(target_os = "linux") {
+            match self.id {
+                "claude-desktop" => paths.extend([".config/Claude", ".local/share/claude"]),
+                "vscode" => paths.extend([".config/Code/User", ".vscode"]),
+                "codex" => paths.extend([".local/share/codex"]),
+                "cursor" => paths.extend([".config/Cursor"]),
+                "windsurf" => paths.extend([".config/Windsurf"]),
+                "lm-studio" => paths.extend([".config/LM Studio"]),
+                _ => {}
+            }
+        }
+        paths
+    }
+}
 const SPECS: &[Spec] = &[
     Spec {
         id: "claude-code",
@@ -210,11 +236,11 @@ impl Registration {
             .ok_or_else(|| Error::invalid("Unknown agent app."))
     }
     fn file(&self, spec: &Spec) -> PathBuf {
-        self.home.join(spec.config)
+        self.home.join(spec.config())
     }
     pub fn inspect(&self) -> Value {
         json!({"clients":SPECS.iter().map(|s|{
-   let installed=s.installed.iter().any(|p|{
+   let installed=s.installed().iter().any(|p|{
     let file=if let Some(name)=p.strip_prefix("/Applications/"){self.applications.join(name)}else{self.home.join(p)};
     fs::symlink_metadata(file).is_ok()
    });

@@ -27,6 +27,20 @@ symphonia = { version = "=0.6.0", default-features = false, features = ["mp3"] }
 symphonia-core = "=0.6.0"
 symphonia-bundle-mp3 = "=0.6.0"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# cpal always builds its ALSA backend on Linux; `default_host()` prefers a
+# PulseAudio-protocol server when one is reachable (pipewire-pulse covers the
+# PipeWire desktops) and falls back to ALSA otherwise. The `pulseaudio` crate
+# is a pure-Rust protocol implementation, so this adds no system library to
+# build or runtime linking. cpal's `pipewire`/`jack` features are deliberately
+# off: pipewire-sys bindgen-links system libpipewire-0.3 and jack-sys links
+# libjack, and either would become a hard load-time dependency of the shipped
+# binary on machines without those servers. `realtime-dbus` is off as well: it
+# hard-links libdbus through audio_thread_priority and promotes only the
+# ALSA/PipeWire stream threads, while this crate's render/preparation threads
+# already attempt SCHED_FIFO directly in realtime.rs.
+cpal = { version = "0.18.2", features = ["pulseaudio"] }
+
 [features]
 # Test hooks on production types (an artificial decode delay); off in the
 # app. The crate's own tests turn it on through the dev-dependency below.

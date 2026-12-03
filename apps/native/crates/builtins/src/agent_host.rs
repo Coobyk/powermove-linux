@@ -185,11 +185,7 @@ impl AgentLink {
         let mut windows = self.row_windows.shared();
         match direction {
             "earlier" => {
-                let current_end = windows
-                    .get(thread)
-                    .copied()
-                    .unwrap_or(count)
-                    .min(count);
+                let current_end = windows.get(thread).copied().unwrap_or(count).min(count);
                 let min_end = count.min(AGENT_ROW_WINDOW);
                 let next_end = current_end.saturating_sub(AGENT_ROW_STEP).max(min_end);
                 if next_end < count {
@@ -1605,7 +1601,10 @@ mod tests {
         let yes = Some(true);
         assert_eq!(default_provider(Some("aero"), true, yes, yes), Some(Aero));
         assert_eq!(default_provider(Some("claude"), true, no, no), Some(Claude));
-        assert_eq!(default_provider(Some("chatgpt"), true, no, no), Some(Chatgpt));
+        assert_eq!(
+            default_provider(Some("chatgpt"), true, no, no),
+            Some(Chatgpt)
+        );
         assert_eq!(default_provider(None, true, no, no), Some(Aero));
         assert_eq!(default_provider(None, true, yes, no), Some(Chatgpt));
         assert_eq!(default_provider(None, true, no, yes), Some(Claude));

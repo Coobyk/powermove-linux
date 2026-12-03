@@ -366,7 +366,11 @@ unsafe extern "C" fn emit_material(
             let (color, sampler, tex_coord) = base.map_or(
                 (None, sampler, tex_coord),
                 |(image, sampler, base_coord)| {
-                    (Some(image), sampler, packed_coord(Some(base_coord), Some(tex_coord)))
+                    (
+                        Some(image),
+                        sampler,
+                        packed_coord(Some(base_coord), Some(tex_coord)),
+                    )
                 },
             );
             base = Some((texture::with_opacity(color, opacity), sampler, tex_coord));

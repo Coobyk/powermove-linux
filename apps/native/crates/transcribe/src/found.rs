@@ -9,8 +9,11 @@
 //!          (`$HF_HUB_CACHE`, else `$HF_HOME/hub`, else `~/.cache/huggingface/hub`):
 //!          `models--handy-computer--<id>-gguf/snapshots/<commit>/<file>`, a
 //!          symlink to `../../blobs/<sha256>`; and its mirror fallback,
-//!          `~/Library/Application Support/com.pais.handy/models/<file>`
-//!   Hex    `~/Library/Application Support/hex/models/<file>`, flat
+//!          `~/Library/Application Support/com.pais.handy/models/<file>` on a
+//!          Mac or `$XDG_DATA_HOME/com.pais.handy/models/<file>` (default
+//!          `~/.local/share`) on Linux
+//!   Hex    `~/Library/Application Support/hex/models/<file>` on a Mac or
+//!          `$XDG_DATA_HOME/hex/models/<file>` on Linux, flat
 //!
 //! Both publish the same GGUF files our catalog pins (`handy-computer/*-gguf`
 //! at the same commits), so a file there with our name and size is offered.
@@ -40,9 +43,15 @@ pub struct Places {
     home: PathBuf,
     hf_hub_cache: Option<PathBuf>,
     hf_home: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    xdg_cache_home: Option<PathBuf>,
 }
+#[cfg(not(target_os = "linux"))]
 const HANDY_SUPPORT: &str = "Library/Application Support/com.pais.handy";
+#[cfg(not(target_os = "linux"))]
 const HEX_MODELS: &str = "Library/Application Support/hex/models";
+#[cfg(target_os = "linux")]
+const HANDY_LINUX: &str = "com.pais.handy";
 
 impl Places {
     /// This user's places: `HOME`, `HF_HUB_CACHE` and `HF_HOME`.
@@ -57,6 +66,8 @@ impl Places {
             home: var("HOME").filter(|h| h.is_absolute())?,
             hf_hub_cache: var("HF_HUB_CACHE"),
             hf_home: var("HF_HOME"),
+            xdg_data_home: var("XDG_DATA_HOME").filter(|p| p.is_absolute()),
+            xdg_cache_home: var("XDG_CACHE_HOME").filter(|p| p.is_absolute()),
         })
     }
     /// The hub caches Handy may have used, most specific first.
@@ -64,7 +75,7 @@ impl Places {
         let mut hubs: Vec<PathBuf> = [
             self.hf_hub_cache.clone(),
             self.hf_home.as_ref().map(|h| h.join("hub")),
-            Some(self.home.join(".cache/huggingface/hub")),
+            Some(self.huggingface_cache()),
         ]
         .into_iter()
         .flatten()
@@ -72,8 +83,49 @@ impl Places {
         hubs.dedup();
         hubs
     }
+    fn huggingface_cache(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        if let Some(cache) = &self.xdg_cache_home {
+            return cache.join("huggingface/hub");
+        }
+        self.home.join(".cache/huggingface/hub")
+    }
+    /// Application-support roots, most specific first.
+    fn data_roots(&self) -> Vec<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            let root = self
+                .xdg_data_home
+                .clone()
+                .unwrap_or_else(|| self.home.join(".local/share"));
+            return vec![root];
+        }
+        #[cfg(not(target_os = "linux"))]
+        vec![self.home.join("Library/Application Support")]
+    }
+    fn handy_dirs(&self) -> Vec<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            return self
+                .data_roots()
+                .into_iter()
+                .map(|r| r.join(HANDY_LINUX))
+                .collect();
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.data_roots()
+            .into_iter()
+            .map(|r| r.join("com.pais.handy"))
+            .collect()
+    }
+    fn hex_model_dirs(&self) -> Vec<PathBuf> {
+        self.data_roots()
+            .into_iter()
+            .map(|r| r.join("hex/models"))
+            .collect()
+    }
     fn handy(&self) -> bool {
-        self.home.join(HANDY_SUPPORT).is_dir()
+        self.handy_dirs().iter().any(|d| d.is_dir())
     }
     /// A copy of `file` with its name and size, or `None`. `skip` holds copies
     /// that already failed verification. Unreadable places are passed over
@@ -115,14 +167,12 @@ impl Places {
                 }
             }
         }
-        candidates.push((
-            "Handy",
-            self.home
-                .join(HANDY_SUPPORT)
-                .join("models")
-                .join(&file.name),
-        ));
-        candidates.push(("Hex", self.home.join(HEX_MODELS).join(&file.name)));
+        for dir in self.handy_dirs() {
+            candidates.push(("Handy", dir.join("models").join(&file.name)));
+        }
+        for dir in self.hex_model_dirs() {
+            candidates.push(("Hex", dir.join(&file.name)));
+        }
         candidates
             .into_iter()
             .find(|(_, path)| usable(path))
@@ -205,14 +255,45 @@ pub fn take(from: &Path, to: &Path) -> std::io::Result<Taken> {
             return Err(error);
         }
     }
-    // Read-only into a new file of ours.
-    let mut input = std::fs::File::open(&from)?;
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(to)?;
-    std::io::copy(&mut input, &mut output)?;
-    Ok(Taken::Copied)
+    // Read-only into a new file of ours. Linux first asks the filesystem for a
+    // reflink copy (FICLONE, the same blocks as APFS cloning where supported).
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let input = std::fs::File::open(&from)?;
+        let output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+        // SAFETY: both descriptors are open files; the source descriptor is passed
+        // by value as the ioctl argument and remains open for the call.
+        let done = unsafe { libc::ioctl(output.as_raw_fd(), libc::FICLONE, input.as_raw_fd()) };
+        if done == 0 {
+            return Ok(Taken::Cloned);
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::EXDEV | libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL)
+        ) {
+            let _ = std::fs::remove_file(to);
+            return Err(error);
+        }
+        let mut input = input;
+        let mut output = output;
+        std::io::copy(&mut input, &mut output)?;
+        return Ok(Taken::Copied);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut input = std::fs::File::open(&from)?;
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+        std::io::copy(&mut input, &mut output)?;
+        Ok(Taken::Copied)
+    }
 }
 
 #[cfg(test)]
@@ -230,6 +311,18 @@ mod tests {
     fn places(home: &Path) -> Places {
         let home = home.to_owned();
         Places::with_env(move |name| (name == "HOME").then(|| home.clone().into())).unwrap()
+    }
+    fn handy_support(home: &Path) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        return home.join(".local/share/com.pais.handy");
+        #[cfg(not(target_os = "linux"))]
+        home.join(HANDY_SUPPORT)
+    }
+    fn hex_models(home: &Path) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        return home.join(".local/share/hex/models");
+        #[cfg(not(target_os = "linux"))]
+        home.join(HEX_MODELS)
     }
     fn file(bytes: &[u8]) -> File {
         File {
@@ -252,7 +345,7 @@ mod tests {
             snapshot.join(&file.name),
         )
         .unwrap();
-        std::fs::create_dir_all(home.join(HANDY_SUPPORT)).unwrap();
+        std::fs::create_dir_all(handy_support(&home)).unwrap();
         snapshot.join(&file.name)
     }
     #[test]
@@ -271,7 +364,7 @@ mod tests {
             })
         );
         // Without Handy's own folder, the same cache is the hub's.
-        std::fs::remove_dir_all(home.join(HANDY_SUPPORT)).unwrap();
+        std::fs::remove_dir_all(handy_support(&home)).unwrap();
         assert_eq!(
             places(&home).find(&file, &none).unwrap().app,
             "Hugging Face"
@@ -279,18 +372,17 @@ mod tests {
         // A copy that failed verification isn't offered again.
         assert_eq!(places(&home).find(&file, &BTreeSet::from([link])), None);
         // Handy's mirror fallback, and Hex's flat folder.
-        for (app, folder) in [
-            ("Handy", format!("{HANDY_SUPPORT}/models")),
-            ("Hex", HEX_MODELS.into()),
-        ] {
+        for app in ["Handy", "Hex"] {
             let home = scratch(app);
-            std::fs::create_dir_all(home.join(&folder)).unwrap();
-            std::fs::write(home.join(&folder).join(&file.name), bytes).unwrap();
+            let folder = if app == "Handy" {
+                handy_support(&home).join("models")
+            } else {
+                hex_models(&home)
+            };
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(&file.name), bytes).unwrap();
             let found = places(&home).find(&file, &none).unwrap();
-            assert_eq!(
-                (found.app, found.path),
-                (app, home.join(&folder).join(&file.name))
-            );
+            assert_eq!((found.app, found.path), (app, folder.join(&file.name)));
             std::fs::remove_dir_all(home).unwrap();
         }
         std::fs::remove_dir_all(home).unwrap();
@@ -301,8 +393,8 @@ mod tests {
         let file = file(&bytes);
         let none = BTreeSet::new();
         let home = scratch("mismatch");
-        std::fs::create_dir_all(home.join(HEX_MODELS)).unwrap();
-        std::fs::write(home.join(HEX_MODELS).join(&file.name), [9u8; 4095]).unwrap();
+        std::fs::create_dir_all(hex_models(&home)).unwrap();
+        std::fs::write(hex_models(&home).join(&file.name), [9u8; 4095]).unwrap();
         assert_eq!(places(&home).find(&file, &none), None);
         // A hub snapshot whose blob is another file of the same size.
         let other = File {
@@ -341,6 +433,33 @@ mod tests {
         assert!(Places::with_env(|_| None).is_none());
         std::fs::remove_dir_all(home).unwrap();
         std::fs::remove_dir_all(elsewhere).unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xdg_variables_move_the_linux_application_folders() {
+        let bytes = [7u8; 1024];
+        let file = file(&bytes);
+        let home = scratch("xdg-home");
+        let data = scratch("xdg-data");
+        let cache = scratch("xdg-cache");
+        std::fs::create_dir_all(data.join("hex/models")).unwrap();
+        std::fs::write(data.join("hex/models").join(&file.name), bytes).unwrap();
+        let (h, d, c) = (home.clone(), data.clone(), cache.clone());
+        let places = Places::with_env(move |name| match name {
+            "HOME" => Some(h.clone().into()),
+            "XDG_DATA_HOME" => Some(d.clone().into()),
+            "XDG_CACHE_HOME" => Some(c.clone().into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            places.find(&file, &BTreeSet::new()).unwrap().path,
+            data.join("hex/models").join(&file.name)
+        );
+        assert_eq!(places.huggingface_cache(), cache.join("huggingface/hub"));
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(data).unwrap();
+        std::fs::remove_dir_all(cache).unwrap();
     }
     #[test]
     fn hub_urls_name_their_repo_and_commit() {

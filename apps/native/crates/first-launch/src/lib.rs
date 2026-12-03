@@ -465,6 +465,9 @@ fn run_inner(
     mut hook: impl FnMut(Event) -> Result<()>,
 ) -> Result<Outcome> {
     let (source, native) = validate(config)?;
+    if let Some(access) = access.as_mut() {
+        access.bind_profile(&native);
+    }
     // Waiting performs no writes, not even to the native destination. Never
     // remove, follow, or acquire Electron's SingletonLock.
     if older_electron_running(&source) {
@@ -1267,6 +1270,7 @@ pub fn retry_secret_consent_in_library(
     mut hook: impl FnMut(Event) -> Result<()>,
 ) -> Result<SecretRetryOutcome> {
     let (source, native) = validate(config)?;
+    access.bind_profile(&native);
     if older_electron_running(&source) {
         return Ok(SecretRetryOutcome::WaitingForElectron);
     }

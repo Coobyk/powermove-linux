@@ -400,6 +400,73 @@ fn source_reading(
     ))
 }
 
+/// Platform encoder selection. macOS uses VideoToolbox as before; Linux uses
+/// FFmpeg's LGPL software ProRes encoder. There is no licensing-compatible
+/// software HEVC 10-bit encoder in Powermove's Linux FFmpeg build (x265 is
+/// GPL), so HEVC proxy generation is rejected there rather than invoking an
+/// encoder the bundled binary cannot contain.
+pub(crate) fn encoder_pixel_format(codec: &str) -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        match codec {
+            "prores_4444" => "ayuv64le",
+            "hevc_10" => "p010le",
+            _ => "p216le",
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        match codec {
+            "prores_4444" => "yuva444p10le",
+            "hevc_10" => "yuv420p10le",
+            _ => "yuv422p10le",
+        }
+    }
+}
+
+pub(crate) fn add_encoder_args(cmd: &mut Command, codec: &str) -> Result<()> {
+    match codec {
+        "prores_4444" | "prores_proxy" | "prores_lt" | "prores_hq" => {
+            #[cfg(target_os = "macos")]
+            cmd.args(["-c:v", "prores_videotoolbox"]);
+            #[cfg(not(target_os = "macos"))]
+            cmd.args(["-c:v", "prores_ks"]);
+            let profile = match codec {
+                "prores_4444" => "4444",
+                "prores_proxy" => "proxy",
+                "prores_lt" => "lt",
+                _ => "hq",
+            };
+            #[cfg(target_os = "macos")]
+            cmd.args(["-profile:v", profile]);
+            #[cfg(not(target_os = "macos"))]
+            cmd.args([
+                "-profile:v",
+                match profile {
+                    "proxy" => "0",
+                    "lt" => "1",
+                    "hq" => "3",
+                    _ => "4",
+                },
+            ]);
+        }
+        "hevc_10" => {
+            #[cfg(target_os = "macos")]
+            {
+                cmd.args(["-c:v", "hevc_videotoolbox", "-profile:v", "main10"]);
+                cmd.args(["-tag:v", "hvc1"]);
+            }
+            #[cfg(not(target_os = "macos"))]
+            return Err(ProxyError::InvalidMedia(
+                "HEVC 10-bit proxies are unsupported on Linux: Powermove's LGPL FFmpeg build has no software HEVC encoder (x265 is GPL)"
+                    .into(),
+            ));
+        }
+        _ => return Err(ProxyError::InvalidMedia("unknown codec recipe".into())),
+    }
+    Ok(())
+}
+
 fn transcode(
     request: &GenerationRequest<'_>,
     input: &Value,
@@ -486,37 +553,8 @@ fn transcode(
         "-enc_time_base",
         "demux",
     ]);
-    let pix = match recipe.codec() {
-        "prores_4444" => "ayuv64le",
-        "hevc_10" => "p010le",
-        _ => "p216le",
-    };
-    cmd.args(["-pix_fmt", pix]);
-    match recipe.codec() {
-        "prores_4444" => {
-            cmd.args(["-c:v", "prores_videotoolbox", "-profile:v", "4444"]);
-        }
-        "prores_proxy" => {
-            cmd.args(["-c:v", "prores_videotoolbox", "-profile:v", "proxy"]);
-        }
-        "prores_lt" => {
-            cmd.args(["-c:v", "prores_videotoolbox", "-profile:v", "lt"]);
-        }
-        "prores_hq" => {
-            cmd.args(["-c:v", "prores_videotoolbox", "-profile:v", "hq"]);
-        }
-        "hevc_10" => {
-            cmd.args([
-                "-c:v",
-                "hevc_videotoolbox",
-                "-profile:v",
-                "main10",
-                "-tag:v",
-                "hvc1",
-            ]);
-        }
-        _ => return Err(ProxyError::InvalidMedia("unknown codec recipe".into())),
-    }
+    cmd.args(["-pix_fmt", encoder_pixel_format(recipe.codec())]);
+    add_encoder_args(&mut cmd, recipe.codec())?;
     // Tag every field explicitly with the original's reading: VideoToolbox
     // otherwise may write a different matrix and still leave the source's
     // container tags copied over, and an untagged field would be read by the

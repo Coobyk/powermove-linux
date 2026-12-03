@@ -6,23 +6,15 @@
 use std::path::Path;
 use std::time::Duration;
 
-/// The mode telemetry runs in this session.
+/// The mode telemetry runs in this session (macOS, with the Metal device
+/// whose allocation total is reported).
+#[cfg(target_os = "macos")]
 pub fn init(
     profile: &Path,
     info_plist: Option<&str>,
     development: bool,
     device: &metal::Device,
 ) -> pm_telemetry::Mode {
-    let marked = info_plist.is_some_and(|plist| {
-        plist.contains("<key>PMRequireProfile</key>") || plist.contains("<key>PMLaneProfile</key>")
-    });
-    let plist_string = |key: &str| {
-        let plist = info_plist?;
-        let after = &plist[plist.find(&format!("<key>{key}</key>"))?..];
-        let start = after.find("<string>")? + "<string>".len();
-        let end = after[start..].find("</string>")?;
-        Some(after[start..start + end].trim().to_owned())
-    };
     let displays = objc2::MainThreadMarker::new()
         .map(|mtm| {
             let screens = objc2_app_kit::NSScreen::screens(mtm);
@@ -34,6 +26,41 @@ pub fn init(
         })
         .unwrap_or((1, 1.));
     let device = device.clone();
+    init_inner(
+        profile,
+        info_plist,
+        development,
+        displays,
+        Some(std::sync::Arc::new(move || {
+            u64::try_from(device.current_allocated_size()).unwrap_or(u64::MAX)
+        })),
+    )
+}
+
+/// The mode telemetry runs in this session. Linux's wgpu allocation totals
+/// are owned by GPUI and the engine rather than a process-wide Metal device.
+#[cfg(not(target_os = "macos"))]
+pub fn init(profile: &Path, info_plist: Option<&str>, development: bool) -> pm_telemetry::Mode {
+    init_inner(profile, info_plist, development, (1, 1.), None)
+}
+
+fn init_inner(
+    profile: &Path,
+    info_plist: Option<&str>,
+    development: bool,
+    displays: (u32, f32),
+    metal_bytes: Option<std::sync::Arc<dyn Fn() -> u64 + Send + Sync>>,
+) -> pm_telemetry::Mode {
+    let marked = info_plist.is_some_and(|plist| {
+        plist.contains("<key>PMRequireProfile</key>") || plist.contains("<key>PMLaneProfile</key>")
+    });
+    let plist_string = |key: &str| {
+        let plist = info_plist?;
+        let after = &plist[plist.find(&format!("<key>{key}</key>"))?..];
+        let start = after.find("<string>")? + "<string>".len();
+        let end = after[start..].find("</string>")?;
+        Some(after[start..start + end].trim().to_owned())
+    };
     pm_telemetry::init(pm_telemetry::Config {
         profile: profile.to_owned(),
         app_version: plist_string("CFBundleShortVersionString")
@@ -44,7 +71,7 @@ pub fn init(
         development: development || marked,
         debug_build: cfg!(debug_assertions),
         displays,
-        metal_bytes: Some(std::sync::Arc::new(move || device.current_allocated_size())),
+        metal_bytes,
     })
 }
 
@@ -55,6 +82,7 @@ pub fn install(window: &mut gpui::Window, cx: &mut gpui::App) {
         return;
     }
     pm_telemetry::main_thread::install();
+    #[cfg(target_os = "macos")]
     gpui_macos::feel::observe(pm_telemetry::frame, pm_telemetry::note_input);
     // Four beats a second: the watchdog calls a main thread hung after 2 s.
     let timer = cx.background_executor().clone();
@@ -103,6 +131,7 @@ fn force(failure: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn follow_activity() {
     use objc2_app_kit::{
         NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification,
@@ -150,6 +179,12 @@ fn follow_activity() {
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         pm_telemetry::set_active(objc2_app_kit::NSApplication::sharedApplication(mtm).isActive());
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn follow_activity() {
+    // GPUI/Linux does not expose NSApplication-style activation notifications.
+    // The heartbeat and launch timings above remain platform-neutral.
 }
 
 /// An open on its way: reported once its first publication arrives (the

@@ -36,9 +36,14 @@ pub(crate) fn start(profile: PathBuf) {
     let _ = std::thread::Builder::new()
         .name("pm-extension-history".into())
         .spawn(move || {
+            #[cfg(target_os = "macos")]
             // SAFETY: sets only this thread's own scheduling class.
             unsafe {
                 libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+            }
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
             }
             let roots = crate::extensions::roots(&profile);
             let history = History::new(&profile);

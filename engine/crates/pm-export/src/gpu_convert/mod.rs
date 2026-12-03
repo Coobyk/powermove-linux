@@ -1106,6 +1106,7 @@ impl GpuConverter {
 
     /// Wave 1b: submits GPU conversion directly into the `IOSurface` planes of
     /// `pixel_buffer` (zero CPU readback of frame pixels, zero CPU memcpy).
+    #[cfg(target_os = "macos")]
     pub fn submit_iosurface(
         &mut self,
         device: &wgpu::Device,
@@ -1372,6 +1373,7 @@ impl GpuConverter {
     /// the CPU reference `convert_tagged`. Returns `Ok(true)` when safe to use
     /// zero-copy IOSurface output for this pool, `Ok(false)` to fall back to
     /// compact GPU readback.
+    #[cfg(target_os = "macos")]
     pub fn probe_iosurface(
         &mut self,
         device: &wgpu::Device,
@@ -1516,6 +1518,7 @@ impl GpuConverter {
 /// runs the CPU reference on it, and verifies the interior 12×12 pixels in the
 /// GPU-written `CVPixelBuffer` agree. Called only on the 3 sampled frames so
 /// GPU conversion bugs cannot slip past self-referential `Evidence`.
+#[cfg(target_os = "macos")]
 pub fn verify_iosurface_canary(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

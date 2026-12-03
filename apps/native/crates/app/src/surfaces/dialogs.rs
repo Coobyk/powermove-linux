@@ -9,6 +9,62 @@
 
 pub use crate::surfaces::sheet_layout;
 
+#[cfg(not(target_os = "macos"))]
+pub mod appkit {
+    //! Desktop-backed Linux dialogs. The primary settings/library sheets use
+    //! GPUI state; this infrequent destructive composition choice uses zenity
+    //! or kdialog so it remains functional before the GPUI dialog chrome lands.
+    use super::PrecomposeDraft;
+
+    #[derive(Debug, Default)]
+    pub struct PrecomposeTarget;
+
+    pub struct PrecomposeSheet {
+        pub target: std::sync::Arc<PrecomposeTarget>,
+        pub result: async_channel::Receiver<Option<PrecomposeDraft>>,
+    }
+
+    pub fn precompose_sheet(
+        _owner: &crate::platform::NSWindow,
+        draft: &PrecomposeDraft,
+        _tokens: &pm_design::Tokens,
+        _mtm: (),
+    ) -> PrecomposeSheet {
+        let (done, result) = async_channel::bounded(1);
+        let mut answer = draft.clone();
+        std::thread::spawn(move || {
+            let chosen = if crate::platform::command_available("zenity") {
+                std::process::Command::new("zenity")
+                    .args([
+                        "--forms",
+                        "--title=Pre-compose",
+                        "--text=Pre-compose the selected layers?",
+                        "--add-entry=Name",
+                    ])
+                    .arg("--forms-separator=\n")
+                    .output()
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            } else {
+                None
+            };
+            if let Some(name) = chosen {
+                if !name.is_empty() {
+                    answer.name = name;
+                }
+                let _ = done.try_send(Some(answer));
+            } else {
+                let _ = done.try_send(None);
+            }
+        });
+        PrecomposeSheet {
+            target: std::sync::Arc::new(PrecomposeTarget),
+            result,
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[path = "dialogs_appkit.rs"]
 pub mod appkit;

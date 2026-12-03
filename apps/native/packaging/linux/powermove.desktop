@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Powermove
+GenericName=Video Editor
+Comment=Motion and video editor
+Exec=powermove-native %F
+Icon=com.trypowermove.Powermove
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=video/mp4;video/quicktime;video/x-matroska;video/webm;application/x-powermove-project;
+StartupNotify=true
+StartupWMClass=Powermove
+Keywords=video;editor;motion;audio;timeline;

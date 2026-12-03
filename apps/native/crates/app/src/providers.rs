@@ -9,8 +9,7 @@
 use crate::cloud::{Keychain, Vault};
 use crate::sheets::{OpenSheet, from_surface};
 use gpui::{App, AsyncApp, Global};
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
+use crate::platform::{NSWindow, Retained};
 use pm_services::{
     ServiceError, ServiceErrorCode,
     surfaces::{

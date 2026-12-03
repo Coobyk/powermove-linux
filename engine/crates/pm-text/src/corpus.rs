@@ -110,7 +110,7 @@ impl CorpusFile {
 
 /// The native registry configured as the capture page was: the corpus's
 /// variable sources (`PM.fontSource`) and project fonts (`FontFace`s).
-#[cfg(all(target_os = "macos", feature = "system"))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "system"))]
 pub fn native_registry(corpus: &CorpusFile) -> Result<crate::registry::CoreTextRegistry, String> {
     let mut r = crate::registry::CoreTextRegistry::new();
     for p in &corpus.project_fonts {
@@ -646,7 +646,7 @@ pub fn subsets_for(
 
 /// A native corpus run over the CoreText registry, with every registry
 /// answer recorded.
-#[cfg(all(target_os = "macos", feature = "system"))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "system"))]
 pub struct NativeRun {
     pub outputs: Vec<CaseOutput>,
     pub answers: Answers,
@@ -657,7 +657,7 @@ pub struct NativeRun {
 /// Lays the corpus out natively, in corpus order (Blink's fallback cache
 /// depends on it), as the capture page measured it. Must run on the main
 /// thread.
-#[cfg(all(target_os = "macos", feature = "system"))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "system"))]
 pub fn run_native(corpus: &CorpusFile) -> Result<NativeRun, String> {
     let registry = native_registry(corpus)?;
     let mut compat = Compat::new(crate::answers::Recorder::new(registry));
@@ -697,7 +697,11 @@ pub struct Level2Font {
 
 /// Level 2 inputs for the corpus from the native registry: the manifest
 /// for the system UI font and the faces of every family the cases name.
-#[cfg(all(target_os = "macos", feature = "system", feature = "level2"))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    feature = "system",
+    feature = "level2"
+))]
 pub fn level2_inputs(
     registry: &mut crate::registry::CoreTextRegistry,
     cases: &[Case],

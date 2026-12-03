@@ -2,8 +2,8 @@
 //! times a second; one other thread waits for the GPU, so neither the render
 //! worker nor the main thread ever does. The latest frame always gets its turn:
 //! one that arrives too soon waits, so a settled viewer's plot shows its picture.
+use crate::surface_export::ExportedSurface;
 use async_channel::Sender;
-use pm_gpu::bridge_out::surface::ExportedSurface;
 use pm_render::scopes::{ScopeConfig, ScopeFrame, ScopePass, ScopeReadback};
 use std::{
     sync::{

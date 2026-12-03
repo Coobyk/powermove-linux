@@ -111,7 +111,7 @@ pub(crate) struct Weighting {
 
 impl Weighting {
     pub(crate) fn new(device: &wgpu::Device, samples: u32) -> Option<Weighting> {
-        if samples < 2 || !pm_gpu::msl::supported(device) {
+        if samples < 2 || !crate::glsl::passthrough_msl(device) {
             return None;
         }
         let vs = pm_gpu::msl::from_source(device, "3d resolve weights", WEIGHT_MSL, "pm_weight_vs")
@@ -390,7 +390,7 @@ fn fs(@builtin(position) p: vec4<f32>, @builtin(sample_index) s: u32) -> @locati
     #[test]
     fn samples_resolve_luminance_weighted_with_box_coverage() {
         let gpu = pm_gpu::Gpu::new("scene resolve weights").expect("GPU device");
-        if !pm_gpu::msl::supported(&gpu.device) {
+        if !crate::glsl::passthrough_msl(&gpu.device) {
             return;
         }
         let dim = [0.25, 0.25, 0.25, 1.0];

@@ -49,9 +49,17 @@ impl MathMode {
 /// Whether `device` accepts passthrough MSL (the Metal backend with
 /// `Features::PASSTHROUGH_SHADERS`).
 pub fn supported(device: &wgpu::Device) -> bool {
-    device
-        .features()
-        .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+    supports_passthrough_msl(device)
+}
+
+/// Whether `device` accepts passthrough MSL. SPIR-V/Vulkan already uses
+/// IEEE-754 strict math for the programs this module protects, so the
+/// passthrough Metal path exists only on macOS.
+pub fn supports_passthrough_msl(device: &wgpu::Device) -> bool {
+    cfg!(target_os = "macos")
+        && device
+            .features()
+            .contains(wgpu::Features::PASSTHROUGH_SHADERS)
 }
 
 /// A compiled stage: its module and the entry point name to use in the

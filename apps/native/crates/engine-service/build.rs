@@ -4,7 +4,9 @@ fn main() {
             "cargo:rustc-link-arg=-Wl,-rpath,{}",
             std::path::Path::new(&dir).display()
         );
-        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+            println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
+        }
     }
     if let Some(dir) = std::env::var_os("DEP_PM_MEDIA_NATIVE_FFMPEG_LIB") {
         println!(

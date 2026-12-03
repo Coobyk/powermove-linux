@@ -360,11 +360,33 @@ pub fn user_lock_root() -> PathBuf {
     }
     .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     match home {
-        Some(home) => home.join("Library/Application Support/Powermove Locks"),
+        Some(home) => user_lock_root_in(&home),
         None => std::env::temp_dir().join("com.powermove.locks"),
     }
 }
+
+#[cfg(target_os = "macos")]
+fn user_lock_root_in(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/Powermove Locks")
+}
+
+/// Linux application data follows the XDG base-directory specification. An
+/// empty or relative XDG_DATA_HOME is ignored, as the specification requires.
+#[cfg(target_os = "linux")]
+fn user_lock_root_in(home: &Path) -> PathBuf {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"));
+    data.join("powermove/locks")
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn user_lock_root_in(home: &Path) -> PathBuf {
+    home.join(".powermove-locks")
+}
 /// A volume only this Mac writes (`MNT_LOCAL`), where flock is authoritative.
+#[cfg(target_os = "macos")]
 pub(crate) fn is_local_volume(path: &Path) -> bool {
     let Ok(c) = std::ffi::CString::new(existing(path).as_os_str().as_bytes()) else {
         return false;
@@ -373,8 +395,60 @@ pub(crate) fn is_local_volume(path: &Path) -> bool {
     // SAFETY: valid path and output storage, read only on success.
     unsafe {
         libc::statfs(c.as_ptr(), stat.as_mut_ptr()) == 0
-            && stat.assume_init().f_flags & libc::MNT_LOCAL as u32 != 0
+            && stat.assume_init().f_flags as u64 & libc::MNT_LOCAL as u64 != 0
     }
+}
+
+/// Linux has no `MNT_LOCAL` mount flag. Identify the filesystem by its
+/// `statfs` magic and treat known network, cluster and userspace filesystems
+/// as shared. FUSE is conservative: it may be sshfs or another networked
+/// filesystem, and the record lock beside the project is the safe form there.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_local_volume(path: &Path) -> bool {
+    const AFS_SUPER_MAGIC: i64 = 0x5346_414f;
+    const CEPH_SUPER_MAGIC: i64 = 0x00c3_6400;
+    const CIFS_SUPER_MAGIC: i64 = 0xff53_4d42;
+    const CODA_SUPER_MAGIC: i64 = 0x7375_7245;
+    const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+    const GFS2_SUPER_MAGIC: i64 = 0x0116_1970;
+    const NFS_SUPER_MAGIC: i64 = 0x0000_6969;
+    const NCP_SUPER_MAGIC: i64 = 0x0000_564c;
+    const OCFS2_SUPER_MAGIC: i64 = 0x7461_636f;
+    const PLAN9_SUPER_MAGIC: i64 = 0x0102_1997;
+    const SMB_SUPER_MAGIC: i64 = 0x0000_517b;
+    const SMB2_SUPER_MAGIC: i64 = 0xfe53_4d42;
+
+    let Ok(c) = std::ffi::CString::new(existing(path).as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: valid path and output storage, read only on success.
+    let magic = unsafe {
+        if libc::statfs(c.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return false;
+        }
+        stat.assume_init().f_type as i64
+    };
+    !matches!(
+        magic,
+        AFS_SUPER_MAGIC
+            | CEPH_SUPER_MAGIC
+            | CIFS_SUPER_MAGIC
+            | CODA_SUPER_MAGIC
+            | FUSE_SUPER_MAGIC
+            | GFS2_SUPER_MAGIC
+            | NFS_SUPER_MAGIC
+            | NCP_SUPER_MAGIC
+            | OCFS2_SUPER_MAGIC
+            | PLAN9_SUPER_MAGIC
+            | SMB_SUPER_MAGIC
+            | SMB2_SUPER_MAGIC
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn is_local_volume(_: &Path) -> bool {
+    false
 }
 /// The record lock beside a project on a volume other machines write.
 pub fn project_lock_path(project: &Path) -> PathBuf {
@@ -441,6 +515,7 @@ pub fn is_synced(path: &Path) -> bool {
                 || s.starts_with("com~apple~clouddocs")
         })
     }
+    #[cfg(target_os = "macos")]
     fn provided(path: &Path) -> bool {
         let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
             return false;
@@ -459,6 +534,36 @@ pub fn is_synced(path: &Path) -> bool {
                     .split(|b| *b == 0)
                     .any(|k| k.starts_with(b"com.apple.file-provider"))
         }
+    }
+
+    /// Linux user xattrs carry the `user.` namespace prefix. No sync client
+    /// uses Apple's attribute name there, but checking both forms keeps a
+    /// marked fixture useful and costs one directory-listing syscall per ancestor.
+    #[cfg(target_os = "linux")]
+    fn provided(path: &Path) -> bool {
+        let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: a valid C path; the first call sizes the list, the second
+        // fills a buffer of that size. `llistxattr` does not follow a final link.
+        unsafe {
+            let size = libc::llistxattr(p.as_ptr(), std::ptr::null_mut(), 0);
+            if size <= 0 {
+                return false;
+            }
+            let mut buf = vec![0u8; size as usize];
+            let n = libc::llistxattr(p.as_ptr(), buf.as_mut_ptr().cast(), buf.len());
+            n > 0
+                && buf[..n as usize].split(|b| *b == 0).any(|k| {
+                    k.starts_with(b"com.apple.file-provider")
+                        || k.starts_with(b"user.com.apple.file-provider")
+                })
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn provided(_: &Path) -> bool {
+        false
     }
     let resolved = fs::canonicalize(existing(path)).unwrap_or_else(|_| path.to_path_buf());
     named(path) || named(&resolved) || resolved.ancestors().any(provided)

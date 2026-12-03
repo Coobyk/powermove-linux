@@ -468,7 +468,9 @@ impl<P: LibraryPort> LibraryController<P> {
             match completion.result {
                 Ok(outcome) => {
                     if let Command::Trash(id) = &request.command {
-                        let name = self.row(id).map_or_else(|_| "project".to_owned(), |r| r.name.clone());
+                        let name = self
+                            .row(id)
+                            .map_or_else(|_| "project".to_owned(), |r| r.name.clone());
                         self.effects.push_back(HostEffect::Deleted {
                             id: id.clone(),
                             message: format!("Deleted {name}"),

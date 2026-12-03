@@ -117,10 +117,15 @@ pub fn mark_start() {
 pub struct OpenTimer(Option<Instant>);
 impl OpenTimer {
     pub fn begin(&mut self) {
-        self.0 = (enabled() || gpui_macos::launch::enabled()).then(Instant::now);
+        #[cfg(target_os = "macos")]
+        let launch = gpui_macos::launch::enabled();
+        #[cfg(not(target_os = "macos"))]
+        let launch = false;
+        self.0 = (enabled() || launch).then(Instant::now);
     }
     pub fn mark(&self, stage: &str, extra: serde_json::Value) {
         // P-LAUNCH-TRACE: the project on screen, and its first picture.
+        #[cfg(target_os = "macos")]
         if gpui_macos::launch::enabled() {
             let label = match stage {
                 "opened" => Some("opened"),
@@ -165,7 +170,13 @@ impl Drop for Span {
             let ms = start.elapsed().as_secs_f64() * 1000.;
             if ms >= 1. {
                 // `end`: host seconds, the clock of input events and frames.
-                line(serde_json::json!({"span":self.label,"ms":ms,"end":gpui_macos::feel::now()}));
+                #[cfg(target_os = "macos")]
+                let end = gpui_macos::feel::now();
+                #[cfg(not(target_os = "macos"))]
+                let end = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0., |d| d.as_secs_f64());
+                line(serde_json::json!({"span":self.label,"ms":ms,"end":end}));
             }
         }
     }
@@ -175,6 +186,7 @@ impl Drop for Span {
 /// person's click reads `mouse`; anything else, e.g. another app quitting
 /// and the system choosing this one, reads its event type or `none`), so an
 /// unattended run can tell a focus steal from a person.
+#[cfg(target_os = "macos")]
 fn report_activation() {
     use objc2_app_kit::{NSApplication, NSApplicationDidBecomeActiveNotification, NSEventType};
     let block = block2::RcBlock::new(|_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
@@ -218,6 +230,7 @@ pub fn install_probe(cx: &mut gpui::App) {
     }
     let timer = cx.background_executor().clone();
     stall_sampler::start();
+    #[cfg(target_os = "macos")]
     report_activation();
     cx.spawn(async move |_| {
         let mut worst = 0f64;
@@ -310,6 +323,9 @@ mod tests {
 /// a hidden app the moment one of its windows is ordered in, so the main
 /// thread's stack at that moment names the caller (an ordering of ours, or the
 /// person's click on the Dock). Logged only with the diagnostics on.
+#[cfg(not(target_os = "macos"))]
+pub fn trace_unhide() {}
+
 #[cfg(target_os = "macos")]
 pub fn trace_unhide() {
     if !enabled() {

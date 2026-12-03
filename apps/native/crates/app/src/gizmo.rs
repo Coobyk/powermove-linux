@@ -686,20 +686,28 @@ const HANDLES: [(f64, f64); 8] = [
 /// The turn cursor: a curved double arrow whose arc wraps a corner pointing
 /// `degrees` on screen (x right, y down), made once per 15° and kept.
 pub(crate) fn rotate_cursor(degrees: f64) -> CursorStyle {
-    use objc2::AnyThread;
-    use objc2_app_kit::{NSCursor, NSImage};
-    use objc2_foundation::{NSData, NSPoint, NSSize};
-    let step = ((degrees / 15.).round() as i64).rem_euclid(24) as u64;
-    gpui_macos::register_cursor((1 << 40) | step, || {
-        let png = pm_shell::icons::rotate_cursor_png(step as f32 * 15.)?;
-        let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&png))?;
-        image.setSize(NSSize::new(24., 24.));
-        Some(NSCursor::initWithImage_hotSpot(
-            NSCursor::alloc(),
-            &image,
-            NSPoint::new(12., 12.),
-        ))
-    })
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::AnyThread;
+        use objc2_app_kit::{NSCursor, NSImage};
+        use objc2_foundation::{NSData, NSPoint, NSSize};
+        let step = ((degrees / 15.).round() as i64).rem_euclid(24) as u64;
+        gpui_macos::register_cursor((1 << 40) | step, || {
+            let png = pm_shell::icons::rotate_cursor_png(step as f32 * 15.)?;
+            let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&png))?;
+            image.setSize(NSSize::new(24., 24.));
+            Some(NSCursor::initWithImage_hotSpot(
+                NSCursor::alloc(),
+                &image,
+                NSPoint::new(12., 12.),
+            ))
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = degrees;
+        CursorStyle::OpenHand
+    }
 }
 /// The Anchor tool grabs only near the anchor (viewer.ts startAnchorTool).
 const ANCHOR_REACH: f64 = 12.;
@@ -2607,12 +2615,14 @@ impl GizmoSurface {
     }
     /// Content and handles reach the compositor as one navigation frame.
     fn zoom_view(&mut self, change: Navigate, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
         unsafe {
             let _: () = objc2::msg_send![objc2::class!(CATransaction), begin];
             let _: () = objc2::msg_send![objc2::class!(CATransaction), setDisableActions:true];
         }
         self.host.navigate(change, cx);
         self.draw(cx);
+        #[cfg(target_os = "macos")]
         unsafe { let _: () = objc2::msg_send![objc2::class!(CATransaction), commit]; }
     }
     fn on_wheel(&mut self, event: &ScrollWheelEvent, line: Pixels, cx: &mut Context<Self>) {

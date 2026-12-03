@@ -281,8 +281,14 @@ fn commit(
         )
         .map_err(refusal)?;
     } else {
-        pm_store_host::install::install(&mut adapter, &mut artifacts, namespace, verified, expected)
-            .map_err(refusal)?;
+        pm_store_host::install::install(
+            &mut adapter,
+            &mut artifacts,
+            namespace,
+            verified,
+            expected,
+        )
+        .map_err(refusal)?;
     }
     let repo = request.repo;
     let id = statement.extension.as_str().to_owned();
@@ -607,7 +613,7 @@ mod tests {
     /// product reaches it.
     #[test]
     fn a_lane_or_development_build_never_resolves_the_production_origin() {
-        use super::{ORIGIN, OFFLINE_ORIGIN, choose_origin};
+        use super::{OFFLINE_ORIGIN, ORIGIN, choose_origin};
         assert_eq!(choose_origin(None, true, false), OFFLINE_ORIGIN);
         // PM_CLOUD_ORIGIN: a local stack on this Mac, in a build that may use one.
         use super::local_cloud_from;
@@ -627,7 +633,10 @@ mod tests {
         }
         assert_eq!(choose_origin(None, false, true), OFFLINE_ORIGIN);
         assert_eq!(choose_origin(None, true, true), OFFLINE_ORIGIN);
-        assert_eq!(choose_origin(Some("http://127.0.0.1:4100/"), true, true), "http://127.0.0.1:4100/");
+        assert_eq!(
+            choose_origin(Some("http://127.0.0.1:4100/"), true, true),
+            "http://127.0.0.1:4100/"
+        );
         assert_eq!(choose_origin(None, false, false), ORIGIN);
         // This test binary is a development build.
         assert_ne!(super::origin(), ORIGIN);
@@ -786,7 +795,14 @@ mod tests {
         )
     }
     fn signed(version: &str, release: &str, source: &[u8]) -> (SignedRelease, Vec<u8>) {
-        signed_by("synthetic-publisher", "synthetic-key", [7; 32], version, release, source)
+        signed_by(
+            "synthetic-publisher",
+            "synthetic-key",
+            [7; 32],
+            version,
+            release,
+            source,
+        )
     }
     #[test]
     fn an_update_archives_the_folder_it_replaces_and_uninstall_archives_without_deleting() {

@@ -304,6 +304,11 @@ fn still_reading(
     let si = pm_media::interpret::interpret_still(color, facts.float, interp);
     let r = &si.reading;
     if si.colorsync {
+        #[cfg(not(target_os = "macos"))]
+        return unsupported(
+            "stills whose ICC profiles require ColorSync conversion".into(),
+        );
+        #[cfg(target_os = "macos")]
         return Ok(InterpretedStill {
             color: SourceColor {
                 unorm8: false,
@@ -1772,11 +1777,17 @@ impl MediaCache {
         {
             Some(decoded) => decoded,
             None => {
+                #[cfg(target_os = "macos")]
                 let thumbnail = preview.and_then(|edge| {
                     pm_media::image::imageio::read_preview(path, &self.pool, edge)
                         .ok()
                         .map(|still| (still, Some(edge)))
                 });
+                #[cfg(not(target_os = "macos"))]
+                let thumbnail: Option<(pm_media::image::StillImage, Option<u32>)> = {
+                    let _ = preview;
+                    None
+                };
                 match (thumbnail, whole) {
                     (Some(decoded), _) => decoded,
                     (None, Some(whole)) => (whole, None),
@@ -1795,6 +1806,7 @@ impl MediaCache {
             read.color.tone_map = None;
         }
         let deep = still.float || still.bit_depth > 8 || extended_light(read.color.transfer);
+        #[cfg(target_os = "macos")]
         if let Some(alpha) = read.colorsync {
             if still.frame.format.layout != pm_media::frame::Layout::Rgba {
                 still = packed(&still, &read.color, &self.pool).map_err(MediaFailure::Failed)?;
@@ -1808,6 +1820,12 @@ impl MediaCache {
             .map_err(|e| MediaFailure::Failed(e.to_string()))?;
         let packed = (still.frame.format.layout == pm_media::frame::Layout::Rgba)
             .then_some(still.frame.format.as_ref());
+        #[cfg(not(target_os = "macos"))]
+        if packed.is_some() {
+            importer
+                .flush_imports(queue, &imported)
+                .map_err(|e| MediaFailure::Failed(e.to_string()))?;
+        }
         let normalized = if packed.is_some() {
             Normalized::Rgb {
                 rgba: imported.textures[0].clone(),

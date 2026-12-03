@@ -24,6 +24,7 @@ fn exif_number(o: Orientation) -> u8 {
 
 /// The first image's `PhotometricInterpretation` (tag 262) of a classic or
 /// Big TIFF, None when the file has no such tag or is not a TIFF.
+#[cfg(target_os = "macos")]
 pub(crate) fn tiff_photometric(path: &Path) -> Result<Option<u16>> {
     tiff_short(path, 262)
 }
@@ -187,6 +188,7 @@ pub(crate) fn tiff_icc(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 /// Original 16-bit RGB palette entries, without ImageIO's 8-bit rounding.
+#[cfg(target_os = "macos")]
 pub(crate) fn tiff_palette(path: &Path) -> Result<Option<Vec<[u16; 3]>>> {
     let Some((bytes, le)) = tiff_field(path, 320, &[3], 2)? else {
         return Ok(None);

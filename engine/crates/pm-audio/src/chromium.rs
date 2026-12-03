@@ -31,7 +31,9 @@
 //! Opening metadata is lazy; the spool disappears with the last reader.
 
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CString, c_char, c_int, c_void};
+#[cfg(target_os = "macos")]
+use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -115,30 +117,59 @@ struct Lib {
 unsafe impl Send for Lib {}
 unsafe impl Sync for Lib {}
 
-/// `libffmpeg.dylib` of the Electron running this process, or the file
+/// Electron's Chromium FFmpeg library in this process, or the file
 /// `POWERMOVE_CHROMIUM_FFMPEG` names.
 fn locate() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("POWERMOVE_CHROMIUM_FFMPEG") {
         return Some(PathBuf::from(p));
     }
-    unsafe extern "C" {
-        fn _dyld_image_count() -> u32;
-        fn _dyld_get_image_name(index: u32) -> *const c_char;
-    }
-    // SAFETY: dyld's image list; names are NUL-terminated paths it owns.
-    unsafe {
-        for i in 0.._dyld_image_count() {
-            let name = _dyld_get_image_name(i);
-            if name.is_null() {
-                continue;
-            }
-            let path = CStr::from_ptr(name).to_string_lossy();
-            if path.ends_with("/Libraries/libffmpeg.dylib") {
-                return Some(PathBuf::from(path.into_owned()));
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn _dyld_image_count() -> u32;
+            fn _dyld_get_image_name(index: u32) -> *const c_char;
+        }
+        // SAFETY: dyld's image list; names are NUL-terminated paths it owns.
+        unsafe {
+            for i in 0.._dyld_image_count() {
+                let name = _dyld_get_image_name(i);
+                if name.is_null() {
+                    continue;
+                }
+                let path = CStr::from_ptr(name).to_string_lossy();
+                if path.ends_with("/Libraries/libffmpeg.dylib") {
+                    return Some(PathBuf::from(path.into_owned()));
+                }
             }
         }
+        None
     }
-    None
+    #[cfg(target_os = "linux")]
+    {
+        // Linux has no dyld image-list API. `/proc/self/maps` is the loader's
+        // mapped-file list; Electron's FFmpeg shared object appears there once
+        // its process has loaded it. Some distributions/versioned packages add
+        // a SONAME suffix, so match the path component rather than one exact
+        // filename.
+        let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+        for line in maps.lines() {
+            let Some(path) = line.split_whitespace().nth(5) else {
+                continue;
+            };
+            let name = std::path::Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if name == "libffmpeg.so" || name.starts_with("libffmpeg.so.") {
+                return Some(PathBuf::from(path));
+            }
+        }
+        None
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+    {
+        None
+    }
 }
 
 fn load() -> Option<Lib> {

@@ -1,9 +1,11 @@
+#![cfg(target_os = "macos")]
+
 //! Every first-launch path on synthetic profiles, through the real coordinator.
 use super::*;
 use crate::sign_in::SIGNED_IN_PAUSE;
-use std::time::Instant;
 use pm_shell::welcome::Frame;
 use serde_json::json;
+use std::time::Instant;
 use std::{fs, sync::Arc};
 
 fn write(path: &Path, value: &serde_json::Value) {

@@ -223,13 +223,22 @@ fn properties_adds_and_removes_animator_properties_and_effect_controls() {
         {
             break request;
         }
-        assert!(Instant::now() < deadline, "the add property menu did not open");
+        assert!(
+            Instant::now() < deadline,
+            "the add property menu did not open"
+        );
         thread::sleep(Duration::from_millis(1));
     };
     let menu = add_req.input.as_array().unwrap();
     // Properties section has Scale X (enabled) and Opacity (already checked/disabled).
-    assert!(menu.iter().any(|i| i["id"] == "prop:scaleX" && i["disabled"] == false));
-    assert!(menu.iter().any(|i| i["id"] == "prop:opacity" && i["checked"] == true && i["disabled"] == true));
+    assert!(
+        menu.iter()
+            .any(|i| i["id"] == "prop:scaleX" && i["disabled"] == false)
+    );
+    assert!(
+        menu.iter()
+            .any(|i| i["id"] == "prop:opacity" && i["checked"] == true && i["disabled"] == true)
+    );
     // Effect Controls section exposes the layer's Gaussian Blur > Amount control.
     let blur_group = menu
         .iter()

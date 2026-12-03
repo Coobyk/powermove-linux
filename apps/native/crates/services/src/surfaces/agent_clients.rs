@@ -39,10 +39,16 @@ impl Client {
         match self {
             Self::ClaudeCode => ".claude.json",
             Self::Codex => ".codex/config.toml",
+            #[cfg(target_os = "macos")]
             Self::ClaudeDesktop => "Library/Application Support/Claude/claude_desktop_config.json",
+            #[cfg(not(target_os = "macos"))]
+            Self::ClaudeDesktop => ".config/Claude/claude_desktop_config.json",
             Self::GeminiCli => ".gemini/settings.json",
             Self::Cursor => ".cursor/mcp.json",
+            #[cfg(target_os = "macos")]
             Self::Vscode => "Library/Application Support/Code/User/mcp.json",
+            #[cfg(not(target_os = "macos"))]
+            Self::Vscode => ".config/Code/User/mcp.json",
             Self::Windsurf => ".codeium/windsurf/mcp_config.json",
             Self::LmStudio => ".lmstudio/mcp.json",
             Self::Opencode => ".config/opencode/opencode.json",

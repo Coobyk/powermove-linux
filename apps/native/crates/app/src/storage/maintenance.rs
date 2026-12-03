@@ -184,7 +184,10 @@ fn clean_cache(
     }
     // Sweep orphaned `NamedTempFile` proxy/optimized staging files left behind
     // by interrupted transcodes (always safe after 5 min of inactivity).
-    for store in ["Media Storage/Proxies/store", "Media Storage/Optimized/store"] {
+    for store in [
+        "Media Storage/Proxies/store",
+        "Media Storage/Optimized/store",
+    ] {
         if let Some(root) = owned_dir(profile, store) {
             for entry in children(&root) {
                 if !idle() {
@@ -302,7 +305,12 @@ fn is_mcp_run_id(name: &str) -> bool {
 
 /// Returns true iff `staged` is a byte-for-byte duplicate of the same relative
 /// file inside the profile's installed `extensions/` or `builtin-extensions/`.
-fn is_installed_extension_duplicate(profile: &Path, ext_id: &str, rel: &Path, staged: &Path) -> bool {
+fn is_installed_extension_duplicate(
+    profile: &Path,
+    ext_id: &str,
+    rel: &Path,
+    staged: &Path,
+) -> bool {
     let Ok(staged_meta) = fs::symlink_metadata(staged) else {
         return false;
     };
@@ -482,7 +490,16 @@ pub(super) fn clean_with_manual(
     idle: &impl Fn() -> bool,
 ) -> anyhow::Result<BTreeMap<Bucket, u64>> {
     anyhow::ensure!(
-        objc2::MainThreadMarker::new().is_none(),
+        {
+            #[cfg(target_os = "macos")]
+            {
+                objc2::MainThreadMarker::new().is_none()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                true
+            }
+        },
         "Storage cleanup needs a worker"
     );
     anyhow::ensure!(
@@ -821,7 +838,7 @@ mod tests {
 
     #[test]
     fn manual_agent_history_cleanup_reclaims_generated_api_and_duplicate_extensions_but_keeps_artifacts_and_edits()
-    {
+     {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let now = SystemTime::now();
@@ -873,7 +890,10 @@ mod tests {
 
         assert!(freed[&Bucket::AgentHistory] > 0);
         assert!(!proj.exists(), "generated project input should be cleaned");
-        assert!(!builtin.exists(), "read-only generated api doc should be cleaned");
+        assert!(
+            !builtin.exists(),
+            "read-only generated api doc should be cleaned"
+        );
         assert!(!docs.exists(), "nested generated api doc should be cleaned");
         assert!(
             !dup_ext.exists(),
@@ -888,7 +908,7 @@ mod tests {
 
     #[test]
     fn manual_media_cache_cleanup_reclaims_orphaned_unattached_proxies_but_keeps_attached_and_pinned()
-    {
+     {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let store = root.join("Media Storage/Proxies/store/ab");
@@ -943,7 +963,10 @@ mod tests {
         .unwrap();
 
         assert!(freed[&Bucket::Cache] > 0);
-        assert!(!orphan.exists(), "orphaned unattached proxy should be cleaned");
+        assert!(
+            !orphan.exists(),
+            "orphaned unattached proxy should be cleaned"
+        );
         assert!(
             !orphan_json.exists(),
             "companion proxy record should be cleaned"

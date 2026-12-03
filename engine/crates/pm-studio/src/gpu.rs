@@ -267,7 +267,18 @@ impl Renderer {
     pub fn new(width: u32, height: u32) -> Result<Renderer, String> {
         crate::validation::target_bytes(width,height,u64::MAX)?;
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::METAL;
+        #[cfg(target_os = "macos")]
+        {
+            desc.backends = wgpu::Backends::METAL;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            desc.backends = wgpu::Backends::VULKAN;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            desc.backends = wgpu::Backends::empty();
+        }
         let instance = wgpu::Instance::new(desc);
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,

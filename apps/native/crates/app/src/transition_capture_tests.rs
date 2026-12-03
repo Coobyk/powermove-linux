@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 //! Explicit opt-in captures through TestPlatform and a headless Metal renderer.
 //! No NSWindow, app bundle, user profile, or OS input participates.
 use crate::{

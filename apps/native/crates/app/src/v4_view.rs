@@ -23,6 +23,21 @@ use std::{
 #[path = "v4_agent.rs"]
 pub mod agent;
 
+#[cfg(target_os = "macos")]
+fn feel_now() -> f64 {
+    feel_now()
+}
+#[cfg(not(target_os = "macos"))]
+fn feel_now() -> f64 {
+    0.
+}
+#[cfg(target_os = "macos")]
+fn feel_note_now(kind: &str) {
+    gpui_macos::feel::note_now(kind);
+}
+#[cfg(not(target_os = "macos"))]
+fn feel_note_now(_kind: &str) {}
+
 #[derive(Clone, Default)]
 pub struct Natives {
     pub views: Rc<RefCell<BTreeMap<String, AnyView>>>,
@@ -1070,7 +1085,7 @@ impl SurfaceView {
         if crate::diag::enabled() {
             crate::diag::line(
                 serde_json::json!({"ui": "publication", "panel": publication.panel,
-                "revision": publication.surface.revision(), "host": gpui_macos::feel::now()}),
+                "revision": publication.surface.revision(), "host": feel_now()}),
             );
         }
         self.received = Some(publication.clone());
@@ -1213,10 +1228,10 @@ impl SurfaceView {
         if crate::diag::enabled() {
             crate::diag::line(
                 serde_json::json!({"ui": "install", "panel": compiled.publication.panel,
-                "host": gpui_macos::feel::now()}),
+                "host": feel_now()}),
             );
             // The frame that shows it reaches the glass: its own feel line.
-            gpui_macos::feel::note_now("panel.install");
+            feel_note_now("panel.install");
         }
         self.parked = None;
         self.shown = compiled.ticket;
@@ -1632,20 +1647,25 @@ impl SurfaceView {
         if messages.is_empty() || !self.appkit {
             return;
         }
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let Ok(handle) = HasWindowHandle::window_handle(window) else {
-            return;
-        };
-        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-            return;
-        };
-        let view: objc2::rc::Retained<objc2_app_kit::NSView> =
-            unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
-        if let Some(ns_window) = view.window() {
-            for message in messages {
-                crate::v4_native::announce(&ns_window, &message);
+        #[cfg(target_os = "macos")]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let Ok(handle) = HasWindowHandle::window_handle(window) else {
+                return;
+            };
+            let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+                return;
+            };
+            let view: objc2::rc::Retained<objc2_app_kit::NSView> =
+                unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
+            if let Some(ns_window) = view.window() {
+                for message in messages {
+                    crate::v4_native::announce(&ns_window, &message);
+                }
             }
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = messages;
     }
     /// A control whose row is built for the first time (`v4_cull`).
     fn mount_deferred(
@@ -2866,7 +2886,7 @@ impl SurfaceView {
         id: Id,
         event: &str,
         mut detail: EventDetail,
-        received: Option<gpui_macos::ReceivedDrop>,
+        received: Option<crate::platform::ReceivedDrop>,
         cx: &mut Context<Self>,
     ) {
         if detail.value.as_ref().is_some_and(Value::is_string)
@@ -2892,7 +2912,7 @@ impl SurfaceView {
         let sent = crate::diag::enabled().then(|| {
             crate::diag::line(
                 serde_json::json!({"ui": "send", "panel": p.panel, "event": event,
-                "semantic": semantic, "host": gpui_macos::feel::now()}),
+                "semantic": semantic, "host": feel_now()}),
             );
             std::time::Instant::now()
         });
@@ -6187,7 +6207,10 @@ impl SurfaceView {
                     .on_drop(cx.listener(move |v, paths: &ExternalPaths, window, cx| {
                         cx.stop_propagation();
                         let detail = file_drop(paths.paths(), window.modifiers().alt);
+                        #[cfg(target_os = "macos")]
                         let received = gpui_macos::ReceivedDrop::for_paths(paths.paths());
+                        #[cfg(not(target_os = "macos"))]
+                        let received = Some(crate::platform::ReceivedDrop::default());
                         v.send_with_drop(id, "drop", detail, received, cx);
                     }));
             }

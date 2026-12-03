@@ -10,11 +10,32 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The only target the core is built for so far.
-const CORE_TARGET: &str = "aarch64-apple-darwin";
-const ZIG_TARGET: &str = "aarch64-macos";
-/// The macOS the app supports, as Zig names it.
-const ZIG_TRIPLE: &str = "aarch64-macos.13.0";
+/// The targets the core is built for. The Zig target is also the pinned
+/// toolchain directory's middle component (`zig-<zig target>-<version>`).
+struct Target {
+    cargo: &'static str,
+    zig: &'static str,
+    triple: &'static str,
+}
+
+const TARGETS: &[Target] = &[
+    Target {
+        cargo: "aarch64-apple-darwin",
+        zig: "aarch64-macos",
+        // The macOS the app supports, as Zig names it.
+        triple: "aarch64-macos.13.0",
+    },
+    Target {
+        cargo: "x86_64-unknown-linux-gnu",
+        zig: "x86_64-linux",
+        triple: "x86_64-linux-gnu",
+    },
+    Target {
+        cargo: "aarch64-unknown-linux-gnu",
+        zig: "aarch64-linux",
+        triple: "aarch64-linux-gnu",
+    },
+];
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -34,11 +55,16 @@ fn main() {
     }
 
     let target = env::var("TARGET").unwrap_or_default();
-    if target != CORE_TARGET {
+    let Some(core_target) = TARGETS.iter().find(|t| t.cargo == target) else {
         return stub(&format!(
-            "the libfx core is only built for {CORE_TARGET}, not {target}"
+            "the libfx core is not built for {target} (supported: {})",
+            TARGETS
+                .iter()
+                .map(|t| t.cargo)
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
-    }
+    };
     let version = match pinned_version(&vendor.join("toolchain.toml")) {
         Some(version) => version,
         None => panic!("vendor/fx/toolchain.toml has no [zig] version"),
@@ -50,7 +76,7 @@ fn main() {
             None => return stub("neither PM_ZIG_HOME nor HOME is set"),
         },
     };
-    let zig = zig_home.join(format!("zig-{ZIG_TARGET}-{version}/zig"));
+    let zig = zig_home.join(format!("zig-{}-{version}/zig", core_target.zig));
     // Tracked whether or not it exists, so installing the pinned Zig into
     // the same place after a stub build rebuilds the real core (Sol's item
     // 10); see the missing case below for the folder.
@@ -87,7 +113,7 @@ fn main() {
         .current_dir(&vendor)
         .env("ZIG_GLOBAL_CACHE_DIR", zig_home.join("zig-cache"))
         .args(["build", "capi", "fake-server"])
-        .arg(format!("-Dtarget={ZIG_TRIPLE}"))
+        .arg(format!("-Dtarget={}", core_target.triple))
         .arg("--cache-dir")
         .arg(out.join("zig-cache"))
         .arg("--prefix")

@@ -454,7 +454,11 @@ impl TargetPool {
                             if recency == 0 {
                                 (0, 0, 0)
                             } else {
-                                (recency, use_.peak.max(use_.previous_peak).min(4), use_.takes)
+                                (
+                                    recency,
+                                    use_.peak.max(use_.previous_peak).min(4),
+                                    use_.takes,
+                                )
                             }
                         });
                     // With the same reuse history, evict the cheaper
@@ -527,7 +531,7 @@ impl TargetPool {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -330,11 +330,18 @@ pub struct Placement {
 pub fn preset_placement(preset: &str, c: Vec3, r: f64, eye: Vec3) -> Result<Placement> {
     let mut f = sub(c, eye);
     f[1] = 0.;
-    let f = if length(f) < 1e-6 { [0., 0., -1.] } else { normalize(f) };
+    let f = if length(f) < 1e-6 {
+        [0., 0., -1.]
+    } else {
+        normalize(f)
+    };
     let right = normalize(cross(f, [0., 1., 0.]));
     let up = [0., 1., 0.];
     let at = |side: f64, ahead: f64, lift: f64| {
-        add(add(add(c, mul(right, side * r)), mul(f, ahead * r)), mul(up, lift * r))
+        add(
+            add(add(c, mul(right, side * r)), mul(f, ahead * r)),
+            mul(up, lift * r),
+        )
     };
     Ok(match preset {
         "rim_left" => Placement {
@@ -411,12 +418,10 @@ pub fn kelvin_of(hex: &str) -> Option<f64> {
         Some([n(0)?, n(2)?, n(4)?])
     };
     let want = rgb(hex)?;
-    (10..=120)
-        .map(|k| f64::from(k) * 100.)
-        .min_by_key(|k| {
-            let got = rgb(&kelvin_hex(*k)).unwrap_or_default();
-            (0..3).map(|i| (got[i] - want[i]).pow(2)).sum::<i32>()
-        })
+    (10..=120).map(|k| f64::from(k) * 100.).min_by_key(|k| {
+        let got = rgb(&kelvin_hex(*k)).unwrap_or_default();
+        (0..3).map(|i| (got[i] - want[i]).pow(2)).sum::<i32>()
+    })
 }
 
 #[cfg(test)]
@@ -434,7 +439,10 @@ mod preset_tests {
         let top = preset_placement("top", [0., 0., 0.], 1., eye).unwrap();
         assert!(top.at[1] > 2.);
         let card = preset_placement("edge_card", [0., 0., 0.], 1., eye).unwrap();
-        assert!(card.at[0] > 1. && card.at[2] > 0., "beside, toward the camera");
+        assert!(
+            card.at[0] > 1. && card.at[2] > 0.,
+            "beside, toward the camera"
+        );
         assert!(preset_placement("disco", [0.; 3], 1., eye).is_err());
     }
     #[test]

@@ -40,7 +40,23 @@ pub fn set_job_qos(class: JobQos) -> Result<(), String> {
             return Err(format!("pthread_set_qos_class_self_np failed ({status})"));
         }
     }
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(target_os = "linux")]
+    {
+        // Linux has no QoS class equivalent. Nice values give the same broad
+        // scheduling intent for ordinary threads; negative nice values can
+        // require privilege, so a refusal is not fatal to engine startup.
+        let nice = match class {
+            JobQos::Default => 0,
+            JobQos::Utility => 5,
+        };
+        // SAFETY: PRIO_PROCESS with pid 0 addresses the calling thread on
+        // Linux's thread-aware scheduler interfaces.
+        let result = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
+        if result != 0 && nice == 0 {
+            return Err(format!("setpriority failed ({result})"));
+        }
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
     let _ = class;
     Ok(())
 }
@@ -52,6 +68,16 @@ pub fn set_interactive_qos() {
     // SAFETY: sets the calling thread's QoS class; no pointers involved.
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Interactive render work gets the best unprivileged nice level we
+        // can request. A negative nice level is a privilege-dependent bonus:
+        // try it, but keep running when the kernel refuses it.
+        // SAFETY: affects only the calling thread/process priority.
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, 0, -5);
+        }
     }
 }
 
@@ -75,7 +101,22 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    Builder::new().name(name.into()).spawn(move || {
+    let name = name.into();
+    Builder::new().name(name.clone()).spawn(move || {
+        #[cfg(target_os = "linux")]
+        {
+            // Linux thread names are limited to 16 bytes including NUL. Rust
+            // already names the thread where supported; PR_SET_NAME keeps that
+            // contract explicit for the engine's scheduler-facing threads.
+            let bytes = name.as_bytes();
+            let mut native = [0i8; 16];
+            let keep = bytes.len().min(15);
+            for (dst, src) in native.iter_mut().zip(&bytes[..keep]) {
+                *dst = *src as i8;
+            }
+            // SAFETY: the fixed-size buffer is NUL-terminated by construction.
+            unsafe { libc::prctl(libc::PR_SET_NAME, native.as_ptr(), 0, 0, 0) };
+        }
         // Only the job engine changes class, and the call only fails for
         // an invalid class; a failure leaves the default class.
         let _ = apply_process_qos(process);

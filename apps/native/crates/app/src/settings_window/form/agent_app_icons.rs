@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! The icon next to a client in Settings › Agents › Other Agent Apps.
 use objc2::runtime::Bool;
 use objc2::{AnyThread, MainThreadMarker, rc::Retained};

@@ -72,6 +72,7 @@ fn allocations() -> u64 {
 // ---------------------------------------------------------------------------
 
 /// Instructions the process has retired.
+#[cfg(target_os = "macos")]
 fn instructions() -> u64 {
     // SAFETY: an all-zero rusage_info_v4 is valid; the call fills it.
     unsafe {
@@ -85,6 +86,7 @@ fn instructions() -> u64 {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn resident() -> u64 {
     // SAFETY: as instructions(); PROC_PIDTASKINFO writes a proc_taskinfo.
     unsafe {
@@ -101,6 +103,7 @@ fn resident() -> u64 {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn threads() -> i32 {
     // SAFETY: as resident().
     unsafe {
@@ -115,6 +118,43 @@ fn threads() -> i32 {
         );
         info.pti_threadnum
     }
+}
+
+/// Linux has no portable per-process retired-instruction counter in `/proc`;
+/// instruction columns are zero there rather than a guessed CPU-time proxy.
+#[cfg(target_os = "linux")]
+fn instructions() -> u64 {
+    0
+}
+
+#[cfg(target_os = "linux")]
+fn resident() -> u64 {
+    let pages = std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|statm| statm.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .unwrap_or(0);
+    // SAFETY: sysconf has no memory-safety requirements.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        0
+    } else {
+        pages.saturating_mul(page_size as u64)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn threads() -> i32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Threads:"))?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
 }
 
 #[derive(Default)]

@@ -1,0 +1,1144 @@
+//! Linux shell host seam.
+//!
+//! The macOS host is AppKit-backed. On Linux the same contract is kept, but
+//! chrome actions are deterministic no-ops or state updates; GPUI owns the
+//! window and portable controls provide the visible UI.
+
+use crate::{keyboard::Resolver, transient::Choice, transient::ComposerPicker};
+use gpui::{App, Window};
+use pm_design::{Accessibility, Scheme, Tokens};
+use serde_json::Value;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    path::Path,
+    rc::Rc,
+};
+
+#[derive(Clone, Debug)]
+pub struct Command {
+    pub name: String,
+    pub args: Vec<Value>,
+    pub token: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuEntry {
+    pub label: String,
+    pub command: String,
+    pub checked: bool,
+    pub enabled: bool,
+    pub children: Vec<MenuEntry>,
+    pub header: bool,
+    pub shortcut: Option<String>,
+}
+impl MenuEntry {
+    pub fn item(label: impl Into<String>, command: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            command: command.into(),
+            checked: false,
+            enabled: true,
+            children: vec![],
+            header: false,
+            shortcut: None,
+        }
+    }
+    pub fn header(label: impl Into<String>) -> Self {
+        Self {
+            header: true,
+            enabled: false,
+            ..Self::item(label, "")
+        }
+    }
+    pub fn submenu(label: impl Into<String>, children: Vec<MenuEntry>) -> Self {
+        Self {
+            enabled: !children.is_empty(),
+            children,
+            ..Self::item(label, "")
+        }
+    }
+    pub fn separator() -> Self {
+        Self::default()
+    }
+    pub fn checked(mut self, on: bool) -> Self {
+        self.checked = on;
+        self
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuState {
+    pub panels: Vec<(String, String)>,
+    pub palette_layers: crate::integration::Names,
+    pub palette_effects: crate::integration::Names,
+    pub open: Vec<String>,
+    pub workspaces: Vec<(String, String, bool)>,
+    pub workspace: String,
+    pub sidebar: bool,
+    pub inspector: bool,
+    pub tool: String,
+    pub disabled: std::collections::BTreeSet<String>,
+    pub workspace_history: [bool; 2],
+    pub transition_refusal: Option<String>,
+    pub checked: std::collections::BTreeSet<String>,
+    pub recent: Vec<(String, String)>,
+}
+
+/// Composition-flowchart rows shared with the app.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FlowchartRow {
+    Heading(String),
+    Empty(String),
+    Composition {
+        id: String,
+        name: String,
+        current: bool,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentStatus {
+    pub working: bool,
+    pub attention: bool,
+    pub unread: bool,
+    pub failed: bool,
+    pub stopped: bool,
+    pub elapsed: Option<String>,
+    pub background: usize,
+    pub progress: Option<String>,
+    pub additional_runs: usize,
+    pub paused: bool,
+    pub held: bool,
+    pub undo_document: Option<u64>,
+    pub undo_available: bool,
+    pub undo_feedback: Option<&'static str>,
+}
+impl AgentStatus {
+    pub const UNDOING: &'static str = "Undoing…";
+    pub const UNDONE: &'static str = "Undone";
+    pub fn tooltip(&self) -> String {
+        if self.attention {
+            "Agent needs your answer".into()
+        } else if self.failed {
+            "Agent run failed".into()
+        } else if self.stopped && !self.working {
+            "Agent run stopped".into()
+        } else if self.unread {
+            "Agent finished · unread reply".into()
+        } else if self.working {
+            self.elapsed
+                .as_ref()
+                .map_or("Agent is working".into(), |e| {
+                    format!("Agent is working · {e}")
+                })
+        } else {
+            "Ask the Agent".into()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaskStatus {
+    pub title: String,
+    pub detail: String,
+    pub progress: Option<f32>,
+    pub finished: bool,
+    pub cancel: Option<(String, String)>,
+}
+impl ExportActivity {
+    pub(crate) fn title(self) -> String {
+        match (self.percent, self.count) {
+            (Some(percent), _) => format!("Exporting {percent}%"),
+            (None, count) if count > 1 => format!("Exporting ({count})…"),
+            (None, _) => "Exporting…".into(),
+        }
+    }
+
+    pub(crate) fn tooltip(self) -> String {
+        let progress = match self.percent {
+            Some(percent) => format!("Exporting · {percent}%"),
+            None => "Exporting…".into(),
+        };
+        let count = if self.count > 1 {
+            format!(" · {} exports", self.count)
+        } else {
+            String::new()
+        };
+        format!("{progress}{count} — Click to view Export")
+    }
+}
+
+impl TaskStatus {
+    pub fn pill(&self) -> String {
+        if self.finished {
+            "Done".into()
+        } else {
+            self.progress
+                .map(|p| format!("{}%", (p.clamp(0., 1.) * 100.).round() as u32))
+                .unwrap_or_default()
+        }
+    }
+    pub fn spoken(&self) -> String {
+        if self.finished {
+            "Tasks finished".into()
+        } else if self.progress.is_some() {
+            format!("{}, {}", self.title, self.pill())
+        } else {
+            self.title.clone()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExportActivity {
+    pub percent: Option<u8>,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtensionToolbarMod {
+    pub target: String,
+    pub hidden: Option<bool>,
+    pub label: Option<String>,
+    pub icon: Option<String>,
+    pub tooltip: Option<String>,
+    pub badge: Option<String>,
+    pub order: Option<i32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtensionAddMenuItem {
+    pub id: String,
+    pub label: String,
+    pub icon: Option<String>,
+    pub section: Option<String>,
+    pub tooltip: Option<String>,
+    pub command: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtensionToolbarItem {
+    pub id: String,
+    pub label: String,
+    pub icon: Option<String>,
+    pub tooltip: String,
+    pub active: bool,
+    pub badge: Option<String>,
+    pub command: String,
+    pub zone: String,
+    pub order: i32,
+    pub variant: String,
+    pub disabled: bool,
+    pub menu: Vec<ExtensionMenuItem>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtensionMenuItem {
+    pub separator: bool,
+    pub label: String,
+    pub icon: Option<String>,
+    pub key: Option<String>,
+    pub checked: bool,
+    pub disabled: bool,
+    pub command: Option<String>,
+    pub submenu: Vec<ExtensionMenuItem>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtensionMenuSection {
+    pub menu_name: String,
+    pub items: Vec<ExtensionMenuItem>,
+}
+
+pub const SHAPES: [(&str, &str, &str); 5] = [
+    ("rectangle", "Rectangle", "rectangle"),
+    ("ellipse", "Ellipse", "ellipse"),
+    ("diamond", "Diamond", "diamond"),
+    ("text", "Text", "text"),
+    ("arrow", "Arrow", "arrow"),
+];
+pub const ADD: [(&str, &str); 6] = [
+    ("null", "Null"),
+    ("solid", "Solid"),
+    ("text", "Text"),
+    ("shape", "Shape"),
+    ("adjustment", "Adjustment"),
+    ("camera", "Camera"),
+];
+pub const ADD_3D: [(&str, &str); 7] = [
+    ("null", "Null"),
+    ("solid", "Solid"),
+    ("text", "Text"),
+    ("shape", "Shape"),
+    ("adjustment", "Adjustment"),
+    ("camera", "Camera"),
+    ("model", "3D Model"),
+];
+pub const PROJECT_MENU_RECENT: usize = 5;
+
+/// Portable identity token for a native window. Linux window operations are
+/// performed through GPUI, so this value carries only state needed by shell
+/// callers; it deliberately implements the small methods the cross-platform
+/// app layer reads (`isKeyWindow`, `title`, `attachedSheet`).
+#[derive(Clone, Debug)]
+pub struct NativeWindow {
+    id: Rc<str>,
+    title: Rc<RefCell<String>>,
+    key: Rc<Cell<bool>>,
+}
+impl Default for NativeWindow {
+    fn default() -> Self {
+        Self::new("window")
+    }
+}
+impl NativeWindow {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: Rc::from(id.into()),
+            title: Rc::new(RefCell::new("Powermove".into())),
+            key: Rc::new(Cell::new(true)),
+        }
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    #[allow(non_snake_case)]
+    pub fn isKeyWindow(&self) -> bool {
+        self.key.get()
+    }
+    #[allow(non_snake_case)]
+    pub fn attachedSheet(&self) -> Option<NativeWindow> {
+        None
+    }
+    #[allow(non_snake_case)]
+    pub fn backingScaleFactor(&self) -> f64 {
+        1.
+    }
+    #[allow(non_snake_case)]
+    pub fn isVisible(&self) -> bool {
+        true
+    }
+    #[allow(non_snake_case)]
+    pub fn makeKeyAndOrderFront<T>(&self, _sender: Option<&T>) {
+        self.key.set(true);
+    }
+    pub fn title(&self) -> String {
+        self.title.borrow().clone()
+    }
+    pub fn set_title(&self, title: &str) {
+        *self.title.borrow_mut() = title.into();
+    }
+    pub fn set_key(&self, key: bool) {
+        self.key.set(key);
+    }
+}
+
+/// Portable stand-in for the GPUI-native view object exposed on macOS.
+#[derive(Clone, Debug, Default)]
+pub struct NativeView {
+    layer: Option<ViewerLayer>,
+}
+impl NativeView {
+    pub fn layer(&self) -> Option<ViewerLayer> {
+        self.layer.clone()
+    }
+    pub(crate) fn set_layer(&mut self, layer: ViewerLayer) {
+        self.layer = Some(layer);
+    }
+}
+
+/// Linux rendering is GPUI/WGPU-backed; this token is the stable identity of
+/// the viewer surface in APIs that pass Metal layers on macOS.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewerLayer {
+    id: u64,
+}
+impl ViewerLayer {
+    pub fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+/// Agent chooser rows and specification. This is a data contract even though
+/// Linux uses the portable menu presentation rather than the AppKit chooser.
+pub mod agent_chooser {
+    use serde_json::Value;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Part {
+        Harness,
+        Heading,
+        Model,
+        Effort,
+        Action,
+        Status,
+        Add,
+    }
+    impl Part {
+        fn of(kind: &str) -> Option<Self> {
+            Some(match kind {
+                "harness" => Self::Harness,
+                "heading" => Self::Heading,
+                "model" => Self::Model,
+                "effort" => Self::Effort,
+                "action" => Self::Action,
+                "status" => Self::Status,
+                "add" => Self::Add,
+                _ => return None,
+            })
+        }
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct Row {
+        pub part: Option<Part>,
+        pub label: String,
+        pub detail: String,
+        pub icon: Option<String>,
+        pub checked: bool,
+        pub default: bool,
+        pub disabled: bool,
+        pub stays: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum Menu {
+        #[default]
+        Models,
+        Effort,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct Spec {
+        pub rows: Vec<Row>,
+        pub menu: Menu,
+        pub usage: Vec<(String, String)>,
+        pub placeholder: String,
+    }
+    impl Spec {
+        pub fn from_request(input: &Value) -> Self {
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+            let rows = input["options"]
+                .as_array()
+                .map(|options| {
+                    options
+                        .iter()
+                        .map(|o| Row {
+                            part: o["kind"].as_str().and_then(Part::of),
+                            label: text(&o["label"]),
+                            detail: text(&o["detail"]),
+                            icon: o["icon"].as_str().map(str::to_owned),
+                            checked: o["checked"] == true,
+                            default: o["default"] == true,
+                            disabled: o["disabled"] == true,
+                            stays: o["stays"] == true,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let usage = input["usage"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|f| {
+                            Some((f[0].as_str()?.to_owned(), f[1].as_str()?.to_owned()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Self {
+                rows,
+                menu: if input["menu"] == "effort" {
+                    Menu::Effort
+                } else {
+                    Menu::Models
+                },
+                usage,
+                placeholder: text(&input["placeholder"]),
+            }
+        }
+        pub fn listed(&self, query: &str) -> Vec<usize> {
+            if self.menu == Menu::Effort {
+                return self.of(Part::Effort).map(|(i, _)| i).collect();
+            }
+            let query = query.trim().to_lowercase();
+            let mut out = vec![];
+            let mut heading = None;
+            for (i, row) in self.rows.iter().enumerate() {
+                match row.part {
+                    Some(Part::Heading) => {
+                        heading = Some(i);
+                        if row.disabled && query.is_empty() {
+                            out.push(i);
+                            heading = None;
+                        }
+                    }
+                    Some(Part::Model)
+                        if query.is_empty() || row.label.to_lowercase().contains(&query) =>
+                    {
+                        out.extend(heading.take());
+                        out.push(i);
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+        pub fn numbered(&self, query: &str) -> Vec<usize> {
+            if self.menu == Menu::Effort {
+                return vec![];
+            }
+            self.listed(query)
+                .into_iter()
+                .filter(|&i| self.rows[i].part == Some(Part::Model) && !self.rows[i].disabled)
+                .take(9)
+                .collect()
+        }
+        pub fn keeps_place(&self, next: &Spec) -> bool {
+            let harness = |spec: &Spec| {
+                spec.of(Part::Harness)
+                    .find(|(_, r)| r.checked)
+                    .map(|(_, r)| r.label.clone())
+            };
+            harness(self).is_some() && harness(self) == harness(next)
+        }
+        fn of(&self, part: Part) -> impl Iterator<Item = (usize, &Row)> {
+            self.rows
+                .iter()
+                .enumerate()
+                .filter(move |(_, r)| r.part == Some(part))
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct NativePanelGeometry {
+    pub bodies: Vec<(String, crate::layout::Rect)>,
+    pub clips: Vec<(String, crate::layout::Rect)>,
+    pub fades: Vec<(String, [f64; 2])>,
+}
+
+/// Portable popup token. Linux transient rows are GPUI-rendered by the app;
+/// the shell keeps identity/state slots so the cross-platform host contract
+/// can carry the palette and field menu as on macOS.
+#[derive(Debug, Default)]
+pub struct Popup {
+    open: bool,
+}
+impl Popup {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+    pub fn set_open(&mut self, open: bool) {
+        self.open = open;
+    }
+}
+
+pub struct Host {
+    pub window: NativeWindow,
+    pub gpui: NativeView,
+    pub viewer_rect: Rc<Cell<Option<crate::layout::Rect>>>,
+    pub viewer_split: Cell<u8>,
+    pub viewer_tiles: Rc<RefCell<Vec<crate::layout::Rect>>>,
+    pub viewer_corners: Cell<[bool; 2]>,
+    pub splitter_focus: bool,
+    pub keyboard_control_focus: Cell<bool>,
+    pub keyboard_navigated: Cell<bool>,
+    pub extension_toolbar_context: Cell<bool>,
+    pub canvas_focus: Cell<bool>,
+    pub viewer_crop: Rc<Cell<Option<[u32; 4]>>>,
+    pub studio_flying: Rc<Cell<bool>>,
+    pub tokens: Tokens,
+    pub palette: Rc<RefCell<Popup>>,
+    pub fields: Rc<RefCell<Popup>>,
+    pub contributed_choices: Vec<Choice>,
+    pub native_panels: Rc<RefCell<Vec<(String, crate::layout::Rect)>>>,
+    pub native_panel_clips: Rc<RefCell<Vec<(String, crate::layout::Rect)>>>,
+    pub native_panel_fades: Rc<RefCell<Vec<(String, [f64; 2])>>>,
+    pub native_style: Option<Rc<dyn Fn(&Tokens)>>,
+    pub native_pending: Option<Rc<dyn Fn() -> bool>>,
+    pub native_present: Option<Rc<dyn Fn(f64, f64) -> bool>>,
+    pub native_accessibility: Vec<NativeView>,
+    pub restored_project: Option<(String, bool)>,
+    pub restored_front: bool,
+    pub restored_pages: Vec<String>,
+    pub restored_name: Option<String>,
+    layer: ViewerLayer,
+    frame: Cell<[f64; 4]>,
+    fullscreen: Cell<bool>,
+    window_id: Cell<u64>,
+    tab_index: Cell<usize>,
+    tab_leader: Cell<Option<u64>>,
+    pages: RefCell<(Vec<(String, String)>, Option<usize>)>,
+    document: RefCell<(String, String)>,
+    sender: async_channel::Sender<Command>,
+    menu_state: RefCell<Option<MenuState>>,
+    resolver: RefCell<Resolver>,
+    releases: Rc<RefCell<HashMap<u16, Command>>>,
+    staged_native_panels: RefCell<Option<NativePanelGeometry>>,
+    export_activity: Cell<Option<ExportActivity>>,
+    agent_status: RefCell<AgentStatus>,
+    agent_effect_frames: Rc<Cell<u64>>,
+    agent_undo: RefCell<Option<(Option<u64>, u64)>>,
+    task_status: RefCell<Option<TaskStatus>>,
+    receiving_drops: Cell<usize>,
+    extension_toolbar: RefCell<Vec<ExtensionToolbarItem>>,
+    extension_toolbar_mods: RefCell<Vec<ExtensionToolbarMod>>,
+    extension_add_items: RefCell<Vec<ExtensionAddMenuItem>>,
+    panel_document_revision: Cell<u64>,
+    flowchart_open: Cell<bool>,
+    chooser: RefCell<Option<agent_chooser::Spec>>,
+    menu_open: Cell<bool>,
+}
+
+impl Host {
+    pub fn install(
+        _window: &Window,
+        tokens: Tokens,
+    ) -> (Rc<RefCell<Self>>, async_channel::Receiver<Command>) {
+        let (sender, receiver) = async_channel::unbounded();
+        let layer = ViewerLayer::new();
+        let mut gpui = NativeView::default();
+        gpui.set_layer(layer.clone());
+        let host = Self {
+            window: NativeWindow::new("editor"),
+            gpui,
+            viewer_rect: Default::default(),
+            viewer_split: Cell::new(1),
+            viewer_tiles: Default::default(),
+            viewer_corners: Cell::new([true, true]),
+            splitter_focus: false,
+            keyboard_control_focus: Default::default(),
+            keyboard_navigated: Default::default(),
+            extension_toolbar_context: Default::default(),
+            canvas_focus: Cell::new(true),
+            viewer_crop: Default::default(),
+            studio_flying: Default::default(),
+            tokens,
+            palette: Default::default(),
+            fields: Default::default(),
+            contributed_choices: vec![],
+            native_panels: Default::default(),
+            native_panel_clips: Default::default(),
+            native_panel_fades: Default::default(),
+            native_style: None,
+            native_pending: None,
+            native_present: None,
+            native_accessibility: vec![],
+            restored_project: None,
+            restored_front: false,
+            restored_pages: vec![],
+            restored_name: None,
+            layer,
+            frame: Cell::new([0., 0., 1440., 900.]),
+            fullscreen: Cell::new(false),
+            window_id: Cell::new(0),
+            tab_index: Cell::new(0),
+            tab_leader: Cell::new(None),
+            pages: RefCell::new((vec![], None)),
+            document: RefCell::new(("Untitled".into(), String::new())),
+            sender,
+            menu_state: RefCell::new(None),
+            resolver: RefCell::new(Resolver::default()),
+            releases: Default::default(),
+            staged_native_panels: RefCell::new(None),
+            export_activity: Cell::new(None),
+            agent_status: RefCell::new(AgentStatus::default()),
+            agent_effect_frames: Rc::new(Cell::new(0)),
+            agent_undo: RefCell::new(None),
+            task_status: RefCell::new(None),
+            receiving_drops: Cell::new(0),
+            extension_toolbar: RefCell::new(vec![]),
+            extension_toolbar_mods: RefCell::new(vec![]),
+            extension_add_items: RefCell::new(vec![]),
+            panel_document_revision: Cell::new(0),
+            flowchart_open: Cell::new(false),
+            chooser: RefCell::new(None),
+            menu_open: Cell::new(false),
+        };
+        (Rc::new(RefCell::new(host)), receiver)
+    }
+
+    pub fn smoke_validate(&self) {}
+    pub fn focus_canvas(&mut self) {
+        self.canvas_focus.set(true);
+    }
+    pub fn focus_toolbar(&self, _reverse: bool) -> bool {
+        false
+    }
+    pub fn set_home_title(&self) {}
+    pub fn shown_project_name(&self) -> Option<String> {
+        let title = self.document.borrow().0.clone();
+        (!title.is_empty()).then_some(title)
+    }
+    pub fn set_attention(&self, _on: bool) {}
+    pub fn tab_shown(&self) -> bool {
+        true
+    }
+    pub fn set_document_metadata(
+        &self,
+        title: &str,
+        subtitle: &str,
+        _edited: bool,
+        _path: Option<&Path>,
+    ) {
+        *self.document.borrow_mut() = (title.into(), subtitle.into());
+        self.window.set_title(title);
+    }
+    pub fn sync_tabs(&self) {}
+    pub fn set_pages(&self, pages: Vec<(String, String)>, shown: Option<usize>) {
+        *self.pages.borrow_mut() = (pages, shown);
+    }
+    pub fn shown_page(&self) -> Option<String> {
+        let pages = self.pages.borrow();
+        pages
+            .1
+            .and_then(|i| pages.0.get(i))
+            .map(|page| page.0.clone())
+    }
+    pub fn set_home(&self, _home: bool) {}
+    pub fn sidebar_width(&self) -> f32 {
+        0.
+    }
+    pub fn review_resize(&self, _dw: f64, _dh: f64) {}
+    pub fn review_popup(&self, _action: &str, _value: &str) {}
+    pub fn review_tab(&self, _action: &str, _index: usize) {}
+    pub fn view_tree(&self) -> String {
+        String::new()
+    }
+    pub fn document_title(&self) -> (String, String) {
+        self.document.borrow().clone()
+    }
+    pub fn update_tokens(&mut self, tokens: Tokens) {
+        if let Some(style) = &self.native_style {
+            style(&tokens);
+        }
+        self.tokens = tokens;
+    }
+    pub fn replayed(&mut self, _token: u64) {}
+    pub fn flush_typing(_host: &Rc<RefCell<Self>>) {}
+    pub(crate) fn shell_owns_history(&self) -> bool {
+        false
+    }
+    pub fn resolve(&mut self, token: u64, handled: bool) {
+        if handled {
+            self.replayed(token);
+        }
+    }
+    pub fn viewer_transform(&mut self, dimensions: [f64; 2], zoom: Option<f64>, pan: [f64; 2]) {
+        let _ = (dimensions, zoom, pan);
+    }
+    pub fn defer_viewer_raster(&mut self, _active: bool) {}
+    pub fn place_cached_viewer(&mut self) -> bool {
+        false
+    }
+    pub fn stage_viewer_raster<L>(&mut self, _layer: L) -> bool {
+        false
+    }
+    pub fn reveal_viewer_raster(&mut self) {}
+    pub fn viewer_zoom_limit(&self, dimensions: [f64; 2]) -> f64 {
+        zoom_limit(dimensions, 2.)
+    }
+    pub fn add_bindings(&mut self, bindings: impl IntoIterator<Item = crate::keyboard::Binding>) {
+        let _ = bindings.into_iter().count();
+    }
+    pub fn set_keymap(&mut self, table: Vec<crate::keyboard::Binding>) {
+        *self.resolver.borrow_mut() = Resolver::with(table);
+    }
+    pub fn record_next_key(&mut self, _on: bool) {}
+    pub fn set_contributed_bindings(
+        &mut self,
+        owner: &str,
+        bindings: impl IntoIterator<Item = crate::keyboard::Binding>,
+    ) {
+        let owned: Vec<_> = bindings.into_iter().collect();
+        if owned.is_empty() && owner.is_empty() {
+            return;
+        }
+        // Linux menus are portable GPUI menus; extension bindings are retained
+        // by the app and re-published through `set_keymap`.
+        let _ = (owner, owned);
+    }
+    pub fn viewer_layer(&self) -> ViewerLayer {
+        self.layer.clone()
+    }
+    pub fn viewer_view(&self) -> NativeView {
+        self.gpui.clone()
+    }
+    pub fn native_container(&self) -> NativeView {
+        self.gpui.clone()
+    }
+    pub fn replace_viewer_layer<L>(&mut self, _layer: L) {}
+    pub fn set_viewer_label(&self, _label: &str) {}
+    pub fn pointer(&self) -> (f32, f32) {
+        (0., 0.)
+    }
+    pub fn toolbar_inset(&self) -> f32 {
+        self.tokens.metrics.toolbar
+    }
+    pub fn sync_native_panels(&mut self) -> bool {
+        if let Some(geometry) = self.staged_native_panels.borrow().clone() {
+            *self.native_panels.borrow_mut() = geometry.bodies;
+            *self.native_panel_clips.borrow_mut() = geometry.clips;
+            *self.native_panel_fades.borrow_mut() = geometry.fades;
+            return true;
+        }
+        false
+    }
+    pub fn frame(&self) -> [f64; 4] {
+        self.frame.get()
+    }
+    pub fn persist_other_tabs(&self) {}
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen.get()
+    }
+    pub fn is_key(&self) -> bool {
+        self.window.isKeyWindow()
+    }
+    pub fn set_window_id(&self, id: u64) {
+        self.window_id.set(id);
+    }
+    pub fn page_ids(&self) -> Vec<String> {
+        self.pages
+            .borrow()
+            .0
+            .iter()
+            .map(|page| page.0.clone())
+            .collect()
+    }
+    pub fn tab_index(&self) -> usize {
+        self.tab_index.get()
+    }
+    pub fn tab_leader(&self) -> Option<u64> {
+        self.tab_leader.get()
+    }
+    pub fn apply_frame(&self, frame: [f64; 4], fullscreen: bool) {
+        self.frame.set(frame);
+        self.fullscreen.set(fullscreen);
+    }
+    pub fn cascade_from(&self, frame: [f64; 4]) {
+        self.frame.set(frame);
+    }
+    pub fn join_tabs(&self, leader: u64) {
+        self.tab_leader.set(Some(leader));
+    }
+    pub fn tab_info(&self) -> (usize, bool) {
+        (self.tab_index.get(), true)
+    }
+    pub fn publish_menu_state(&self, state: &MenuState) {
+        *self.menu_state.borrow_mut() = Some(state.clone());
+    }
+    pub fn select_shape(&self, _variant: &str) {}
+    pub fn select_timeline_tool(&self, _tool: &str) {}
+    pub fn review_tool_menu(&self, _segment: isize) {}
+    pub fn select_tool(&self, _command: &str) {}
+    pub fn open_palette(&mut self, state: &MenuState) {
+        self.publish_menu_state(state);
+        self.menu_open.set(true);
+    }
+    pub fn context_menu(&self, items: &[MenuEntry], x: f32, y: f32) {
+        self.context_menu_with_completion(items, x, y, None);
+    }
+    pub fn context_menu_with_completion(
+        &self,
+        _items: &[MenuEntry],
+        _x: f32,
+        _y: f32,
+        completion: Option<String>,
+    ) {
+        if let Some(command) = completion {
+            self.send_command(&command, vec![]);
+        }
+    }
+    pub fn prompt_workspace_name(&self, _workspace: &str) {}
+    pub fn edit_workspace_definition(&self, _json: &str) {}
+    pub fn on_release(&self, token: u64, name: &str, args: Vec<Value>) -> bool {
+        let _ = self.sender.try_send(Command {
+            name: name.into(),
+            args,
+            token: Some(token),
+        });
+        true
+    }
+    pub fn send_command(&self, name: &str, args: Vec<Value>) {
+        let _ = self.sender.try_send(Command {
+            name: name.into(),
+            args,
+            token: None,
+        });
+    }
+    pub fn dismiss_transients(&self) {
+        self.menu_open.set(false);
+        self.flowchart_open.set(false);
+        *self.chooser.borrow_mut() = None;
+    }
+    pub fn popup(&mut self, _field: bool) {
+        self.menu_open.set(true);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_menu<W>(
+        &mut self,
+        _owner: Option<W>,
+        choices: Vec<Choice>,
+        _anchor: Option<crate::layout::Rect>,
+        _other_triggers: Vec<crate::layout::Rect>,
+        _page: Option<usize>,
+        _dismiss: Option<String>,
+        _placeholder: &str,
+        _composer: Option<(ComposerPicker, bool)>,
+    ) {
+        self.contributed_choices = choices;
+        self.menu_open.set(true);
+    }
+    pub fn update_menu(
+        &mut self,
+        choices: Vec<Choice>,
+        _search: Option<bool>,
+        _dismiss: Option<String>,
+    ) -> bool {
+        if !self.menu_open.get() {
+            return false;
+        }
+        self.contributed_choices = choices;
+        true
+    }
+    pub fn open_add_menu(&mut self, choices: Vec<Choice>, anchor: Option<crate::layout::Rect>) {
+        self.open_menu::<NativeWindow>(None, choices, anchor, vec![], None, None, "Search", None);
+    }
+    pub fn set_model_picker_profile(&mut self, _profile: &Path) {}
+    pub fn system(&self, _name: &str) -> bool {
+        false
+    }
+
+    pub fn composition_canvas_focused(&self) -> bool {
+        self.canvas_focus.get()
+    }
+    pub fn close_flowchart(&mut self) {
+        self.flowchart_open.set(false);
+    }
+    pub fn flowchart_open(&self) -> bool {
+        self.flowchart_open.get()
+    }
+    pub fn toggle_flowchart(&mut self, _rows: Vec<FlowchartRow>, _document: u64) -> bool {
+        self.flowchart_open.set(!self.flowchart_open.get());
+        true
+    }
+    pub fn set_export_progress(&mut self, activity: Option<ExportActivity>) {
+        self.export_activity.set(activity);
+    }
+    pub fn set_agent_launcher(&mut self, _snapshot: crate::agent_launcher::Snapshot) {}
+    pub fn set_agent_button_context(&self, _has_project: bool, _panel_visible: bool) {}
+    pub fn set_extension_toolbar(&mut self, items: &[ExtensionToolbarItem]) {
+        *self.extension_toolbar.borrow_mut() = items.to_vec();
+    }
+    pub fn set_extension_toolbar_mods(&mut self, mods: &[ExtensionToolbarMod]) {
+        *self.extension_toolbar_mods.borrow_mut() = mods.to_vec();
+    }
+    pub fn set_extension_add_items(&mut self, entries: &[ExtensionAddMenuItem]) {
+        *self.extension_add_items.borrow_mut() = entries.to_vec();
+    }
+    pub fn set_panel_document_revision(&mut self, revision: u64) {
+        self.panel_document_revision.set(revision);
+    }
+    pub fn agent_effect_frames(&self) -> u64 {
+        self.agent_effect_frames.get()
+    }
+    pub fn set_agent_status(&mut self, status: AgentStatus) {
+        *self.agent_status.borrow_mut() = status;
+        self.agent_effect_frames
+            .set(self.agent_effect_frames.get() + 1);
+    }
+    pub fn begin_agent_undo(&mut self, document: Option<u64>) -> Option<u64> {
+        let version = self.agent_effect_frames.get() + 1;
+        self.agent_effect_frames.set(version);
+        *self.agent_undo.borrow_mut() = Some((document, version));
+        Some(version)
+    }
+    pub fn agent_undo_pending(&self, document: Option<u64>, version: u64) -> bool {
+        *self.agent_undo.borrow() == Some((document, version))
+    }
+    pub fn finish_agent_undo(
+        &mut self,
+        document: Option<u64>,
+        version: u64,
+        title: &'static str,
+        retry: bool,
+    ) -> bool {
+        if !self.agent_undo_pending(document, version) {
+            return false;
+        }
+        *self.agent_undo.borrow_mut() = None;
+        let mut status = self.agent_status.borrow_mut();
+        status.undo_feedback = Some(title);
+        status.undo_available = retry;
+        true
+    }
+    pub fn set_task(&mut self, status: Option<TaskStatus>) {
+        *self.task_status.borrow_mut() = status;
+    }
+    pub fn set_receiving_drops(&mut self, pending: usize) {
+        self.receiving_drops.set(pending);
+    }
+    pub fn update_chooser(&mut self, spec: agent_chooser::Spec, _dismiss: Option<String>) -> bool {
+        if self.chooser.borrow().is_none() {
+            return false;
+        }
+        *self.chooser.borrow_mut() = Some(spec);
+        true
+    }
+    pub(crate) fn stage_native_panels(&self, geometry: &NativePanelGeometry) {
+        *self.staged_native_panels.borrow_mut() = Some(geometry.clone());
+    }
+}
+
+pub fn native_color(rgb: u32) -> u32 {
+    rgb
+}
+pub fn settings() -> Accessibility {
+    Accessibility::default()
+}
+pub fn zoom_limit(dimensions: [f64; 2], backing: f64) -> f64 {
+    8192. / dimensions[0].max(dimensions[1]).max(1.) / backing.max(1.)
+}
+pub fn window_backdrop(_window: &Window, _tokens: &Tokens) {}
+pub fn resize_from_top(_window: &Window, _height: f32, _tallest: f32, _cx: &mut App) {}
+pub fn popover_frame(_window: &Window, _tokens: &Tokens) {}
+pub fn editor_frame() -> Option<[f64; 4]> {
+    None
+}
+pub fn install_menus() {}
+pub fn install_identity() {}
+pub fn install_accent() -> bool {
+    false
+}
+pub fn system_accent(_scheme: Scheme) -> Option<u32> {
+    None
+}
+pub fn history_titles(_undo: Option<&str>, _redo: Option<&str>) {}
+pub fn composer_passes<R>(_responder: &R, _name: &str) -> bool {
+    false
+}
+pub fn flush_typing() {}
+pub fn send_menu_command(_name: &str) {}
+pub fn check_view3d(_on: &dyn Fn(&str, &str) -> bool) {}
+pub fn editor_window_tabbing<W>(_window: &W) {}
+pub fn apply_tabs_mode(tabs: bool) {
+    crate::set_tabs_mode(tabs)
+}
+pub fn merge_all_windows<W>(_into: Option<&W>) {}
+pub fn show_in_tab_group<W>(_window: &W) {}
+pub fn request_close<W>(_window: &W) {}
+pub fn front_window_id() -> Option<u64> {
+    None
+}
+pub fn live_window_ids() -> Vec<u64> {
+    vec![]
+}
+pub fn window_shown<W>(_window: &W) -> bool {
+    true
+}
+pub fn set_restore_arranging(_arranging: bool) {}
+pub fn restore_arranging() -> bool {
+    false
+}
+pub fn set_front_restoring(_id: Option<u64>) {}
+pub fn front_restoring() -> Option<u64> {
+    None
+}
+pub fn restore_tab_index<W>(_window: &W, _index: usize) {}
+pub(crate) fn join_restored_tab(_leader: u64, _member: u64) {}
+pub fn bring_session_window(_id: u64) {}
+pub fn bring_forward<W>(_window: &W) {}
+pub fn quit_blocker_window() -> Option<(NativeWindow, NativeWindow)> {
+    None
+}
+pub fn set_extension_menus(_sections: &[ExtensionMenuSection]) {}
+pub fn set_quit_hook(_hook: impl Fn() + 'static) {}
+pub fn accent_color() -> u32 {
+    0x0a84ff
+}
+pub fn agent_menu_windows<W>(_window: &W) -> Vec<usize> {
+    vec![]
+}
+pub fn project_menu_entries(current: &str, recent: &[(String, String)]) -> Vec<MenuEntry> {
+    let mut entries = vec![MenuEntry::item("Close Project", "closeProject")];
+    entries.extend(recent.iter().take(PROJECT_MENU_RECENT).map(|(id, name)| {
+        MenuEntry::item(
+            if id == current {
+                format!("✓ {name}")
+            } else {
+                name.clone()
+            },
+            format!("openProject:{id}"),
+        )
+    }));
+    entries
+}
+
+#[doc(hidden)]
+pub fn capture_agent_picker(
+    _tokens: &Tokens,
+    _input: &Value,
+    _owner: crate::layout::Rect,
+    _anchor: crate::layout::Rect,
+    _query: &str,
+) -> Option<(Vec<u8>, crate::layout::Rect, Vec<String>)> {
+    None
+}
+pub fn opens_in_place(command: &str) -> bool {
+    matches!(command, "openProject" | "newProject")
+}
+pub fn document_subtitle(edited: bool, saving: bool) -> &'static str {
+    if saving {
+        "Saving…"
+    } else if edited {
+        "Edited"
+    } else {
+        ""
+    }
+}
+pub fn check_palette_typing() {}
+pub fn viewer_preference(_key: &str, default: bool) -> bool {
+    default
+}
+pub fn set_viewer_preference(_key: &str, _value: bool) {}
+
+/// Viewer-slot compositing hooks. Linux draws the viewer through GPUI, so
+/// clipping, rounding and visibility are scene operations rather than native
+/// layer mutations.
+pub mod viewer_slot {
+    pub fn clip<V, L>(_view: &V, _layer: &L, _ground: u32) {}
+    pub fn round<V>(_view: &V, _corners: [f64; 2]) {}
+    pub fn show<V, L>(_view: &V, _layer: &L, _shown: bool) {}
+}
+
+/// The viewer rectangle and crop window, in the array form used by Linux's
+/// portable renderer: `[x, y, width, height]`.
+pub fn viewer_window(
+    slot: [f64; 2],
+    canvas: [f64; 2],
+    _scale: f64,
+    pan: [f64; 2],
+) -> ([f64; 4], Option<[u32; 4]>) {
+    let x = (slot[0] - canvas[0]) / 2. + pan[0];
+    let y = (slot[1] - canvas[1]) / 2. + pan[1];
+    let visible = canvas[0] <= slot[0] && canvas[1] <= slot[1];
+    (
+        [x, y, canvas[0], canvas[1]],
+        (!visible).then(|| {
+            let left = (-x).max(0.) as u32;
+            let top = (-y).max(0.) as u32;
+            let width = (canvas[0] as u32).saturating_sub(left).max(1);
+            let height = (canvas[1] as u32).saturating_sub(top).max(1);
+            [left, top, width, height]
+        }),
+    )
+}

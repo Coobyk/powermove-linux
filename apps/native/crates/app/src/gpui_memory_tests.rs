@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 use gpui::{
     BackdropFilter, Bounds, ContentMask, DevicePixels, ScaledFilter, ScaledPixels, Scene, point,
     size,

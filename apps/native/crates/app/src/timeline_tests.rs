@@ -5257,6 +5257,7 @@ fn g3_ruler_click_seeks_without_horizontal_scroll(cx: &mut TestAppContext) {
 /// focus(false) supplied by HeadlessAppContext. No native profile or window.
 #[::core::prelude::v1::test]
 #[ignore = "writes headless G3 review crops"]
+#[cfg(target_os = "macos")]
 fn g3_capture_trim_review() {
     use gpui::{HeadlessAppContext, size};
     use std::sync::Arc;
@@ -5533,6 +5534,7 @@ fn g3_speed_keeps_automatically_packed_track_and_ripples_only_its_suffix(cx: &mu
 
 #[::core::prelude::v1::test]
 #[ignore = "writes headless G6 review crops"]
+#[cfg(target_os = "macos")]
 fn g6_capture_split_review() {
     objc2::rc::autoreleasepool(|_| assert!(gpui_macos::split_cursor_is_custom(), "AppKit must construct the scissors cursor"));
     use gpui::{HeadlessAppContext, size};

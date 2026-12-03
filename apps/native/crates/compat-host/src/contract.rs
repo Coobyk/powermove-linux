@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -157,14 +157,14 @@ pub trait DomPanelHost {
     fn apply(&mut self, generation: Generation, panel: PanelId, batch: Value) -> Result<()>;
     fn focus(&mut self, panel: PanelId, node: Option<u64>) -> Result<()>;
 }
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Clone, Debug)]
 pub(crate) struct Panel {
     #[cfg(target_os = "macos")]
     pub spec: PanelSpec,
     pub slot: Option<PanelSlot>,
 }
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Default)]
 pub(crate) struct Panels {
     pub items: BTreeMap<PanelId, Panel>,
@@ -175,7 +175,7 @@ pub(crate) struct Panels {
     /// Background fill excludes transparent overlays such as the viewer stage.
     pub fill_regions: Option<Vec<Rect>>,
 }
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 impl Panels {
     pub fn set_regions_with_transparent_overlays(
         &mut self,

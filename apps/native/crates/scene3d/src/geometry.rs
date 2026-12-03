@@ -114,7 +114,11 @@ fn dominant_token_prefix(names: &[&str]) -> Option<String> {
         .map(|(prefix, _)| prefix.to_owned())
 }
 
-fn strip_prefix_tokens<'a>(name: &'a str, primary: Option<&str>, secondary: Option<&str>) -> &'a str {
+fn strip_prefix_tokens<'a>(
+    name: &'a str,
+    primary: Option<&str>,
+    secondary: Option<&str>,
+) -> &'a str {
     for prefix in [primary, secondary].into_iter().flatten() {
         if let Some(rest) = name.strip_prefix(prefix) {
             let trimmed = rest.trim_start_matches(['_', '-', '.', '/', ':', ' ']);
@@ -150,7 +154,10 @@ pub fn clean_part_names(parts: &mut [ModelPart]) {
             if candidate.len() < 4 {
                 break;
             }
-            let matches = raw_names.iter().filter(|n| n.starts_with(candidate)).count();
+            let matches = raw_names
+                .iter()
+                .filter(|n| n.starts_with(candidate))
+                .count();
             if matches > primary_matches {
                 return Some(candidate.to_owned());
             }
@@ -658,9 +665,15 @@ fn model_part(
     let mut bounds: Option<Bounds> = None;
     while let Some(node) = stack.pop() {
         stack.extend(model.objects[node].children.iter().copied());
-        let gltf::ObjectKind::Drawable(d) = &model.objects[node].kind else { continue };
-        let Some((min, max)) = pose::local_box(model, node, d, &sample, &worlds) else { continue };
-        let Ok(next) = transform(Bounds { min, max }, worlds[node]) else { continue };
+        let gltf::ObjectKind::Drawable(d) = &model.objects[node].kind else {
+            continue;
+        };
+        let Some((min, max)) = pose::local_box(model, node, d, &sample, &worlds) else {
+            continue;
+        };
+        let Ok(next) = transform(Bounds { min, max }, worlds[node]) else {
+            continue;
+        };
         bounds = Some(bounds.map_or(next, |prior| Bounds {
             min: std::array::from_fn(|i| prior.min[i].min(next.min[i])),
             max: std::array::from_fn(|i| prior.max[i].max(next.max[i])),
@@ -1210,6 +1223,9 @@ mod part_tests {
             vec!["AL80", "BLU", "GLSMi #1", "GLSMi #2", "GLSMi #3", "lamp_mt"]
         );
         // Original raw glTF names stay intact for search aliases & tooltips.
-        assert_eq!(parts[2].raw_name, "flow100_obj_JoyConL_00__Mt_JoyconL_GLSMi");
+        assert_eq!(
+            parts[2].raw_name,
+            "flow100_obj_JoyConL_00__Mt_JoyconL_GLSMi"
+        );
     }
 }

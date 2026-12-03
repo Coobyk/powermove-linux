@@ -4,7 +4,7 @@
 //! drifted library refuses with a reason instead of faulting in native code.
 use libloading::{Library, Symbol};
 use std::{
-    ffi::{CStr, CString, c_char, c_int, c_void},
+    ffi::{CStr, CString, OsStr, c_char, c_int, c_void},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -168,8 +168,98 @@ fn base(version: &str) -> &str {
         .unwrap_or(0);
     version[..end].trim_end_matches('.')
 }
+/// The runtime library's file name on this platform.
+pub fn library_name() -> &'static str {
+    #[cfg(target_os = "macos")]
+    return "libtranscribe.dylib";
+    #[cfg(target_os = "windows")]
+    return "transcribe.dll";
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    "libtranscribe.so"
+}
+fn complete(dir: &Path) -> bool {
+    dir.join("contract.json").is_file() && dir.join(library_name()).is_file()
+}
+fn push(out: &mut Vec<PathBuf>, dir: PathBuf) {
+    for dir in [dir.clone(), dir.join("transcribe")] {
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+}
+/// Runtime folders to try, most local first. On macOS this includes the app
+/// bundle's `Contents/Frameworks` (and the existing `Contents/Resources`
+/// layout); on Linux it includes the executable's lib layout, entries of
+/// `LD_LIBRARY_PATH`, the user's XDG data folder and system lib folders.
+pub fn candidate_dirs_from(
+    executable: Option<&Path>,
+    home: Option<&Path>,
+    ld_library_path: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut out = vec![];
+    if let Some(exe) = executable
+        && let Some(bin) = exe.parent()
+    {
+        #[cfg(target_os = "macos")]
+        if let Some(contents) = bin.parent() {
+            push(&mut out, contents.join("Frameworks"));
+            push(&mut out, contents.join("Resources").join("transcribe"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            push(&mut out, bin.to_path_buf());
+            if let Some(prefix) = bin.parent() {
+                push(&mut out, prefix.join("lib"));
+                push(&mut out, prefix.join("lib/powermove"));
+                push(&mut out, prefix.join("share/powermove"));
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(paths) = ld_library_path {
+            for dir in std::env::split_paths(paths) {
+                push(&mut out, dir);
+            }
+        }
+        if let Some(home) = home {
+            push(&mut out, home.join(".local/share/powermove"));
+        }
+        for dir in [
+            "/usr/local/lib/powermove",
+            "/usr/lib/powermove",
+            "/opt/powermove/lib",
+        ] {
+            push(&mut out, PathBuf::from(dir));
+        }
+    }
+    out
+}
+/// [`candidate_dirs_from`] for this process and user.
+pub fn candidate_dirs() -> Vec<PathBuf> {
+    candidate_dirs_from(
+        std::env::current_exe().ok().as_deref(),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        std::env::var_os("LD_LIBRARY_PATH").as_deref(),
+    )
+}
 impl Runtime {
-    /// Load `dir/libtranscribe.dylib` after checking `dir/contract.json`
+    /// Load the first complete discovered runtime folder.
+    pub fn load_discovered() -> Result<Self> {
+        let mut incomplete = false;
+        for dir in candidate_dirs() {
+            if complete(&dir) {
+                return Self::load(&dir);
+            }
+            incomplete |= dir.join("contract.json").exists() || dir.join(library_name()).exists();
+        }
+        Err(Error::Runtime(if incomplete {
+            "The transcription runtime is incomplete. Reinstall Powermove.".into()
+        } else {
+            "The transcription runtime is missing. Reinstall Powermove.".into()
+        }))
+    }
+    /// Load `dir`'s platform runtime library after checking `dir/contract.json`
     /// (main's `verifyRuntime`) and initialise its backends from `dir`.
     pub fn load(dir: &Path) -> Result<Self> {
         let contract: serde_json::Value = std::fs::read(dir.join("contract.json"))
@@ -195,7 +285,7 @@ impl Runtime {
         }
         // SAFETY: loading the library runs its initialisers; it is the pinned
         // build whose contract was checked above.
-        let lib = unsafe { Library::new(dir.join("libtranscribe.dylib")) }
+        let lib = unsafe { Library::new(dir.join(library_name())) }
             .map_err(|e| reinstall(format!("its library didn’t load ({e})")))?;
         let runtime = Self {
             lib,
@@ -490,6 +580,33 @@ mod tests {
         assert_eq!(base("0.3.1.post2"), "0.3.1");
         assert_eq!(base("0.3.1-beta"), "0.3.1");
         assert_eq!(base(" 0.3.1 "), "0.3.1");
+    }
+    #[test]
+    fn platform_library_name_and_candidates_cover_their_platform_roots() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(library_name(), "libtranscribe.dylib");
+        #[cfg(target_os = "linux")]
+        assert_eq!(library_name(), "libtranscribe.so");
+        let home = Path::new("/home/tester");
+        let ld = OsStr::new("/opt/custom/lib:/lib/transcribe-cpp");
+        let dirs = candidate_dirs_from(
+            Some(Path::new("/opt/powermove/bin/powermove")),
+            Some(home),
+            Some(ld),
+        );
+        #[cfg(target_os = "linux")]
+        for expected in [
+            "/opt/powermove/bin",
+            "/opt/powermove/lib",
+            "/opt/custom/lib",
+            "/home/tester/.local/share/powermove",
+            "/usr/lib/powermove",
+        ] {
+            assert!(
+                dirs.iter().any(|d| d == Path::new(expected)),
+                "{expected}: {dirs:?}"
+            );
+        }
     }
     #[test]
     fn a_missing_or_drifted_runtime_refuses_with_a_reason() {

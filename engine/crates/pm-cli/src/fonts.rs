@@ -16,7 +16,7 @@ pub const DEFAULT_UI_SCALE: f32 = 2.0;
 /// thread, or a platform without one); text and captions then stay
 /// unsupported.
 pub fn install(renderer: &mut pm_render::Renderer, ui_scale: f32) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let Some(registry) = pm_text::registry::CoreTextRegistry::try_new() else {
             return false;
@@ -31,7 +31,7 @@ pub fn install(renderer: &mut pm_render::Renderer, ui_scale: f32) -> bool {
         ))));
         true
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (renderer, ui_scale);
         false

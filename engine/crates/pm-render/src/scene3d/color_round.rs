@@ -200,7 +200,7 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
         .expect("3D output conversion");
         let program = pm_gpu::glsl::compile(vertex, &fragment).expect("3D GLSL translation");
         let stage = |module, info, stage, label| {
-            if pm_gpu::msl::supported(&gpu.device) {
+            if crate::glsl::passthrough_msl(&gpu.device) {
                 let m = pm_gpu::msl::module(
                     &gpu.device,
                     label,

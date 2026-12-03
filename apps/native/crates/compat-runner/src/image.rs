@@ -153,6 +153,85 @@ impl Encoded {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn run_encoder(args: &[String], input: &[u8]) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(&args[0])
+        .args(&args[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input).ok());
+    let mut output = Vec::new();
+    let read = child.stdout.take()?.read_to_end(&mut output);
+    let _ = writer.join();
+    (read.is_ok() && child.wait().ok()?.success()).then_some(output)
+}
+#[cfg(target_os = "linux")]
+fn temp_input(bytes: &[u8]) -> Option<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new().ok()?;
+    file.write_all(bytes).ok()?;
+    Some(file)
+}
+#[cfg(target_os = "linux")]
+fn ffprobe_size(path: &std::path::Path) -> Option<(u64, u64)> {
+    let output = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let stream = json["streams"].as_array()?.first()?;
+    let width = stream["width"].as_u64()?;
+    let height = stream["height"].as_u64()?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+/// FFmpeg is the portable Linux codec backend. It covers the same common web
+/// raster families (PNG/JPEG/GIF/WebP/BMP/TIFF/AVIF/HEIC when FFmpeg carries
+/// those decoders); unsupported or corrupt input fails explicitly.
+#[cfg(target_os = "linux")]
+fn ffmpeg_decode_raster(bytes: &[u8]) -> Option<ImageData> {
+    let input = temp_input(bytes)?;
+    let (width, height) = ffprobe_size(input.path())?;
+    rgba_bytes(width, height).ok()?;
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(input.path())
+        .args([
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "pipe:1",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    ImageData::from_rgba(width as u32, height as u32, output.stdout).ok()
+}
+
 /// A snapshot's JPEG at `quality` (main's snapshot uses 0.74), through ImageIO.
 #[cfg(target_os = "macos")]
 pub(crate) fn jpeg(pixels: &ImageData, quality: f64) -> Result<Vec<u8>> {
@@ -208,9 +287,52 @@ pub(crate) fn jpeg(pixels: &ImageData, quality: f64) -> Result<Vec<u8>> {
     let data: &CFData = &data;
     Ok(data.to_vec())
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(crate) fn jpeg(pixels: &ImageData, quality: f64) -> Result<Vec<u8>> {
+    let failed = || Error::Host("The snapshot could not be encoded".into());
+    let (width, height) = (pixels.width(), pixels.height());
+    let mut rgb = pixels.bytes().to_vec();
+    for px in rgb.chunks_exact_mut(4) {
+        let a = u32::from(px[3]);
+        for c in &mut px[..3] {
+            *c = ((u32::from(*c) * a + 127) / 255) as u8;
+        }
+        px[3] = 255;
+    }
+    let q = (31. - quality.clamp(0., 1.) * 29.).round().clamp(2., 31.) as u32;
+    let args = [
+        "ffmpeg".into(),
+        "-v".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgba".into(),
+        "-s".into(),
+        format!("{width}x{height}"),
+        "-i".into(),
+        "pipe:0".into(),
+        "-frames:v".into(),
+        "1".into(),
+        "-f".into(),
+        "image2pipe".into(),
+        "-vcodec".into(),
+        "mjpeg".into(),
+        "-q:v".into(),
+        q.to_string(),
+        "pipe:1".into(),
+    ];
+    let encoded = run_encoder(&args, &rgb)
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or_else(failed)?;
+    Ok(encoded)
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn jpeg(_: &ImageData, _: f64) -> Result<Vec<u8>> {
-    Err(Error::Host("JPEG snapshots need ImageIO".into()))
+    Err(Error::Host(
+        "JPEG snapshots are unsupported on this platform".into(),
+    ))
 }
 
 fn sniff(bytes: &[u8]) -> Option<&'static str> {
@@ -303,7 +425,12 @@ fn raster_size(bytes: &[u8]) -> Option<(u64, u64)> {
         (w, h)
     })
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn raster_size(bytes: &[u8]) -> Option<(u64, u64)> {
+    let input = temp_input(bytes)?;
+    ffprobe_size(input.path())
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn raster_size(_: &[u8]) -> Option<(u64, u64)> {
     None
 }
@@ -382,7 +509,14 @@ pub(crate) fn rgba_of(image: &objc2_core_graphics::CGImage) -> Option<ImageData>
     ImageData::from_rgba(width as u32, height as u32, pixels).ok()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn decode_raster(bytes: &[u8], expected_width: u64, expected_height: u64) -> Option<ImageData> {
+    let pixels = ffmpeg_decode_raster(bytes)?;
+    (u64::from(pixels.width()) <= expected_width.max(expected_height)
+        && u64::from(pixels.height()) <= expected_width.max(expected_height))
+    .then_some(pixels)
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn decode_raster(_: &[u8], _: u64, _: u64) -> Option<ImageData> {
     None
 }

@@ -846,7 +846,10 @@ pub mod native {
             let height = if text.is_empty() {
                 0.
             } else {
-                label.sizeThatFits(NSSize::new(width, f64::MAX)).height.ceil()
+                label
+                    .sizeThatFits(NSSize::new(width, f64::MAX))
+                    .height
+                    .ceil()
             };
             let shift = height - label.frame().size.height;
             if shift == 0. {
@@ -963,6 +966,191 @@ mod tests {
                     assert!(g.text_width() <= g.card_width() / 2.);
                 }
             }
+        }
+    }
+}
+
+/// Linux sheet model. The GPUI surfaces remain the source of truth; this
+/// stores the same ids/values synchronously so the dialog logic is shared
+/// instead of depending on AppKit controls.
+#[cfg(not(target_os = "macos"))]
+pub mod native {
+    use super::*;
+    use std::{collections::BTreeMap, sync::Arc};
+
+    pub type Retained<T> = Arc<T>;
+    #[derive(Clone, Debug, Default)]
+    pub struct NSWindow;
+    #[derive(Clone, Debug, Default)]
+    pub struct NSView;
+    #[derive(Clone, Debug, Default)]
+    pub struct NSTextField {
+        value: std::sync::Mutex<String>,
+    }
+    impl NSTextField {
+        pub fn stringValue(&self) -> String {
+            self.value.lock().unwrap().clone()
+        }
+        pub fn setStringValue(&self, value: &str) {
+            *self.value.lock().unwrap() = value.to_owned();
+        }
+    }
+    pub type NSTextView = NSTextField;
+    #[derive(Clone, Debug, Default)]
+    pub struct NSButton {
+        enabled: std::sync::Mutex<bool>,
+    }
+    impl NSButton {
+        pub fn setEnabled(&self, enabled: bool) {
+            *self.enabled.lock().unwrap() = enabled;
+        }
+    }
+    #[derive(Clone, Debug, Default)]
+    pub struct NSControl {
+        text: std::sync::Mutex<String>,
+        selected: std::sync::Mutex<usize>,
+        enabled: std::sync::Mutex<bool>,
+    }
+    impl NSControl {
+        pub fn popup(selected: usize) -> Self {
+            let control = Self::default();
+            control.select(selected);
+            control
+        }
+        pub fn set_enabled(&self, enabled: bool) {
+            *self.enabled.lock().unwrap() = enabled;
+        }
+        pub fn select(&self, index: usize) {
+            *self.selected.lock().unwrap() = index;
+        }
+        pub fn selected(&self) -> usize {
+            *self.selected.lock().unwrap()
+        }
+    }
+    pub type NSColorWell = NSControl;
+    pub type NSScrollView = NSView;
+    #[derive(Clone, Debug, Default)]
+    pub struct NSColor;
+
+    pub fn colour(_rgb: u32) -> Retained<NSColor> {
+        Arc::new(NSColor)
+    }
+
+    /// The portable sheet data model: controls are keyed exactly as on macOS.
+    #[derive(Clone, Default)]
+    pub struct Sheet {
+        pub window: Retained<NSWindow>,
+        pub content: Retained<NSView>,
+        pub fields: BTreeMap<String, Retained<NSTextField>>,
+        pub editors: BTreeMap<String, Retained<NSTextView>>,
+        pub buttons: BTreeMap<String, Retained<NSButton>>,
+        pub controls: BTreeMap<String, Retained<NSControl>>,
+        pub values: std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>>,
+        hidden: std::sync::Arc<std::sync::Mutex<BTreeMap<String, bool>>>,
+        footer_message: std::sync::Arc<std::sync::Mutex<(String, u32)>>,
+    }
+    impl Sheet {
+        pub fn new(_title: &str, _tokens: &Tokens, _wide: bool, _mtm: ()) -> Self {
+            Self::default()
+        }
+        fn set(&self, id: &str, value: &str) {
+            self.values
+                .lock()
+                .unwrap()
+                .insert(id.to_owned(), value.to_owned());
+        }
+        pub fn line(&mut self, _text: &str, _size: f64, _rgb: u32) -> Retained<NSTextField> {
+            Arc::new(NSTextField::default())
+        }
+        pub fn line_reserving(
+            &mut self,
+            _text: &str,
+            _reserve: &str,
+            _size: f64,
+            _rgb: u32,
+        ) -> Retained<NSTextField> {
+            Arc::new(NSTextField::default())
+        }
+        pub fn heading(&mut self, _text: &str) {}
+        pub fn note(&mut self, _text: &str, _reserve: &str, _rgb: u32) -> Retained<NSTextField> {
+            Arc::new(NSTextField::default())
+        }
+        pub fn row(&mut self, _label: &str, _view: &NSView) {}
+        pub fn trailing(&mut self, _view: &NSView) {}
+        pub fn text(&mut self, id: &str, _label: &str, value: &str, _secure: bool, _enabled: bool) {
+            self.fields
+                .insert(id.to_owned(), Arc::new(NSTextField::default()));
+            self.set(id, value);
+        }
+        pub fn editor(&mut self, id: &str, _label: &str, value: &str, _lines: usize) {
+            self.editors
+                .insert(id.to_owned(), Arc::new(NSTextField::default()));
+            self.set(id, value);
+        }
+        pub fn number(&mut self, id: &str, label: &str, value: &str, _unit: &str, enabled: bool) {
+            self.text(id, label, value, false, enabled);
+        }
+        pub fn pair(
+            &mut self,
+            _label: &str,
+            fields: [(&str, &str, &str); 2],
+            _unit: &str,
+            _enabled: bool,
+        ) {
+            for (id, _, value) in fields {
+                self.text(id, "", value, false, true);
+            }
+        }
+        pub fn swatch(&mut self, id: &str, _label: &str, _well: Retained<NSColorWell>) {
+            self.controls
+                .insert(id.to_owned(), Arc::new(NSControl::default()));
+        }
+        pub fn option(&mut self, id: &str, control: Retained<NSControl>) {
+            self.controls.insert(id.to_owned(), control);
+        }
+        pub fn toggle(&mut self, id: &str, _label: &str, on: bool, _enabled: bool) {
+            self.controls
+                .insert(id.to_owned(), Arc::new(NSControl::default()));
+            self.set(id, if on { "true" } else { "false" });
+        }
+        pub fn control(&mut self, id: &str, _label: &str, control: Retained<NSControl>) {
+            self.controls.insert(id.to_owned(), control);
+        }
+        pub fn button(
+            &mut self,
+            id: &str,
+            _label: &str,
+            _default: bool,
+            _destructive: bool,
+            enabled: bool,
+        ) {
+            let button = NSButton::default();
+            button.setEnabled(enabled);
+            self.buttons.insert(id.to_owned(), Arc::new(button));
+        }
+        pub fn footer(&self, _order: &[&str], _leading: Option<&str>) {}
+        pub fn show_row(&self, id: &str, shown: bool) {
+            self.hidden.lock().unwrap().insert(id.to_owned(), !shown);
+        }
+        pub fn set_footer_message(&self, text: &str, rgb: u32) {
+            *self.footer_message.lock().unwrap() = (text.to_owned(), rgb);
+        }
+        pub fn present(
+            &self,
+            _owner: &NSWindow,
+            _first: Option<&str>,
+            cancelled: impl FnOnce() + Send + 'static,
+        ) {
+            // A detached Linux data model has no modal lifetime. Cancellation is
+            // only invoked when the presenter is dropped without actions, so do
+            // nothing here and let OpenSheet own the action stream.
+            let _ = cancelled;
+        }
+        pub unsafe fn bind(
+            &self,
+            _target: *const std::ffi::c_void,
+            _selector: *const std::ffi::c_void,
+        ) {
         }
     }
 }

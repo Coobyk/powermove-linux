@@ -110,12 +110,17 @@ fn retained_outline(rows: &[Row], track_headers: Option<usize>) -> Option<usize>
     let mut count = track_headers.unwrap_or(0);
     let mut cost = count;
     for row in rows {
-        if track_headers.is_some() && !matches!(row.id, RowId::Property { .. } | RowId::Path { .. }) {
+        if track_headers.is_some() && !matches!(row.id, RowId::Property { .. } | RowId::Path { .. })
+        {
             continue;
         }
         count += 1;
         // Property rows carry multiple values, editors and key controls.
-        cost += if matches!(row.id, RowId::Property { .. }) { 4 } else { 1 };
+        cost += if matches!(row.id, RowId::Property { .. }) {
+            4
+        } else {
+            1
+        };
         if cost > BUDGET {
             return None;
         }
@@ -125,11 +130,15 @@ fn retained_outline(rows: &[Row], track_headers: Option<usize>) -> Option<usize>
 
 impl Models {
     fn refresh_project(&mut self, published: &Published) -> Result<(), String> {
-        if self.project_catalog.as_ref().is_none_or(|(metadata, catalog)| {
-            catalog.stamp.document != published.snapshot.doc_id
-                || catalog.stamp.revision != published.revision()
-                || *metadata != published.metadata_revision
-        }) {
+        if self
+            .project_catalog
+            .as_ref()
+            .is_none_or(|(metadata, catalog)| {
+                catalog.stamp.document != published.snapshot.doc_id
+                    || catalog.stamp.revision != published.revision()
+                    || *metadata != published.metadata_revision
+            })
+        {
             self.project_catalog = Some((
                 published.metadata_revision,
                 Catalog::published(published).map_err(|e| format!("{e:?}"))?,
@@ -295,7 +304,9 @@ impl Backend {
         let time = self.time();
         let playing = self.native.facts["playing"].as_bool().unwrap_or(false);
         self.native.properties.failures = self.native.facts["layerFailures"].clone();
-        self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
+        self.native
+            .properties
+            .vector_selection(&self.native.facts["vectorEdit"]);
         self.native.properties.vector_ghosts = self.native.facts["vectorGhosts"].clone();
         self.native.properties.svg_changed = self.native.facts["svgChanged"].clone();
         self.native
@@ -320,7 +331,8 @@ impl Backend {
         let snapshot = self.native.properties.snapshot(model, time, playing);
         // The Studio light readout can evaluate its target on a different layer.
         self.properties_reads_time = model.reads_time()
-            || model.primary()
+            || model
+                .primary()
                 .and_then(|id| model.layer_node(id).ok())
                 .and_then(pm_eval::address::layer3d_role)
                 == Some(pm_eval::address::Layer3dRole::Light);
@@ -483,8 +495,12 @@ impl Backend {
                     values.push(match value.as_f64() {
                         Some(n) => readout(n),
                         None if value["contours"].is_array() => {
-                            let points: usize = value["contours"].as_array().into_iter().flatten()
-                                .map(|contour| contour["points"].as_array().map_or(0, Vec::len)).sum();
+                            let points: usize = value["contours"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|contour| contour["points"].as_array().map_or(0, Vec::len))
+                                .sum();
                             format!("{points} {}", if points == 1 { "point" } else { "points" })
                         }
                         None => value.to_string(),
@@ -714,7 +730,12 @@ impl Backend {
     pub(crate) fn project_view(&mut self, request: Option<Value>) -> Result<Value, String> {
         let p = self.published().ok_or("closed")?;
         self.native.refresh_project(&p)?;
-        let catalog = &self.native.project_catalog.as_ref().expect("project catalog").1;
+        let catalog = &self
+            .native
+            .project_catalog
+            .as_ref()
+            .expect("project catalog")
+            .1;
         if let Some(request) = request {
             let reply = self
                 .native
@@ -746,7 +767,12 @@ impl Backend {
     fn project_command(&mut self, args: &Value) -> Result<NativeCommand, String> {
         let p = self.published().ok_or("closed")?;
         self.native.refresh_project(&p)?;
-        let catalog = &self.native.project_catalog.as_ref().expect("project catalog").1;
+        let catalog = &self
+            .native
+            .project_catalog
+            .as_ref()
+            .expect("project catalog")
+            .1;
         if std::mem::take(&mut self.native.show_missing) {
             // Project-wide: from the top folder, every missing file, flat.
             let filter = pm_panel_media::Filter {
@@ -925,7 +951,10 @@ impl Backend {
             let models = self.native.agent_link.model_choices(provider);
             (
                 provider.name(),
-                models.into_iter().map(|m| (m.id, m.label, m.default)).collect(),
+                models
+                    .into_iter()
+                    .map(|m| (m.id, m.label, m.default))
+                    .collect(),
             )
         })
         .collect();
@@ -1338,9 +1367,9 @@ impl Backend {
                 let id = args["id"].as_str().ok_or("composition id")?.to_owned();
                 if id.starts_with("group:") {
                     return match args["action"].as_str() {
-                        Some("close") => {
-                            Ok(NativeCommand::Timeline(json!({"type":"tab","id":id,"close":true})))
-                        }
+                        Some("close") => Ok(NativeCommand::Timeline(
+                            json!({"type":"tab","id":id,"close":true}),
+                        )),
                         _ => Err("Unknown group tab action".into()),
                     };
                 }
@@ -1444,9 +1473,7 @@ impl Backend {
         if args["type"] == "tabContext" {
             let id = args["id"].as_str().ok_or("composition id")?;
             if id.starts_with("group:") {
-                let row = |action: &str, label: &str| {
-                    json!({"id":action,"label":label,"intent":{"type":"tabMenu","id":id,"action":action}})
-                };
+                let row = |action: &str, label: &str| json!({"id":action,"label":label,"intent":{"type":"tabMenu","id":id,"action":action}});
                 return Ok(json!([row("close", "Close")]));
             }
             if !self.native.composition_tabs.iter().any(|tab| tab == id) {
@@ -1983,7 +2010,9 @@ impl Backend {
     /// actions change) and the kernel preset curves it offers.
     pub(crate) fn easing_state(&mut self) -> Result<Value, String> {
         let Some(p) = self.published() else {
-            return Ok(json!({"open": false, "count": 0, "presets": easing_presets(), "library": crate::timeline_easing::inspect(&self.kernel)}));
+            return Ok(
+                json!({"open": false, "count": 0, "presets": easing_presets(), "library": crate::timeline_easing::inspect(&self.kernel)}),
+            );
         };
         let selected = p
             .snapshot
@@ -2204,7 +2233,19 @@ impl Backend {
         Ok(Request::new(
             self.caller,
             Call::Transact {
-                label: Some(if args["type"] == "preset" { format!("Ease: {}", crate::timeline_easing::preset_name(args["preset"].as_str().unwrap_or(""))) } else if let Some(name) = args["name"].as_str().filter(|n| !n.is_empty() && n.chars().count() <= 100) { format!("Ease: {name}") } else { "Adjust easing".into() }),
+                label: Some(if args["type"] == "preset" {
+                    format!(
+                        "Ease: {}",
+                        crate::timeline_easing::preset_name(args["preset"].as_str().unwrap_or(""))
+                    )
+                } else if let Some(name) = args["name"]
+                    .as_str()
+                    .filter(|n| !n.is_empty() && n.chars().count() <= 100)
+                {
+                    format!("Ease: {name}")
+                } else {
+                    "Adjust easing".into()
+                }),
                 expected_revision: Some(p.revision()),
                 body: WriteBody::Commands(commands),
             },
@@ -2242,19 +2283,39 @@ impl Backend {
                 | "export.closeFailure"
         ) && matches!(
             self.native.export["run"]["phase"].as_str(),
-            Some("choosingDestination" | "preparing" | "rendering" | "checking" | "finishing" | "cancelling")
+            Some(
+                "choosingDestination"
+                    | "preparing"
+                    | "rendering"
+                    | "checking"
+                    | "finishing"
+                    | "cancelling"
+            )
         ) {
             return Err("Export is in progress".into());
         }
-        if self.native.export["destinationChoosing"] == true && matches!(command,
-            "export.destination.choose" | "export.begin" | "export.retry" | "export.without"
-                | "export.queue.add" | "export.queue.render" | "export.plan"
-                | "export.preset.save" | "export.reset" | "export.closeFailure") {
+        if self.native.export["destinationChoosing"] == true
+            && matches!(
+                command,
+                "export.destination.choose"
+                    | "export.begin"
+                    | "export.retry"
+                    | "export.without"
+                    | "export.queue.add"
+                    | "export.queue.render"
+                    | "export.plan"
+                    | "export.preset.save"
+                    | "export.reset"
+                    | "export.closeFailure"
+            )
+        {
             return Err("Choosing an export destination".into());
         }
         let value = match command {
             "panel.inspector" => {
-                self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
+                self.native
+                    .properties
+                    .vector_selection(&self.native.facts["vectorEdit"]);
                 let request = self.native.properties.intent(
                     self.model.as_mut().ok_or("No open project")?,
                     self.caller,
@@ -2272,7 +2333,9 @@ impl Backend {
                 self.inspector_snapshot()?
             }
             "panel.binding" => {
-                self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
+                self.native
+                    .properties
+                    .vector_selection(&self.native.facts["vectorEdit"]);
                 let handle = args["handle"].as_str().ok_or("binding handle")?;
                 if self.native.fields.contains_key(handle) {
                     return Err(
@@ -2376,9 +2439,7 @@ impl Backend {
                         let direction = action["direction"].as_str().unwrap_or("latest");
                         let window = pm_panel_agentpanel::v4::Window::new(&state.panel, &thread)
                             .map_err(|e| format!("{e:?}"))?;
-                        let count = window
-                            .count(&state.panel)
-                            .map_err(|e| format!("{e:?}"))?;
+                        let count = window.count(&state.panel).map_err(|e| format!("{e:?}"))?;
                         link.page_rows(&thread, direction, count);
                         drop(state);
                         link.touch();
@@ -2461,10 +2522,7 @@ impl Backend {
                         // (archived conversation or live active-run trace) names.
                         let path = action["path"].as_str().unwrap_or_default();
                         let home = reply_home();
-                        let session = state
-                            .panel
-                            .session(&thread)
-                            .map_err(|e| format!("{e:?}"))?;
+                        let session = state.panel.session(&thread).map_err(|e| format!("{e:?}"))?;
                         let media = session
                             .conversation
                             .values()
@@ -2730,40 +2788,43 @@ impl Backend {
                         EffectKind::Shell(ShellAction::Pin) => Some(("agent.pin", Value::Null)),
                         EffectKind::ChooseFiles => Some(("agent.attach", Value::Null)),
                         EffectKind::OpenAttachment { attachment, .. } => {
-                            let hydrate = |store: &mut KernelStore, item: &mut Value| -> Result<(), String> {
-                                if item["payloadStored"] == true
-                                    && !["dataUrl", "dataBase64", "content"]
-                                        .iter()
-                                        .any(|key| item[*key].is_string())
-                                {
-                                    pm_agents::persistence::hydrate_attachment(store, item)
-                                        .map_err(|error| error.to_string())?;
-                                }
-                                Ok(())
-                            };
+                            let hydrate =
+                                |store: &mut KernelStore, item: &mut Value| -> Result<(), String> {
+                                    if item["payloadStored"] == true
+                                        && !["dataUrl", "dataBase64", "content"]
+                                            .iter()
+                                            .any(|key| item[*key].is_string())
+                                    {
+                                        pm_agents::persistence::hydrate_attachment(store, item)
+                                            .map_err(|error| error.to_string())?;
+                                    }
+                                    Ok(())
+                                };
                             let mut attachment = attachment.clone();
                             hydrate(&mut store, &mut attachment)?;
                             let clicked_id = attachment["id"].as_str().map(str::to_owned);
-                            let siblings: Option<Vec<Value>> = clicked_id.as_deref().and_then(|id| {
-                                let state = agent.shared();
-                                let session = state.panel.session(&effect.target.thread).ok()?;
-                                if session.draft.attachment(id).is_some() {
-                                    return Some(
-                                        session
-                                            .draft
-                                            .attachments()
-                                            .map(|a| a.record().clone())
-                                            .collect(),
-                                    );
-                                }
-                                session.conversation.values().find_map(|row| {
-                                    let files = row["attachments"].as_array()?;
-                                    files
-                                        .iter()
-                                        .any(|a| a["id"].as_str() == Some(id))
-                                        .then(|| files.clone())
-                                })
-                            });
+                            let siblings: Option<Vec<Value>> =
+                                clicked_id.as_deref().and_then(|id| {
+                                    let state = agent.shared();
+                                    let session =
+                                        state.panel.session(&effect.target.thread).ok()?;
+                                    if session.draft.attachment(id).is_some() {
+                                        return Some(
+                                            session
+                                                .draft
+                                                .attachments()
+                                                .map(|a| a.record().clone())
+                                                .collect(),
+                                        );
+                                    }
+                                    session.conversation.values().find_map(|row| {
+                                        let files = row["attachments"].as_array()?;
+                                        files
+                                            .iter()
+                                            .any(|a| a["id"].as_str() == Some(id))
+                                            .then(|| files.clone())
+                                    })
+                                });
                             if let Some(mut items) = siblings
                                 && items.len() > 1
                             {
@@ -2938,7 +2999,9 @@ impl Backend {
             "export.destination.choose" => {
                 crate::delivery::options(&args["options"])?.validate()?;
                 self.native.export["destinationChoosing"] = json!(true);
-                self.native.platform.push((command.into(), args["options"].clone()));
+                self.native
+                    .platform
+                    .push((command.into(), args["options"].clone()));
                 self.command_reply(command)?
             }
             "export.plan" => {
@@ -2960,10 +3023,16 @@ impl Backend {
                     return Err("No completed export to reveal".into());
                 }
                 let path = self.native.export["run"]["path"].clone();
-                self.native.platform.push((command.into(), json!({"path":path})));
+                self.native
+                    .platform
+                    .push((command.into(), json!({"path":path})));
                 self.export_snapshot()?
             }
-            "export.queue.add" | "export.queue.list" | "export.queue.render" | "export.queue.action" | "export.queue.finder" => {
+            "export.queue.add"
+            | "export.queue.list"
+            | "export.queue.render"
+            | "export.queue.action"
+            | "export.queue.finder" => {
                 if command == "export.queue.add" {
                     crate::delivery::options(&args["options"])?.validate()?;
                     self.native.export["run"] = json!({"phase":"choosingDestination"});

@@ -1,3 +1,4 @@
+#![cfg(target_os = "macos")]
 use gpui::{prelude::*, *};
 use std::sync::Arc;
 pub(crate) fn capture<V: Render + 'static>(

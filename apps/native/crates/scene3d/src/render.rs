@@ -327,7 +327,10 @@ pub fn geometry_key(g: &Geometry) -> String {
         for value in values {
             bytes[used..used + 4].copy_from_slice(&value.to_le_bytes());
             used += 4;
-            if used == bytes.len() { h.update(&bytes); used = 0; }
+            if used == bytes.len() {
+                h.update(&bytes);
+                used = 0;
+            }
         }
         h.update(&bytes[..used]);
     }
@@ -377,16 +380,23 @@ mod geometry_key_tests {
         use sha2::{Digest, Sha256};
         let g = Geometry {
             positions: (0..4099).map(|i| f32::from_bits(i * 100_000)).collect(),
-            normals: vec![-0., f32::NAN, f32::INFINITY], uvs: vec![],
-            indices: (0..1031).collect(), indexed: true, groups: vec![],
+            normals: vec![-0., f32::NAN, f32::INFINITY],
+            uvs: vec![],
+            indices: (0..1031).collect(),
+            indexed: true,
+            groups: vec![],
         };
         let mut h = Sha256::new();
         for data in [&g.positions, &g.normals, &g.uvs] {
             h.update((data.len() as u64).to_le_bytes());
-            for value in data { h.update(value.to_bits().to_le_bytes()); }
+            for value in data {
+                h.update(value.to_bits().to_le_bytes());
+            }
         }
         h.update((g.indices.len() as u64).to_le_bytes());
-        for value in &g.indices { h.update(value.to_le_bytes()); }
+        for value in &g.indices {
+            h.update(value.to_le_bytes());
+        }
         assert_eq!(geometry_key(&g), format!("{:x}", h.finalize()));
     }
 }

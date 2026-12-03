@@ -673,8 +673,17 @@ fn video_probe(path: &Path, input: &Input, v: usize) -> Result<(VideoProbe, Fram
     ))
 }
 
+
+/// Linux decodes HEVC through FFmpeg; alpha mode is carried in the decoded
+/// pixel format instead of VideoToolbox's format-description extension.
+#[cfg(not(target_os = "macos"))]
+fn hevc_alpha_mode(_info: &CodecInfo, _idx: &FrameIndex) -> Option<AlphaMode> {
+    None
+}
+
 /// HEVC with alpha: VideoToolbox's `AlphaChannelMode` format extension
 /// (derived from the bitstream's alpha channel information SEI).
+#[cfg(target_os = "macos")]
 fn hevc_alpha_mode(info: &CodecInfo, idx: &FrameIndex) -> Option<AlphaMode> {
     use crate::apple::cf::*;
     if info.codec != "hevc" {
@@ -789,6 +798,7 @@ fn first_frame_fields(input: &Input, v: usize, idx: &FrameIndex, path: &Path) ->
 fn decode_cost(info: &CodecInfo, idx: &FrameIndex, intra_only: bool) -> DecodeCost {
     let order = backends(info, idx);
     let backend = order[0];
+    #[cfg(target_os = "macos")]
     let hardware = backend == Backend::VideoToolbox && {
         let f = idx
             .config
@@ -801,6 +811,11 @@ fn decode_cost(info: &CodecInfo, idx: &FrameIndex, intra_only: bool) -> DecodeCo
                 _ => 0,
             });
         f != 0 && unsafe { crate::apple::cf::VTIsHardwareDecodeSupported(f) } != 0
+    };
+    #[cfg(not(target_os = "macos"))]
+    let hardware = {
+        let _ = backend;
+        false
     };
     let syncs: Vec<usize> = (0..idx.samples.len())
         .filter(|&k| idx.samples[k].key)

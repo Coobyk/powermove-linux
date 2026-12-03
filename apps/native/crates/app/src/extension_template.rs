@@ -1,11 +1,14 @@
 //! The two shipped starter extensions, installed into the current profile.
 use crate::{
-    dialogs::{DialogId, Field, NativePiece, Surface, WindowId, sheet_layout::native::colour},
+    dialogs::{DialogId, Field, NativePiece, Surface, WindowId},
     sheets::{OpenSheet, SheetParts},
 };
 use gpui::App;
+#[cfg(target_os = "macos")]
 use objc2::{AnyThread, runtime::AnyObject};
-use objc2_app_kit::{NSBezelStyle, NSButton, NSColor, NSForegroundColorAttributeName, NSWindow};
+#[cfg(target_os = "macos")]
+use objc2_app_kit::{NSBezelStyle, NSColor, NSForegroundColorAttributeName};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSAttributedString, NSDictionary, NSString};
 use pm_compat_runner::manifest;
 use pm_design::Tokens;
@@ -15,6 +18,11 @@ use std::{
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
+
+#[cfg(target_os = "macos")]
+type CreateButton = objc2_app_kit::NSButton;
+#[cfg(not(target_os = "macos"))]
+type CreateButton = crate::dialogs::sheet_layout::native::NSButton;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
@@ -130,53 +138,68 @@ pub(crate) fn surface() -> Surface {
 
 pub(crate) fn native_sheet(tokens: &Tokens) -> SheetParts {
     let parts = crate::sheets::from_surface(&surface(), tokens);
+    #[cfg(target_os = "macos")]
     parts.0.buttons["apply"].setBezelStyle(NSBezelStyle::Push);
     parts
 }
 
-pub(crate) fn set_create_enabled(button: &NSButton, enabled: bool, tokens: &Tokens) {
+pub(crate) fn set_create_enabled(button: &CreateButton, enabled: bool, tokens: &Tokens) {
     button.setEnabled(enabled);
     // AppKit mutes the default bezel when the sheet is inactive. Keep the same
     // native button and give its enabled state the accent and white title.
+    #[cfg(target_os = "macos")]
     button.setBordered(!enabled);
-    button.setWantsLayer(true);
-    if let Some(layer) = button.layer() {
-        layer.setCornerRadius(tokens.metrics.control_radius.into());
-        let accent = enabled.then(|| colour(tokens.colors.accent).CGColor());
-        layer.setBackgroundColor(accent.as_deref());
+    #[cfg(target_os = "macos")]
+    {
+        use crate::dialogs::sheet_layout::native::colour;
+        button.setWantsLayer(true);
+        if let Some(layer) = button.layer() {
+            layer.setCornerRadius(tokens.metrics.control_radius.into());
+            let accent = enabled.then(|| colour(tokens.colors.accent).CGColor());
+            layer.setBackgroundColor(accent.as_deref());
+        }
+        let title = button.title();
+        if enabled {
+            let white = NSColor::whiteColor();
+            let attrs = NSDictionary::from_slices(
+                &[unsafe { NSForegroundColorAttributeName }],
+                &[&*white as &AnyObject],
+            );
+            let label = unsafe {
+                NSAttributedString::initWithString_attributes(
+                    NSAttributedString::alloc(),
+                    &title,
+                    Some(&attrs),
+                )
+            };
+            button.setAttributedTitle(&label);
+        } else {
+            button.setTitle(&title);
+        }
     }
-    let title = button.title();
-    if enabled {
-        let white = NSColor::whiteColor();
-        let attrs = NSDictionary::from_slices(
-            &[unsafe { NSForegroundColorAttributeName }],
-            &[&*white as &AnyObject],
-        );
-        let label = unsafe {
-            NSAttributedString::initWithString_attributes(
-                NSAttributedString::alloc(),
-                &title,
-                Some(&attrs),
-            )
-        };
-        button.setAttributedTitle(&label);
-    } else {
-        button.setTitle(&title);
-    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = tokens;
 }
 
 fn name_text(sheet: &OpenSheet) -> String {
-    sheet
-        .sheet
-        .fields
-        .get("name")
-        .and_then(|field| field.currentEditor())
-        .map_or_else(|| sheet.text("name"), |editor| editor.string().to_string())
+    #[cfg(target_os = "macos")]
+    {
+        sheet
+            .sheet
+            .fields
+            .get("name")
+            .and_then(|field| field.currentEditor())
+            .map_or_else(|| sheet.text("name"), |editor| editor.string().to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        sheet.text("name")
+    }
 }
 
 pub(crate) fn open(
     profile: PathBuf,
-    owner: &NSWindow,
+    owner: &crate::platform::NSWindow,
     tokens: &Tokens,
     cx: &mut App,
     created: impl FnOnce(&mut App) + 'static,

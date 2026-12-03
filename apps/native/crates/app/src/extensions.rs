@@ -3,6 +3,7 @@
 //! one WebKit document below GPUI. Nothing here can wait on extension code.
 use crate::session::Controller;
 use gpui::{prelude::*, *};
+#[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
 use pm_compat_host::{
     DomPanelHost, Error as PageError, HostEvent, MacDomHost, PanelSlot, PanelSpec, Rect,
@@ -365,11 +366,20 @@ pub struct Extensions {
 impl Default for Extensions {
     fn default() -> Self {
         // An extension's sheet goes through the app's gate, as the app's own do.
+        #[cfg(target_os = "macos")]
         pm_compat_host::set_sheet_gate(pm_compat_host::SheetGate {
             begin: |parent, sheet, begin, cancel| {
                 gpui_macos::child_window::sheet(parent, sheet, begin, cancel)
             },
             forget: gpui_macos::child_window::forget_sheet,
+        });
+        #[cfg(not(target_os = "macos"))]
+        pm_compat_host::set_sheet_gate(pm_compat_host::SheetGate {
+            begin: |_, _, begin, _| {
+                begin();
+                true
+            },
+            forget: |_| {},
         });
         Self {
             contributed: Vec::new(),
@@ -872,6 +882,7 @@ impl Controller {
         }
         if self.extensions.unresponsive.is_some() {
             let shell = self.host.borrow();
+            #[cfg(target_os = "macos")]
             if let Some(sheet) = shell.window.attachedSheet() {
                 shell
                     .window
@@ -2974,9 +2985,12 @@ impl Controller {
         // That run is over: its document goes, and its replacement starts empty.
         self.extensions.pages.remove(&key);
         self.extensions.views.borrow_mut().remove(&key);
+        #[cfg(target_os = "macos")]
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
+        #[cfg(not(target_os = "macos"))]
+        let mtm = ();
         let (input, output) = std::sync::mpsc::channel::<Value>();
         let (wake_tx, wake_rx) = async_channel::bounded(1);
         let events = Rc::new(PageEvents {

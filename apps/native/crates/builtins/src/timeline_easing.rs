@@ -504,21 +504,22 @@ mod panel_tests {
             vec!["selected".into()],
             None,
         );
-        let time = |selection: &pm_kernel::selection::Selection, expected: Option<&str>, cold: bool| {
-            let mut samples = Vec::new();
-            for _ in 0..21 {
-                if cold {
-                    LAYER_LOOKUP.with_borrow_mut(|index| *index = LayerLookup::default());
+        let time =
+            |selection: &pm_kernel::selection::Selection, expected: Option<&str>, cold: bool| {
+                let mut samples = Vec::new();
+                for _ in 0..21 {
+                    if cold {
+                        LAYER_LOOKUP.with_borrow_mut(|index| *index = LayerLookup::default());
+                    }
+                    let start = std::time::Instant::now();
+                    let state = selected_ease(&root, selection);
+                    samples.push(start.elapsed());
+                    assert_eq!(state.interpolation, expected);
+                    assert_eq!(state.curve, expected.map(|_| [0.25, 0., 0.75, 1.]));
                 }
-                let start = std::time::Instant::now();
-                let state = selected_ease(&root, selection);
-                samples.push(start.elapsed());
-                assert_eq!(state.interpolation, expected);
-                assert_eq!(state.curve, expected.map(|_| [0.25, 0., 0.75, 1.]));
-            }
-            samples.sort_unstable();
-            samples[samples.len() / 2]
-        };
+                samples.sort_unstable();
+                samples[samples.len() / 2]
+            };
         let empty = time(&empty, None, false);
         let cold = time(&owner, Some("linear"), true);
         let cached = time(&owner, Some("linear"), false);

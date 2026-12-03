@@ -359,6 +359,7 @@ mod shaped_tests {
         }
     }
     #[test]
+    #[cfg(target_os = "macos")]
     fn shaped_prose_hit_testing_and_positions_cover_wrapping_and_two_blocks() {
         objc2::rc::autoreleasepool(|_| {
             let selection = Rc::new(RefCell::new(Selection::default()));

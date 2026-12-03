@@ -379,6 +379,10 @@ mod system {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[path = "net_linux.rs"]
+mod system;
+
 struct Http {
     result: Slot,
     task: Arc<Mutex<Option<system::Task>>>,

@@ -1909,7 +1909,8 @@ fn installed_family_files(family: &str) -> Vec<PathBuf> {
             return vec![];
         };
         // SAFETY: the array holds CTFontDescriptors.
-        let list: CFRetained<CFArray<CTFontDescriptor>> = unsafe { CFRetained::cast_unchecked(list) };
+        let list: CFRetained<CFArray<CTFontDescriptor>> =
+            unsafe { CFRetained::cast_unchecked(list) };
         let mut candidates: Vec<(String, bool, PathBuf)> = Vec::new();
         for desc in list.iter() {
             let string = |k: &CFString| {

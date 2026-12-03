@@ -1,0 +1,878 @@
+//! Linux implementations of the app platform services. Desktop integration is
+//! deliberately conservative: xdg-open/dbus for documents and folders,
+//! zenity/kdialog for file choosers, and wl-clipboard/xclip when present.
+//! Every chooser is asynchronous, matching the AppKit sheet contract.
+
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+
+static TERMINATE: std::sync::OnceLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
+    std::sync::OnceLock::new();
+static TERMINATE_HEARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Call first in `main`, before any thread exists: SIGTERM is routed to the
+/// quit path rather than killing the process mid-write.
+pub fn route_sigterm() {
+    ignore_user_signals();
+    let tx = TERMINATE
+        .get_or_init(|| async_channel::bounded(1))
+        .0
+        .clone();
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    let _ = std::thread::Builder::new()
+        .name("pm-sigterm".into())
+        .spawn(move || {
+            loop {
+                let mut signal = 0;
+                if unsafe { libc::sigwait(&set, &mut signal) } != 0 {
+                    continue;
+                }
+                if !TERMINATE_HEARD.load(std::sync::atomic::Ordering::Acquire) {
+                    crate::quit_limit::stop_jobs_and_exit(0);
+                }
+                crate::quit_limit::signalled();
+                let _ = tx.try_send(());
+            }
+        });
+}
+
+/// SIGUSR1/SIGUSR2 are harmless editor signals, not process termination.
+pub(crate) fn ignore_user_signals() {
+    extern "C" fn ignore(_: libc::c_int) {}
+    for signal in [libc::SIGUSR1, libc::SIGUSR2] {
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+/// SIGTERMs from [`route_sigterm`], for the quit coordinator.
+pub fn terminations() -> async_channel::Receiver<()> {
+    TERMINATE_HEARD.store(true, std::sync::atomic::Ordering::Release);
+    TERMINATE
+        .get_or_init(|| async_channel::bounded(1))
+        .1
+        .clone()
+}
+
+fn spawn_answer<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> async_channel::Receiver<T> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.try_send(work());
+    });
+    rx
+}
+
+pub fn command_available(name: &str) -> bool {
+    command_exists(name)
+}
+
+fn command_exists(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| {
+            let file = dir.join(name);
+            file.is_file()
+        })
+    })
+}
+
+fn chooser() -> Option<&'static str> {
+    ["zenity", "kdialog"]
+        .into_iter()
+        .find(|c| command_exists(c))
+}
+
+fn zenity_filter(extensions: &[&str]) -> Option<String> {
+    (!extensions.is_empty()).then(|| {
+        let patterns = extensions
+            .iter()
+            .map(|extension| format!("*.{extension}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("Supported files ({patterns}) | {patterns}")
+    })
+}
+
+fn zenity_open(
+    files: bool,
+    folders: bool,
+    multiple: bool,
+    extensions: &[&str],
+    prompt: &str,
+    default: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut command = std::process::Command::new("zenity");
+    command.arg("--file-selection").arg("--title").arg(prompt);
+    if multiple {
+        command.arg("--multiple").arg("--separator=\n");
+    }
+    if folders && !files {
+        command.arg("--directory");
+    }
+    if let Some(filter) = zenity_filter(extensions) {
+        command.arg(format!("--file-filter={filter}"));
+    }
+    if let Some(default) = default {
+        command.arg(format!("--filename={}", default.to_string_lossy()));
+    }
+    let Ok(output) = command.stderr(Stdio::null()).output() else {
+        return vec![];
+    };
+    if !output.status.success() {
+        return vec![];
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn kdialog_open(
+    files: bool,
+    folders: bool,
+    multiple: bool,
+    extensions: &[&str],
+    prompt: &str,
+    default: Option<&Path>,
+) -> Vec<PathBuf> {
+    let start = default
+        .unwrap_or(Path::new(""))
+        .to_string_lossy()
+        .into_owned();
+    let filter = if extensions.is_empty() {
+        "*".to_owned()
+    } else {
+        extensions
+            .iter()
+            .map(|e| format!("*.{e}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut command = std::process::Command::new("kdialog");
+    if folders && !files {
+        command.arg("--getexistingdirectory").arg(&start);
+    } else if multiple {
+        command.arg("--getopenfilenames").arg(&start).arg(&filter);
+    } else {
+        command.arg("--getopenfilename").arg(&start).arg(&filter);
+    }
+    command.arg("--title").arg(prompt);
+    let Ok(output) = command.stderr(Stdio::null()).output() else {
+        return vec![];
+    };
+    if !output.status.success() {
+        return vec![];
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .filter(|part| !part.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn open_paths_linux(
+    files: bool,
+    folders: bool,
+    multiple: bool,
+    extensions: &[&str],
+    prompt: &str,
+    default: Option<&Path>,
+) -> Vec<PathBuf> {
+    match chooser() {
+        Some("zenity") => zenity_open(files, folders, multiple, extensions, prompt, default),
+        Some("kdialog") => kdialog_open(files, folders, multiple, extensions, prompt, default),
+        _ => vec![],
+    }
+}
+
+fn save_path_linux(name: &str, directory: Option<&Path>, extensions: &[&str]) -> Option<PathBuf> {
+    let start = directory
+        .unwrap_or(Path::new(""))
+        .join(name)
+        .to_string_lossy()
+        .into_owned();
+    match chooser() {
+        Some("zenity") => {
+            let mut command = std::process::Command::new("zenity");
+            command
+                .arg("--file-selection")
+                .arg("--save")
+                .arg("--confirm-overwrite")
+                .arg(format!("--filename={start}"));
+            if let Some(filter) = zenity_filter(extensions) {
+                command.arg(format!("--file-filter={filter}"));
+            }
+            let output = command.stderr(Stdio::null()).output().ok()?;
+            output
+                .status
+                .success()
+                .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+                .filter(|p| !p.as_os_str().is_empty())
+        }
+        Some("kdialog") => {
+            let filter = extensions
+                .iter()
+                .map(|e| format!("*.{e}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let output = std::process::Command::new("kdialog")
+                .arg("--getsavefilename")
+                .arg(&start)
+                .arg(if filter.is_empty() { "*" } else { &filter })
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            output
+                .status
+                .success()
+                .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+                .filter(|p| !p.as_os_str().is_empty())
+        }
+        _ => None,
+    }
+}
+
+/// An open chooser that takes `.cube` and `.3dl` files.
+pub fn lut_file(_window: &crate::platform::NSWindow) -> async_channel::Receiver<Option<PathBuf>> {
+    spawn_answer(|| {
+        open_paths_linux(true, false, false, &["cube", "3dl"], "Choose a LUT", None)
+            .into_iter()
+            .next()
+    })
+}
+
+/// Import CDL…'s open chooser.
+pub fn cdl_file(_window: &crate::platform::NSWindow) -> async_channel::Receiver<Option<PathBuf>> {
+    spawn_answer(|| {
+        open_paths_linux(
+            true,
+            false,
+            false,
+            &["cc", "cdl", "ccc"],
+            "Choose an ASC CDL",
+            None,
+        )
+        .into_iter()
+        .next()
+    })
+}
+
+/// Linux sheets are GPUI-owned or asynchronous dialogs, so there is no sheet
+/// object graph to end before quitting.
+pub fn end_all_sheets() {}
+
+pub fn paths(
+    window: &crate::platform::NSWindow,
+    save: bool,
+) -> async_channel::Receiver<Option<PathBuf>> {
+    paths_named(window, save, "Project.pmv")
+}
+
+pub fn paths_named(
+    window: &crate::platform::NSWindow,
+    save: bool,
+    name: &str,
+) -> async_channel::Receiver<Option<PathBuf>> {
+    paths_named_in(window, save, name, None)
+}
+
+pub fn paths_named_in(
+    _window: &crate::platform::NSWindow,
+    save: bool,
+    name: &str,
+    start: Option<&Path>,
+) -> async_channel::Receiver<Option<PathBuf>> {
+    let name = name.to_owned();
+    let start = start.map(Path::to_path_buf);
+    spawn_answer(move || {
+        if save {
+            save_path_linux(&name, start.as_deref(), &[])
+        } else {
+            open_paths_linux(true, false, false, &[], "Open", start.as_deref())
+                .into_iter()
+                .next()
+        }
+    })
+}
+
+/// Linux has no App Nap equivalent; holding this documents the operation and
+/// keeps the same lifecycle as macOS.
+pub struct Busy {
+    #[allow(dead_code)]
+    reason: String,
+}
+impl Busy {
+    pub fn begin(reason: &str) -> Self {
+        Self {
+            reason: reason.to_owned(),
+        }
+    }
+}
+
+fn spawn_detached(program: &str, args: &[String]) -> bool {
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+/// Hands a web link to the default browser.
+pub fn open_url(url: &str) -> bool {
+    if !opens_urls(
+        cfg!(debug_assertions),
+        pm_compat_runner::store_install::lane_launch(),
+    ) {
+        eprintln!("Powermove (development build) would open: {url}");
+        if let Some(log) = std::env::var_os("PM_FAKE_URL_LOG") {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+            {
+                let _ = writeln!(file, "{url}");
+            }
+        }
+        return true;
+    }
+    command_exists("xdg-open") && spawn_detached("xdg-open", &[url.to_owned()])
+}
+
+pub(crate) fn opens_urls(debug: bool, lane: bool) -> bool {
+    !debug && !lane
+}
+
+pub fn import_paths(
+    _window: &crate::platform::NSWindow,
+    folders: bool,
+    multiple: bool,
+    extensions: &[&str],
+) -> async_channel::Receiver<Vec<PathBuf>> {
+    choose_paths(_window, folders, multiple, extensions, "Import")
+}
+
+pub fn import_media_paths(
+    _window: &crate::platform::NSWindow,
+    extensions: &[&str],
+) -> async_channel::Receiver<Vec<PathBuf>> {
+    let extensions = extensions.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    spawn_answer(move || {
+        let exts = extensions.iter().map(String::as_str).collect::<Vec<_>>();
+        open_paths_linux(true, true, true, &exts, "Import", None)
+    })
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static REVIEW_BOARD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(debug_assertions)]
+pub fn review_pasteboard(name: Option<String>) {
+    REVIEW_BOARD.with(|b| *b.borrow_mut() = name);
+}
+
+fn copy_text(text: &str) -> Result<(), String> {
+    if command_exists("wl-copy") {
+        if let Ok(mut child) = std::process::Command::new("wl-copy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            use std::io::Write;
+            if let Some(mut stdin) = child.stdin.take() {
+                if stdin.write_all(text.as_bytes()).is_ok() {
+                    drop(stdin);
+                    if child.wait().is_ok_and(|s| s.success()) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    if command_exists("xclip") {
+        if let Ok(mut child) = std::process::Command::new("xclip")
+            .args(["-selection", "clipboard"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            use std::io::Write;
+            if let Some(mut stdin) = child.stdin.take() {
+                if stdin.write_all(text.as_bytes()).is_ok() {
+                    drop(stdin);
+                    if child.wait().is_ok_and(|s| s.success()) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    Err("The text could not be put on the clipboard".into())
+}
+
+fn paste_text() -> String {
+    for (program, args) in [
+        ("wl-paste", vec!["--no-newline"]),
+        ("xclip", vec!["-selection", "clipboard", "-o"]),
+        ("xsel", vec!["--clipboard", "--output"]),
+    ] {
+        if !command_exists(program) {
+            continue;
+        }
+        if let Ok(output) = std::process::Command::new(program)
+            .args(args)
+            .stderr(Stdio::null())
+            .output()
+        {
+            if output.status.success() {
+                return String::from_utf8_lossy(&output.stdout).into_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+fn clipboard_bytes(types: &[&str]) -> Option<(Vec<u8>, String)> {
+    if command_exists("wl-paste") {
+        let advertised = std::process::Command::new("wl-paste")
+            .arg("--list-types")
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for kind in types {
+            if advertised.iter().any(|have| have == kind) {
+                let output = std::process::Command::new("wl-paste")
+                    .args(["--type", kind])
+                    .stderr(Stdio::null())
+                    .output()
+                    .ok()?;
+                if output.status.success() && !output.stdout.is_empty() {
+                    return Some((output.stdout, (*kind).to_owned()));
+                }
+            }
+        }
+        return None;
+    }
+    if command_exists("xclip") {
+        for kind in types {
+            if let Ok(output) = std::process::Command::new("xclip")
+                .args(["-selection", "clipboard", "-o", "-t", kind])
+                .stderr(Stdio::null())
+                .output()
+            {
+                if output.status.success() && !output.stdout.is_empty() {
+                    return Some((output.stdout, (*kind).to_owned()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `navigator.clipboard` text for extensions.
+pub fn text_clipboard() -> pm_compat_runner::TextClipboard {
+    std::sync::Arc::new(move |write: Option<&str>| match write {
+        Some(text) => copy_text(text).map(|_| String::new()),
+        None => Ok(paste_text()),
+    })
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PastedMedia {
+    Files(Vec<PathBuf>),
+    Image { data: Vec<u8>, png: bool },
+}
+
+fn uri_list_paths(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        .filter_map(|line| url::Url::parse(line.trim()).ok())
+        .filter(|url| url.scheme() == "file")
+        .filter_map(|url| url.to_file_path().ok())
+        .collect()
+}
+
+fn pasted_files() -> Vec<PathBuf> {
+    if let Some((bytes, _)) = clipboard_bytes(&["text/uri-list", "x-special/gnome-copied-files"]) {
+        return uri_list_paths(&String::from_utf8_lossy(&bytes));
+    }
+    uri_list_paths(&paste_text())
+}
+
+pub fn pasteboard_media() -> Option<PastedMedia> {
+    let files = pasted_files();
+    if !files.is_empty() {
+        return Some(PastedMedia::Files(files));
+    }
+    if let Some((data, kind)) = clipboard_bytes(&["image/png", "image/tiff"]) {
+        return Some(PastedMedia::Image {
+            data,
+            png: kind == "image/png",
+        });
+    }
+    None
+}
+
+pub(crate) fn pasteboard_svg() -> Option<String> {
+    let text = paste_text();
+    pm_builtins::svg_import::is_markup(&text).then_some(text)
+}
+
+pub(crate) fn drop_option_held(window: &gpui::Window) -> bool {
+    window.modifiers().alt
+}
+
+pub(crate) enum AgentPaste {
+    Files(Vec<PathBuf>),
+    Image { data: Vec<u8>, png: bool },
+}
+impl AgentPaste {
+    pub(crate) fn into_media(self) -> Result<PastedMedia, String> {
+        match self {
+            Self::Files(paths) => Ok(PastedMedia::Files(paths)),
+            Self::Image { data, png } => Ok(PastedMedia::Image { data, png }),
+        }
+    }
+}
+
+pub(crate) fn agent_pasteboard() -> Option<AgentPaste> {
+    let files = pasted_files();
+    if !files.is_empty() {
+        return Some(AgentPaste::Files(files));
+    }
+    if let Some((data, kind)) = clipboard_bytes(&["image/png", "image/tiff"]) {
+        return Some(AgentPaste::Image {
+            data,
+            png: kind == "image/png",
+        });
+    }
+    let text = paste_text();
+    crate::media::agent_pasted_path(&text).map(|p| AgentPaste::Files(vec![p]))
+}
+
+pub fn tiff_to_png(_tiff: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+pub fn has_pasteboard_content() -> bool {
+    pasteboard_media().is_some() || pasteboard_svg().is_some() || paste_text().contains("(figma)")
+}
+
+pub fn has_pasteboard_content_per_frame() -> bool {
+    has_pasteboard_content()
+}
+
+pub fn pasteboard_figma() -> Option<(String, Option<Vec<u8>>)> {
+    let html = paste_text();
+    if !html.contains("(figma)") {
+        return None;
+    }
+    let png = clipboard_bytes(&["image/png"]).map(|(data, _)| data);
+    Some((html, png))
+}
+
+pub fn attach_paths(_window: &crate::platform::NSWindow) -> async_channel::Receiver<Vec<PathBuf>> {
+    choose_paths(_window, false, true, &[], "Attach")
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static REVIEW_ANSWER: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(debug_assertions)]
+pub fn answer_next_open_panel(paths: Vec<PathBuf>) {
+    REVIEW_ANSWER.with(|a| *a.borrow_mut() = Some(paths));
+}
+
+pub fn choose_paths(
+    _window: &crate::platform::NSWindow,
+    folders: bool,
+    multiple: bool,
+    extensions: &[&str],
+    prompt: &str,
+) -> async_channel::Receiver<Vec<PathBuf>> {
+    let extensions = extensions.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let prompt = prompt.to_owned();
+    spawn_answer(move || {
+        #[cfg(debug_assertions)]
+        if let Some(paths) = REVIEW_ANSWER.with(|a| a.borrow_mut().take()) {
+            return paths;
+        }
+        let exts = extensions.iter().map(String::as_str).collect::<Vec<_>>();
+        open_paths_linux(!folders, folders, multiple, &exts, &prompt, None)
+    })
+}
+
+pub fn bundle_id() -> Option<String> {
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ext_open_dialog(
+    _window: &crate::platform::NSWindow,
+    files: bool,
+    folders: bool,
+    multiple: bool,
+    _show_hidden: bool,
+    extensions: &[String],
+    title: Option<&str>,
+    _message: Option<&str>,
+    default_path: Option<&Path>,
+) -> async_channel::Receiver<Option<Vec<PathBuf>>> {
+    let extensions = extensions.to_vec();
+    let title = title.unwrap_or("Open").to_owned();
+    let default = default_path.map(Path::to_path_buf);
+    spawn_answer(move || {
+        let exts = extensions.iter().map(String::as_str).collect::<Vec<_>>();
+        let paths = open_paths_linux(files, folders, multiple, &exts, &title, default.as_deref());
+        (!paths.is_empty()).then_some(paths)
+    })
+}
+
+pub fn ext_save_dialog(
+    _window: &crate::platform::NSWindow,
+    _title: Option<&str>,
+    _message: Option<&str>,
+    default_path: Option<&Path>,
+    default_name: Option<&str>,
+    extensions: &[String],
+) -> async_channel::Receiver<Option<PathBuf>> {
+    let extensions = extensions.to_vec();
+    let name = default_name.unwrap_or("Untitled").to_owned();
+    let default = default_path.map(Path::to_path_buf);
+    spawn_answer(move || {
+        let exts = extensions.iter().map(String::as_str).collect::<Vec<_>>();
+        save_path_linux(&name, default.as_deref(), &exts)
+    })
+}
+
+fn mime_type(path: &Path) -> Option<String> {
+    let output = std::process::Command::new("file")
+        .args(["-b", "--mime-type"])
+        .arg(path)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+pub fn media_document(path: &Path) -> Result<PathBuf, &'static str> {
+    use std::os::unix::fs::PermissionsExt;
+    const MOVED: &str = "That file couldn’t be found. It may have moved.";
+    const REFUSED: &str = "That file isn’t an image, video or sound, so it wasn’t opened.";
+    let resolved = std::fs::canonicalize(path).map_err(|_| MOVED)?;
+    let metadata = std::fs::symlink_metadata(&resolved).map_err(|_| MOVED)?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 != 0 {
+        return Err(REFUSED);
+    }
+    let mime = mime_type(&resolved).unwrap_or_default();
+    if mime.starts_with("image/") || mime.starts_with("video/") || mime.starts_with("audio/") {
+        Ok(resolved)
+    } else {
+        Err(REFUSED)
+    }
+}
+
+pub fn open_document(path: &Path) -> bool {
+    command_exists("xdg-open") && spawn_detached("xdg-open", &[path.to_string_lossy().into_owned()])
+}
+
+fn file_uri(path: &Path) -> Option<String> {
+    url::Url::from_file_path(path).ok().map(|u| u.into())
+}
+
+/// Selects `path` in the desktop file manager when it implements
+/// org.freedesktop.FileManager1; otherwise opens its containing folder.
+pub fn reveal(path: &Path) {
+    let path = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent().unwrap_or(path).to_path_buf()
+    };
+    if let Some(uri) = file_uri(&path) {
+        let sent = std::process::Command::new("dbus-send")
+            .args([
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.FileManager1",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1.ShowItems",
+                &format!("array:string:{uri}"),
+                "string:",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if sent {
+            return;
+        }
+    }
+    let _ = command_exists("xdg-open")
+        && spawn_detached("xdg-open", &[path.to_string_lossy().into_owned()]);
+}
+
+pub fn history_labels(_undo: Option<&str>, _redo: Option<&str>) {}
+
+pub struct QuitDelegate {
+    sender: async_channel::Sender<()>,
+    allowed: std::sync::atomic::AtomicBool,
+}
+impl QuitDelegate {
+    pub fn chosen(&self) {
+        if self.allowed.load(std::sync::atomic::Ordering::Acquire) {
+            crate::quit_limit::stop_jobs_and_exit(0);
+        }
+        let _ = self.sender.try_send(());
+    }
+    pub fn allow(&self) {
+        self.allowed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn resolve_quit_events(&self, _cancelled: bool) {}
+}
+pub fn quit_guard() -> (
+    crate::platform::Retained<QuitDelegate>,
+    async_channel::Receiver<()>,
+) {
+    let (sender, rx) = async_channel::bounded(1);
+    (
+        std::sync::Arc::new(QuitDelegate {
+            sender,
+            allowed: false.into(),
+        }),
+        rx,
+    )
+}
+
+fn review_destination(name: &str) -> Option<PathBuf> {
+    let dir = std::env::var_os("PM_NATIVE_REVIEW_SAVE_DIR").filter(|_| cfg!(debug_assertions))?;
+    let name = PathBuf::from(name).file_name()?.to_owned();
+    Some(PathBuf::from(dir).join(name))
+}
+pub fn reviewing_saves() -> bool {
+    review_destination("x").is_some()
+}
+thread_local! {
+    static LAST_EXPORT_FOLDER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+pub fn last_export_folder() -> Option<PathBuf> {
+    LAST_EXPORT_FOLDER.with(|last| last.borrow().clone())
+}
+pub fn exported_to(destination: &Path) {
+    if let Some(folder) = destination.parent() {
+        LAST_EXPORT_FOLDER.with(|l| *l.borrow_mut() = Some(folder.to_path_buf()));
+    }
+}
+
+pub fn export_destination_in(
+    window: &crate::platform::NSWindow,
+    folder: bool,
+    name: &str,
+    directory: Option<&Path>,
+) -> async_channel::Receiver<Option<PathBuf>> {
+    if let Some(path) = review_destination(name) {
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = tx.try_send(Some(path));
+        return rx;
+    }
+    if !folder {
+        return paths_named_in(window, true, name, directory);
+    }
+    let name = PathBuf::from(name).file_name().map(|s| s.to_owned());
+    let directory = directory.map(Path::to_path_buf);
+    spawn_answer(move || {
+        let parent = open_paths_linux(
+            false,
+            true,
+            false,
+            &[],
+            "Choose Export Folder",
+            directory.as_deref(),
+        )
+        .into_iter()
+        .next();
+        parent.zip(name).map(|(parent, name)| parent.join(name))
+    })
+}
+
+/// A stable token for the Linux window behind a GPUI window.
+pub fn ns_window(
+    window: &gpui::Window,
+) -> Option<crate::platform::Retained<crate::platform::NSWindow>> {
+    use raw_window_handle::HasWindowHandle;
+    let raw = HasWindowHandle::window_handle(window).ok()?.as_raw();
+    Some(std::sync::Arc::new(crate::platform::NSWindow::new(
+        format!("{raw:?}"),
+    )))
+}
+
+/// There is no Dock on Linux; desktop attention requests are compositor
+/// specific and are intentionally a no-op here.
+pub fn request_attention() {}
+
+impl crate::platform::ReceivedDrop {
+    /// Obtain the token for paths handed to a native drop handler. Linux
+    /// drops are ordinary filesystem paths rather than security-scoped or
+    /// materialized temporary files, so the token's presence is enough.
+    pub fn for_paths(paths: &[PathBuf]) -> Option<Self> {
+        (!paths.is_empty()).then_some(Self)
+    }
+
+    /// Whether this lease owns a particular file. Linux drop paths are
+    /// already readable filesystem paths; treating them as received makes
+    /// imports copy them instead of relying on a transient portal location.
+    pub fn owns(&self, _path: &Path) -> bool {
+        true
+    }
+
+    /// Keep files registered as durable sources. There is no Linux scoped-drop
+    /// lease to extend, so retention is inherently a no-op.
+    pub fn keep(&self, paths: &[PathBuf]) {
+        let _ = paths;
+    }
+}
+
+#[cfg(test)]
+mod open_url_tests {
+    #[test]
+    fn a_lane_or_development_build_never_opens_a_url() {
+        assert!(!super::opens_urls(true, false));
+        assert!(!super::opens_urls(false, true));
+        assert!(!super::opens_urls(true, true));
+        assert!(super::opens_urls(false, false));
+        assert!(super::open_url("https://example.com/never-opened"));
+    }
+}

@@ -127,7 +127,21 @@ fn host_id() -> String {
         computer_name()
     }
 }
-#[cfg(not(target_os = "macos"))]
+/// Linux's stable machine identifier (`machine-id(5)`), with the host name
+/// only as a fallback on systems that do not carry one.
+#[cfg(target_os = "linux")]
+fn host_id() -> String {
+    for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        if let Ok(id) = std::fs::read_to_string(path) {
+            let id = id.trim();
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return id.to_owned();
+            }
+        }
+    }
+    computer_name()
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn host_id() -> String {
     computer_name()
 }
@@ -165,7 +179,32 @@ fn started_of(pid: u32) -> Option<u64> {
     };
     Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
 }
-#[cfg(not(target_os = "macos"))]
+/// Linux exposes a process's start time in clock ticks since boot in
+/// `/proc/<pid>/stat`; `/proc/stat`'s `btime` anchors boot to epoch time.
+#[cfg(target_os = "linux")]
+fn started_of(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    // Field 2 is a parenthesized command that may contain spaces. After its
+    // final close parenthesis, field 3 is index 0; starttime (field 22) is
+    // therefore index 19.
+    let ticks: u64 = stat[close + 1..].split_whitespace().nth(19)?.parse().ok()?;
+    let boot = std::fs::read_to_string("/proc/stat")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    // SAFETY: sysconf has no memory-safety requirements; _SC_CLK_TCK is the
+    // kernel timer frequency used by /proc/<pid>/stat.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hz <= 0 {
+        return None;
+    }
+    Some(boot.saturating_mul(1_000_000) + ticks.saturating_mul(1_000_000) / hz as u64)
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn started_of(pid: u32) -> Option<u64> {
     crate::locks::pid_alive(pid).then_some(1)
 }

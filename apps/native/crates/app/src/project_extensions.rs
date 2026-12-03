@@ -282,25 +282,50 @@ fn origin(directory: &Path, project: &str) -> std::io::Result<()> {
     fs::write(directory.join(ORIGIN), marker)
 }
 
-pub(crate) fn rename_install(source: &Path, destination: &Path, replace: bool) -> std::io::Result<()> {
+pub(crate) fn rename_install(
+    source: &Path,
+    destination: &Path,
+    replace: bool,
+) -> std::io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let source = CString::new(source.as_os_str().as_bytes())?;
     let destination = CString::new(destination.as_os_str().as_bytes())?;
-    let flags = if replace {
-        libc::RENAME_SWAP
-    } else {
-        libc::RENAME_EXCL
+    #[cfg(target_os = "macos")]
+    let result = {
+        let flags = if replace {
+            libc::RENAME_SWAP
+        } else {
+            libc::RENAME_EXCL
+        };
+        // Paths are NUL-terminated, and the verified source is a private
+        // directory on the same volume as the Library.
+        unsafe {
+            libc::renameatx_np(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                destination.as_ptr(),
+                flags,
+            )
+        }
     };
-    // Paths are NUL-terminated, and the verified source is a private
-    // directory on the same volume as the Library.
-    let result = unsafe {
-        libc::renameatx_np(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            destination.as_ptr(),
-            flags,
-        )
+    #[cfg(target_os = "linux")]
+    let result = {
+        let flags: libc::c_uint = if replace {
+            libc::RENAME_EXCHANGE
+        } else {
+            libc::RENAME_NOREPLACE
+        };
+        unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                destination.as_ptr(),
+                flags,
+            )
+        }
     };
     if result == 0 {
         Ok(())
@@ -315,7 +340,17 @@ pub fn sheet(
     parent: gpui::AnyWindowHandle,
     cx: &mut AsyncApp,
 ) -> Option<async_channel::Receiver<Choice>> {
-    if gpui_macos::child_window::would_hold() {
+    let held_by_child_window = {
+        #[cfg(target_os = "macos")]
+        {
+            gpui_macos::child_window::would_hold()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    };
+    if held_by_child_window {
         return None;
     }
     let (tx, rx) = async_channel::bounded(1);

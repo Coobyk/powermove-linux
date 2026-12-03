@@ -1,7 +1,9 @@
 //! Library-owned, bounded raster covers. One shared headless renderer & font
 //! system per capture pass; no native window, no recurring timer, and
 //! progressive per-panel streaming so covers appear immediately.
-use super::panel_library::{Origin, PanelCard, panel_size};
+#[cfg(target_os = "macos")]
+mod macos_capture {
+use super::super::panel_library::{Origin, PanelCard, panel_size};
 use crate::v4_view::{Natives, SurfaceView};
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, Publication};
@@ -321,6 +323,38 @@ mod tests {
         assert_ne!(first, cache_stamp("panel-v1", "light", b"project-v1"));
         assert_ne!(first, cache_stamp("panel-v1", "dark", b"project-v2"));
     }
+}
+}
+
+#[cfg(target_os = "macos")]
+pub(super) use macos_capture::{capture, capture_streaming};
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn capture(
+    _kernel: pm_kernel::KernelHandle,
+    _project: Option<String>,
+    _cards: Vec<super::panel_library::PanelCard>,
+    _live: std::collections::HashMap<String, pm_builtins::Publication>,
+    _tokens: pm_design::Tokens,
+    _dir: std::path::PathBuf,
+    _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::collections::HashMap<String, Vec<u8>> {
+    std::collections::HashMap::new()
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn capture_streaming(
+    _kernel: pm_kernel::KernelHandle,
+    _project: Option<String>,
+    _cards: Vec<super::panel_library::PanelCard>,
+    _live: std::collections::HashMap<String, pm_builtins::Publication>,
+    _tokens: pm_design::Tokens,
+    _dir: std::path::PathBuf,
+    _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _on_image: impl FnMut(String, Vec<u8>) + Send + 'static,
+) {
 }
 
 /// Whether a cover is one flat colour almost everywhere (an empty panel's

@@ -30,8 +30,8 @@
 //! picture ([`Settler::dead`]).
 
 use crate::render::{FrameSpec, Scene};
+use crate::surface_export::ExportedSurface;
 use anyhow::Result;
-use pm_gpu::bridge_out::surface::ExportedSurface;
 use pm_render::slices::{Gate, Slices};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -378,7 +378,10 @@ fn run(
     // Below the worker's frames, which a person watches land; above jobs.
     // SAFETY: affects only the calling thread.
     unsafe {
+        #[cfg(target_vendor = "apple")]
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
+        #[cfg(target_os = "linux")]
+        libc::setpriority(libc::PRIO_PROCESS, 0, 0);
     }
     let mut renderer = pm_render::Renderer::new(device, queue);
     // A document's effects (the built-in ones with them) are installed
@@ -398,7 +401,7 @@ fn run(
             Ok(message) => message,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if !std::mem::replace(&mut idle, true) {
-                    objc2::rc::autoreleasepool(|_| {
+                    crate::autoreleasepool(|_| {
                         renderer.release_idle_targets();
                         renderer.release_idle_media();
                         renderer.trim(0);
@@ -418,7 +421,7 @@ fn run(
         idle = false;
         match message {
             Message::Forget => {
-                objc2::rc::autoreleasepool(|_| renderer.release_project_memory());
+                crate::autoreleasepool(|_| renderer.release_project_memory());
                 configure(&mut renderer, budget);
                 (document, fonts) = (None, None);
             }
@@ -427,7 +430,7 @@ fn run(
                 configure(&mut renderer, budget);
             }
             Message::Release => {
-                objc2::rc::autoreleasepool(|_| {
+                crate::autoreleasepool(|_| {
                     renderer.release_idle_targets();
                     renderer.release_idle_media();
                     renderer.trim(0);
@@ -437,7 +440,7 @@ fn run(
                 // A release asked before this picture is not about it.
                 shared.abort.store(false, Ordering::Release);
                 let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    objc2::rc::autoreleasepool(|_| {
+                    crate::autoreleasepool(|_| {
                         draw(
                             &mut renderer,
                             &mut document,

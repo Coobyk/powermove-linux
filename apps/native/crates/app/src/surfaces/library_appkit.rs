@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! The New Project sheet's AppKit controls.
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_foundation::NSString;

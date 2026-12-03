@@ -52,6 +52,10 @@ pub fn install() {
         STACK_HIGH.store(top, Ordering::Relaxed);
         MAIN.store(libc::pthread_mach_thread_np(me), Ordering::Relaxed);
     }
+    // No Mach thread id off macOS: a nonzero sentinel marks the main thread
+    // installed (stack sampling stays a no-op there).
+    #[cfg(not(target_os = "macos"))]
+    MAIN.store(1, Ordering::Relaxed);
     beat();
     QUEUE_BEAT.store(now_ms(), Ordering::Relaxed);
     #[cfg(target_os = "macos")]

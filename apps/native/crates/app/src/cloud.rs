@@ -8,9 +8,8 @@
 //! the built-in facts. Every request runs on one service worker, so an
 //! exchange, its save and the refresh never interleave.
 use crate::cloud_human::{self, HumanGate};
+use crate::platform::{NSWindow, Retained};
 use gpui::{App, AsyncApp, Global};
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
 use pm_agents::inference::{Billing, BillingAnswer};
 use pm_compat_runner::store_install;
 use pm_services::{
@@ -90,6 +89,27 @@ impl Keychain {
             account.into(),
             None,
             Box::new(keychain::Mac),
+        )
+    }
+    /// Linux keeps the account session in the profile secret store: one
+    /// owner-only file per item, with no desktop-keyring prompt or dependency.
+    #[cfg(not(target_os = "macos"))]
+    pub fn for_app(profile: &Path) -> Self {
+        Self::with_items(
+            "com.powermove.native Powermove Cloud".into(),
+            "session".into(),
+            None,
+            Box::new(ProfileItems::new(profile)),
+        )
+    }
+    /// `<bundle id> <name>` / `account` in the profile secret store.
+    #[cfg(not(target_os = "macos"))]
+    pub fn named_with_profile(profile: &Path, name: &str, account: &str) -> Self {
+        Self::with_items(
+            format!("com.powermove.native {name}"),
+            account.into(),
+            None,
+            Box::new(ProfileItems::new(profile)),
         )
     }
     pub fn with_items(
@@ -219,6 +239,74 @@ impl Items for ProfileItems {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(crate) mod keychain {
+    use std::path::PathBuf;
+
+    fn dir() -> Result<PathBuf, String> {
+        if let Ok(path) = std::env::var("PM_KEYCHAIN_DIR") {
+            return Ok(PathBuf::from(path));
+        }
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .ok_or_else(|| "cannot determine Linux secret storage directory".to_owned())?;
+        Ok(base.join("powermove/keychain"))
+    }
+
+    fn key_path(service: &str, account: &str) -> Result<PathBuf, String> {
+        let enc = |s: &str| {
+            s.bytes()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        Ok(dir()?.join(format!("{}_{}.bin", enc(service), enc(account))))
+    }
+
+    pub fn read(service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+        let path = key_path(service, account)?;
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("Secret read failed: {e}")),
+        }
+    }
+
+    pub fn delete(service: &str, account: &str) -> Result<(), String> {
+        let path = key_path(service, account)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("Secret delete failed: {e}")),
+        }
+    }
+
+    pub fn write(service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = key_path(service, account)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Secret dir failed: {e}"))?;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+        std::fs::write(&path, bytes).map_err(|e| format!("Secret write failed: {e}"))?;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        Ok(())
+    }
+
+    pub struct Mac;
+    impl super::Items for Mac {
+        fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+            read(service, account)
+        }
+        fn write(&self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+            write(service, account, bytes)
+        }
+        fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+            delete(service, account)
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) mod keychain {
     use std::{ffi::c_void, ptr};
@@ -289,7 +377,9 @@ pub(crate) mod keychain {
     /// falling through to the real one (`pm_agents::edge::keychain_mode`).
     fn fake() -> Option<Box<dyn pm_agents::edge::Secrets>> {
         use pm_agents::edge::{KeychainMode, RefusedKeychain, keychain_mode};
-        let vars = std::env::vars().filter(|(k, _)| k.starts_with("PM_")).collect();
+        let vars = std::env::vars()
+            .filter(|(k, _)| k.starts_with("PM_"))
+            .collect();
         match keychain_mode(&vars) {
             KeychainMode::Real => None,
             KeychainMode::Fake(store) => Some(Box::new(store)),
@@ -1441,8 +1531,10 @@ mod review {
             }
             ("GET", "/v1/me") => {
                 let handle = HANDLE.lock().unwrap().clone();
-                Ok(json!({"user":{"id":"review","email":EMAIL.lock().unwrap().clone()},
-                    "publisher":{"handle":(!handle.is_empty()).then_some(handle)}}))
+                Ok(
+                    json!({"user":{"id":"review","email":EMAIL.lock().unwrap().clone()},
+                    "publisher":{"handle":(!handle.is_empty()).then_some(handle)}}),
+                )
             }
             // A new account's handle; "taken" is someone else's.
             ("POST", "/v1/me/handle") => match body["handle"].as_str() {
@@ -1946,6 +2038,7 @@ pub fn billing_returned(status: &str, cx: &mut App) {
 }
 /// The app became active: while Checkout or the Portal is open, or when
 /// the plan was read a while ago, it is read again.
+#[cfg(target_os = "macos")]
 fn follow_activation(cx: &mut App) {
     use objc2_app_kit::NSApplicationDidBecomeActiveNotification;
     let (tx, rx) = async_channel::unbounded::<()>();
@@ -2015,6 +2108,10 @@ pub fn sign_out(cx: &mut App) {
     })
     .detach();
 }
+
+#[cfg(not(target_os = "macos"))]
+fn follow_activation(_: &mut App) {}
+
 /// Settings › Account › Remember Installs on This Account.
 pub fn set_remember(remember: bool, cx: &mut App) {
     if cx.has_global::<Cloud>() {

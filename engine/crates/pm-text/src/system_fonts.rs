@@ -32,6 +32,16 @@ pub fn epoch() -> u64 {
 static READ: Mutex<Vec<(PathBuf, FileVersion)>> = Mutex::new(Vec::new());
 /// How many times the installed fonts were listed ([`available_files`]).
 static LISTINGS: AtomicU64 = AtomicU64::new(0);
+/// Font files registered for this process only on platforms without a
+/// process-scoped system registration API.
+static PROCESS_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+pub(crate) fn process_registered_files() -> Vec<PathBuf> {
+    PROCESS_FILES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 
 /// A registry read the font file at `path` when it was `version` (it keeps
 /// those bytes until the installed fonts change).
@@ -156,7 +166,29 @@ pub fn available_files() -> Vec<PathBuf> {
             files
         })
     }
-    #[cfg(not(all(target_os = "macos", feature = "system")))]
+    #[cfg(all(target_os = "linux", feature = "system"))]
+    {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let mut files: Vec<PathBuf> = db
+            .faces()
+            .filter_map(|face| match &face.source {
+                fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                    Some(path.clone())
+                }
+                fontdb::Source::Binary(_) => None,
+            })
+            .chain(process_registered_files())
+            .map(one_spelling)
+            .collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", feature = "system"),
+        all(target_os = "linux", feature = "system")
+    )))]
     Vec::new()
 }
 
@@ -306,7 +338,7 @@ impl Fence {
 /// Whether `path` is one of the operating system's own font files, on its
 /// sealed, read-only volume: no font manager or user puts a file there.
 fn sealed(path: &std::path::Path) -> bool {
-    path.starts_with("/System/Library")
+    path.starts_with("/System/Library") || path.starts_with("/usr/share/fonts")
 }
 
 /// Makes the fonts of the file at `path` available to this process only
@@ -358,9 +390,36 @@ fn scope_process(path: &std::path::Path, register: bool) -> Result<(), String> {
             }
         })
     }
-    #[cfg(not(all(target_os = "macos", feature = "system")))]
+    #[cfg(all(target_os = "linux", feature = "system"))]
+    {
+        if register {
+            let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            read_fonts::FileRef::new(&data)
+                .map_err(|_| format!("{} is not a font", path.display()))?;
+            let path = one_spelling(path.to_path_buf());
+            let mut files = PROCESS_FILES.lock().unwrap_or_else(|e| e.into_inner());
+            if !files.contains(&path) {
+                files.push(path);
+                changed();
+            }
+            Ok(())
+        } else {
+            let path = one_spelling(path.to_path_buf());
+            let mut files = PROCESS_FILES.lock().unwrap_or_else(|e| e.into_inner());
+            let before = files.len();
+            files.retain(|p| p != &path);
+            if files.len() != before {
+                changed();
+            }
+            Ok(())
+        }
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", feature = "system"),
+        all(target_os = "linux", feature = "system")
+    )))]
     {
         let _ = (path, register);
-        Err("the native font registry is macOS only".into())
+        Err("the native font registry is disabled".into())
     }
 }

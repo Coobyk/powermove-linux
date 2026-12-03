@@ -147,13 +147,15 @@ pub fn coding_tools(access: Access) -> Vec<Tool<'static>> {
             // Skill, Agent, Task + ask_user_question; no shell, fs, web or external MCP.
             !editor || matches!(*name, "ask_user_question" | "agent" | "skill")
         })
-        .map(|&(name, description, input_schema_json, idempotent, writes)| Tool {
-            name,
-            description,
-            input_schema_json,
-            idempotent,
-            writes,
-        })
+        .map(
+            |&(name, description, input_schema_json, idempotent, writes)| Tool {
+                name,
+                description,
+                input_schema_json,
+                idempotent,
+                writes,
+            },
+        )
         .collect()
 }
 
@@ -244,8 +246,8 @@ pub(super) fn call(
     input: &str,
     ctx: &mut Context<'_>,
 ) -> Result<Outcome, String> {
-    let args: Value =
-        serde_json::from_str(input).map_err(|e| format!("Invalid JSON arguments for {name}: {e}"))?;
+    let args: Value = serde_json::from_str(input)
+        .map_err(|e| format!("Invalid JSON arguments for {name}: {e}"))?;
     if ctx.halt.load(Ordering::Acquire) {
         return Err("The turn was stopped before this tool ran.".into());
     }
@@ -345,7 +347,11 @@ fn within_workspace(workspace: &Path, target: &Path) -> bool {
     tgt.starts_with(&ws)
 }
 
-fn require_write_permission(ctx: &mut Context<'_>, target: &Path, verb: &str) -> Result<(), String> {
+fn require_write_permission(
+    ctx: &mut Context<'_>,
+    target: &Path,
+    verb: &str,
+) -> Result<(), String> {
     if ctx.access == Access::Editor {
         return Err("File writes are outside Editor access. Ask the user to change Access.".into());
     }
@@ -366,7 +372,9 @@ fn require_write_permission(ctx: &mut Context<'_>, target: &Path, verb: &str) ->
 
 fn run_shell(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<Outcome, String> {
     if ctx.access == Access::Editor {
-        return Err("Shell commands are outside Editor access. Ask the user to change Access.".into());
+        return Err(
+            "Shell commands are outside Editor access. Ask the user to change Access.".into(),
+        );
     }
     let action = args["action"].as_str().unwrap_or("run");
     match action {
@@ -407,7 +415,11 @@ fn run_shell(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<O
             return wait_shell(state, sid.to_owned(), sh, yield_ms, None, ctx);
         }
         "run" => {}
-        other => return Err(format!("Unsupported shell action '{other}'. Use run, interact, or stop.")),
+        other => {
+            return Err(format!(
+                "Unsupported shell action '{other}'. Use run, interact, or stop."
+            ));
+        }
     }
 
     let command = args["command"]
@@ -421,7 +433,10 @@ fn run_shell(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<O
         .map(|p| resolve_path(ctx.workspace, p))
         .unwrap_or_else(|| ctx.workspace.to_path_buf());
     if !cwd.exists() {
-        return Err(format!("Working directory does not exist: {}", cwd.display()));
+        return Err(format!(
+            "Working directory does not exist: {}",
+            cwd.display()
+        ));
     }
     // Same approval rules as Claude Code / Codex:
     // Computer -> allow; Project Auto -> allow; Project Supervised -> ask approval card.
@@ -646,17 +661,17 @@ fn read_file(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
-    let start = args["start_line"]
-        .as_u64()
-        .unwrap_or(1)
-        .max(1) as usize;
+    let start = args["start_line"].as_u64().unwrap_or(1).max(1) as usize;
     let count = args["line_count"].as_u64().unwrap_or(400).min(2000) as usize;
     let from = (start - 1).min(total);
     let to = (from + count).min(total);
     let mut out = String::new();
     for (i, line) in lines[from..to].iter().enumerate() {
         if out.len() >= MAX_READ_BYTES {
-            out.push_str(&format!("... [truncated at {} KB]\n", MAX_READ_BYTES / 1024));
+            out.push_str(&format!(
+                "... [truncated at {} KB]\n",
+                MAX_READ_BYTES / 1024
+            ));
             break;
         }
         out.push_str(&format!("{:>5}| {}\n", from + i + 1, line));
@@ -840,7 +855,9 @@ fn glob_files(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
             .unwrap_or(&p)
             .to_string_lossy()
             .replace('\\', "/");
-        if glob_match(pattern, &rel) || (!pattern.contains('/') && glob_match(&format!("**/{pattern}"), &rel)) {
+        if glob_match(pattern, &rel)
+            || (!pattern.contains('/') && glob_match(&format!("**/{pattern}"), &rel))
+        {
             matched.push(rel);
         }
     }
@@ -899,7 +916,9 @@ fn grep_files(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
         {
             continue;
         }
-        let Ok(meta) = fs::metadata(&file) else { continue };
+        let Ok(meta) = fs::metadata(&file) else {
+            continue;
+        };
         if meta.len() > 2 * 1024 * 1024 {
             continue;
         }
@@ -920,7 +939,11 @@ fn grep_files(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
                 } else {
                     rel.clone()
                 };
-                matches.push(format!("{shown_path}:{}: {}", idx + 1, clip_utf8(line, 400)));
+                matches.push(format!(
+                    "{shown_path}:{}: {}",
+                    idx + 1,
+                    clip_utf8(line, 400)
+                ));
                 if matches.len() >= max_results {
                     break;
                 }
@@ -933,6 +956,13 @@ fn grep_files(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
         matches.join("\n")
     }))
 }
+
+#[cfg(target_os = "macos")]
+const WEB_PLATFORM: &str = "(Macintosh; Intel Mac OS X 10_15_7)";
+#[cfg(target_os = "linux")]
+const WEB_PLATFORM: &str = "(X11; Linux x86_64)";
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const WEB_PLATFORM: &str = "(X11; Unix)";
 
 // ---------------------------------------------------------------------------
 // web_fetch & web_search (full network freedom in Project/Computer)
@@ -998,7 +1028,7 @@ fn web_search(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
     let max_results = args["max_results"].as_u64().unwrap_or(5).clamp(1, 10) as usize;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Powermove-Aero/1.0")
+        .user_agent(format!("Mozilla/5.0 {WEB_PLATFORM} Powermove-Aero/1.0"))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
     let mut url = url::Url::parse("https://html.duckduckgo.com/html/")
@@ -1081,7 +1111,11 @@ fn parse_ddg_html(html: &str, limit: usize) -> Vec<Value> {
         let href = extract_attr(rest, "href=\"").unwrap_or_default();
         let title = rest
             .find('>')
-            .and_then(|s| rest[s + 1..].find("</a>").map(|e| strip_html(&rest[s + 1..s + 1 + e])))
+            .and_then(|s| {
+                rest[s + 1..]
+                    .find("</a>")
+                    .map(|e| strip_html(&rest[s + 1..s + 1 + e]))
+            })
             .unwrap_or_default();
         let snippet = rest
             .find("class=\"result__snippet\"")
@@ -1169,7 +1203,11 @@ fn ask_user_question(args: &Value, ctx: &mut Context<'_>) -> Result<ToolResult, 
 // agent (sub-agents backed by a real child Aero Runtime)
 // ---------------------------------------------------------------------------
 
-fn run_subagent(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<ToolResult, String> {
+fn run_subagent(
+    state: &mut State,
+    args: &Value,
+    ctx: &mut Context<'_>,
+) -> Result<ToolResult, String> {
     if ctx.subagent_depth >= 1 {
         return Err("Sub-agents cannot spawn nested sub-agents.".into());
     }
@@ -1182,9 +1220,7 @@ fn run_subagent(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Resul
     if action == "close" {
         let name = args["agent"].as_str().unwrap_or("default");
         state.subagents.remove(name);
-        return Ok(ToolResult::text(
-            json!({"closed": name}).to_string(),
-        ));
+        return Ok(ToolResult::text(json!({"closed": name}).to_string()));
     }
     let agent_name = args["agent"]
         .as_str()
@@ -1264,7 +1300,12 @@ fn run_subagent(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Resul
                 ask_user: ctx.ask_user,
                 subagent_depth: ctx.subagent_depth + 1,
             };
-            let res = call(&mut child_state, tool.name(), tool.input_json(), &mut sub_ctx);
+            let res = call(
+                &mut child_state,
+                tool.name(),
+                tool.input_json(),
+                &mut sub_ctx,
+            );
             match res {
                 Ok(out) => {
                     let _ = answer_tool(tool, &out.result.text, &[], false);
@@ -1398,11 +1439,13 @@ fn run_skill(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
             } else {
                 return Err("skill read requires name or path.".into());
             };
-            let text =
-                fs::read_to_string(&path).map_err(|e| format!("Cannot read skill {}: {e}", path.display()))?;
+            let text = fs::read_to_string(&path)
+                .map_err(|e| format!("Cannot read skill {}: {e}", path.display()))?;
             Ok(ToolResult::text(clip_utf8(&text, MAX_READ_BYTES)))
         }
-        other => Err(format!("Unsupported skill action '{other}'. Use list or read.")),
+        other => Err(format!(
+            "Unsupported skill action '{other}'. Use list or read."
+        )),
     }
 }
 
@@ -1467,7 +1510,9 @@ fn run_mcp(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
      -> Result<Value, String> {
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         writeln!(stdin, "{msg}").map_err(|e| format!("MCP write failed: {e}"))?;
-        stdin.flush().map_err(|e| format!("MCP flush failed: {e}"))?;
+        stdin
+            .flush()
+            .map_err(|e| format!("MCP flush failed: {e}"))?;
         let mut line = String::new();
         loop {
             line.clear();
@@ -1504,10 +1549,7 @@ fn run_mcp(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .ok_or("mcp call requires tool name.")?;
-            let arguments = args
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
             rpc(
                 &mut stdin,
                 &mut reader,
@@ -1519,7 +1561,9 @@ fn run_mcp(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
         other => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("Unsupported mcp action '{other}'. Use list, tools, or call."));
+            return Err(format!(
+                "Unsupported mcp action '{other}'. Use list, tools, or call."
+            ));
         }
     };
     let _ = child.kill();

@@ -124,9 +124,7 @@ impl Backend {
     /// Code), each row the method, signed in or out with its name (keys
     /// masked), and the action.
     fn providers_rows(&self) -> Vec<Value> {
-        let row = |id: &str, group: &str, label: &str| {
-            json!({"id":format!("providers.{id}"),"section":"providers","group":group,"label":label,"control":"status"})
-        };
+        let row = |id: &str, group: &str, label: &str| json!({"id":format!("providers.{id}"),"section":"providers","group":group,"label":label,"control":"status"});
         let action = |mut row: Value, action: &str, label: &str, detail: String| {
             row["control"] = json!("action");
             row["action"] = json!(action);
@@ -217,7 +215,10 @@ impl Backend {
                     row("openai", OPENAI, "Sign in with ChatGPT"),
                     "providers.openai.sign-out",
                     "Cancel",
-                    status.detail.clone().unwrap_or_else(|| "Finish signing in in your browser.".into()),
+                    status
+                        .detail
+                        .clone()
+                        .unwrap_or_else(|| "Finish signing in in your browser.".into()),
                 ),
                 status,
             )),
@@ -254,7 +255,11 @@ impl Backend {
         if let Some(accounts) = &accounts {
             let claude = accounts.status(Provider::Claude);
             let terms = "Used by Claude Code.";
-            let who = [claude.email.clone(), claude.plan.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            let who = [claude.email.clone(), claude.plan.clone()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
             let r = match claude.state {
                 State::Connected => {
                     let mut r = action(
@@ -305,7 +310,9 @@ impl Backend {
                     row("claude", ANTHROPIC, "Sign in with Claude"),
                     "providers.claude.sign-in",
                     "Sign In…",
-                    format!("{} {terms}", claude.detail.clone().unwrap_or_default()).trim().to_owned(),
+                    format!("{} {terms}", claude.detail.clone().unwrap_or_default())
+                        .trim()
+                        .to_owned(),
                 ),
             };
             rows.push(r);
@@ -319,7 +326,11 @@ impl Backend {
                         _ => format!(
                             "{masked} · {} {}. {used}",
                             key.models.len(),
-                            if key.models.len() == 1 { "model" } else { "models" }
+                            if key.models.len() == 1 {
+                                "model"
+                            } else {
+                                "models"
+                            }
                         ),
                     };
                     let mut r = action(
@@ -951,9 +962,10 @@ impl Backend {
                     .as_str()
                     .is_some_and(|a| a.starts_with("storage.")) =>
             {
-                self.native
-                    .platform
-                    .push(("storage.settings".into(), json!({"action":action["action"]})));
+                self.native.platform.push((
+                    "storage.settings".into(),
+                    json!({"action":action["action"]}),
+                ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             Some("row")
@@ -1327,7 +1339,11 @@ impl Backend {
                     "providers.anthropic.remove" => accounts.remove_anthropic_key()?,
                     // The secure field is the app's native sheet.
                     kind @ ("providers.openai.key" | "providers.anthropic.key") => {
-                        let which = if kind == "providers.openai.key" { "openai" } else { "anthropic" };
+                        let which = if kind == "providers.openai.key" {
+                            "openai"
+                        } else {
+                            "anthropic"
+                        };
                         self.native.platform.push((
                             "command".into(),
                             json!({"name": format!("providerKey.{which}")}),
@@ -1368,8 +1384,11 @@ impl Backend {
                 let id = action["id"].as_str().ok_or("Extension id")?;
                 let state = self.kernel.state();
                 let entry = state.extensions.get(id).ok_or("Unknown extension")?;
-                if !entry.installed || !entry.enabled || entry.stopped_this_run()
-                    || crate::models::extension_attention(entry.source.get("hostRecord")) != Some("error")
+                if !entry.installed
+                    || !entry.enabled
+                    || entry.stopped_this_run()
+                    || crate::models::extension_attention(entry.source.get("hostRecord"))
+                        != Some("error")
                 {
                     return Err("This extension cannot be reloaded here.".into());
                 }
@@ -2431,6 +2450,9 @@ mod agent_client_tests {
             "notes":{},
             "errors":{"claude-code":"Claude Code could not change its settings."}}));
         assert_eq!(rows[0]["id"], "agents.claude-code");
-        assert_eq!(rows[0]["error"], "Claude Code could not change its settings.");
+        assert_eq!(
+            rows[0]["error"],
+            "Claude Code could not change its settings."
+        );
     }
 }

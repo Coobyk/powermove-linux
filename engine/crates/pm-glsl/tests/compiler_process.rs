@@ -15,7 +15,7 @@ const SRC: &str = "#version 300 es\nprecision highp float;in vec2 v_uv;uniform v
 // stress below uses its own pool and remains concurrent.
 static DEFAULT_POOL_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn pool(n: usize) -> Pool {
-    Pool::new(PathBuf::from(env!("CARGO_BIN_EXE_pm-glsl-compiler")), n)
+    Pool::new(PathBuf::from(std::env::var("CARGO_BIN_EXE_pm-glsl-compiler").unwrap()), n)
 }
 fn request(source: &str) -> Request {
     Request::Prepare {

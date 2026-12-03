@@ -3,6 +3,8 @@
 //! window on the same rectangle, as the stage's lights go down and the stage
 //! leaves), then the hand-off into the app. Also the intro replayed from Help
 //! and `--replay-onboarding`.
+#[cfg(target_os = "macos")]
+mod macos_stage {
 use gpui::{AnyWindowHandle, AppContext, Bounds, Entity, WindowHandle};
 use pm_shell::{
     stage::{
@@ -276,3 +278,33 @@ pub fn replay(cx: &mut gpui::App) {
         Err(error) => eprintln!("The Welcome intro could not open: {error:#}"),
     }
 }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos_stage::*;
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone)]
+pub struct StageWindow;
+
+#[cfg(not(target_os = "macos"))]
+impl StageWindow {
+    pub fn activate(&self, _cx: &mut gpui::App) {}
+    pub fn set_frame(&self, _frame: pm_shell::welcome::Frame, _cx: &mut gpui::App) {}
+    pub fn hand_off(&self, _cx: &mut gpui::App) {}
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn open<F>(
+    _frame: pm_shell::welcome::Frame,
+    _on_action: pm_shell::welcome_view::OnAction,
+    _intro: bool,
+    _quits: bool,
+    _on_sound: F,
+    _cx: &mut gpui::App,
+) -> anyhow::Result<StageWindow> {
+    Err(anyhow::anyhow!("first-run stage is only available on macOS"))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn replay(_cx: &mut gpui::App) {}

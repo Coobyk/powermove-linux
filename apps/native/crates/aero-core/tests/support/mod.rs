@@ -536,6 +536,7 @@ pub const SYNTHETIC_CREDENTIALS: [pm_aero_core::Credential<'static>; 3] = [
 ];
 
 /// Threads in this process.
+#[cfg(target_os = "macos")]
 pub fn thread_count() -> i32 {
     // SAFETY: an all-zero proc_taskinfo is valid; the call writes at most
     // its size.
@@ -552,6 +553,27 @@ pub fn thread_count() -> i32 {
         assert_eq!(got, size, "proc_pidinfo");
         info.pti_threadnum
     }
+}
+
+/// Threads in this process, from `/proc/self/status` on Linux.
+#[cfg(target_os = "linux")]
+pub fn thread_count() -> i32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Threads:"))?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .expect("/proc/self/status Threads")
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn thread_count() -> i32 {
+    0
 }
 
 /// Drives one runtime: waits on its ready fd, drains its events and serves

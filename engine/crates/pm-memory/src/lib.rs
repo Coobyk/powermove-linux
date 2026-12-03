@@ -187,6 +187,79 @@ pub fn usage() -> LeaseCategories {
     }
     out
 }
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LinuxMemory {
+    total: u64,
+    available: u64,
+    process_rss: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_meminfo() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let field = |name: &str| {
+        text.lines().find_map(|line| {
+            line.strip_prefix(name)
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|kb| kb.parse::<u64>().ok())
+                .map(|kb| kb.saturating_mul(1024))
+        })
+    };
+    Some((field("MemTotal:")?, field("MemAvailable:")?))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_rss() -> Option<u64> {
+    // VmRSS is directly byte-consistent and independent of the caller's page
+    // size assumptions; statm is the kernel's lower-level fallback.
+    if let Ok(text) = std::fs::read_to_string("/proc/self/status")
+        && let Some(kb) = text.lines().find_map(|line| {
+            line.strip_prefix("VmRSS:")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|kb| kb.parse::<u64>().ok())
+        })
+    {
+        return Some(kb.saturating_mul(1024));
+    }
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let resident_pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    // SAFETY: sysconf has no preconditions and returns -1 on failure.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    (page_size > 0).then_some(resident_pages.saturating_mul(page_size as u64))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_memory() -> Option<LinuxMemory> {
+    let (total, available) = linux_meminfo()?;
+    Some(LinuxMemory {
+        total,
+        available,
+        process_rss: linux_process_rss().unwrap_or(0),
+    })
+}
+
+/// Linux pressure combines system headroom with this process's resident
+/// footprint. MemAvailable is the kernel's reclaim-aware estimate; RSS keeps
+/// a large renderer/cache footprint from treating itself as cost-free.
+#[cfg(target_os = "linux")]
+fn linux_pressure(memory: LinuxMemory) -> Pressure {
+    if memory.total == 0 {
+        return Pressure::Normal;
+    }
+    let available = memory.available.min(memory.total);
+    let rss = memory.process_rss.min(memory.total);
+    let critical_available = (memory.total / 20).clamp(256 * MIB, 2 * 1024 * MIB);
+    let warning_available = (memory.total / 8).clamp(512 * MIB, 4 * 1024 * MIB);
+    if available <= critical_available || rss >= memory.total / 2 {
+        Pressure::Critical
+    } else if available <= warning_available || rss >= memory.total / 4 {
+        Pressure::Warning
+    } else {
+        Pressure::Normal
+    }
+}
+
 fn default_budget() -> u64 {
     let mut ram = 0u64;
     #[cfg(target_os = "macos")]
@@ -200,10 +273,14 @@ fn default_budget() -> u64 {
             0,
         );
     }
+    #[cfg(target_os = "linux")]
+    if let Some(memory) = linux_memory() {
+        ram = memory.total;
+    }
     // Leave the rest of a bounded footprint for the document, UI, live JS,
     // driver and in-flight work. Scale smoothly (~1.4% of RAM, 224–384 MiB) so
     // heavy 1080p timelines with overlapping 4K video and 150+ text layers
-    // never thrash caches on 16–32+ GiB Macs.
+    // never thrash caches on 16–32+ GiB machines.
     ((ram >> 30) * 14 * MIB).clamp(224 * MIB, 384 * MIB)
 }
 static ALLOCATOR_RELIEF: OnceLock<fn()> = OnceLock::new();
@@ -274,7 +351,30 @@ fn start_pressure_source() {
         source as usize
     });
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn start_pressure_source() {
+    static START: OnceLock<()> = OnceLock::new();
+    START.get_or_init(|| {
+        // Linux has no dispatch memory-pressure object. Poll the kernel's
+        // reclaim-aware accounting at a low rate and publish transitions in
+        // the same process-local pressure domain as macOS.
+        std::thread::spawn(|| {
+            let mut last = pressure();
+            loop {
+                if let Some(memory) = linux_memory() {
+                    let level = linux_pressure(memory);
+                    if level != last {
+                        simulate_pressure(level);
+                        last = level;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
+    });
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
 fn start_pressure_source() {}
 
 #[cfg(test)]
@@ -331,5 +431,44 @@ mod tests {
         let reqs = g.rebalance();
         assert_eq!(viewer_grant.load(Ordering::Acquire), 224 * MIB);
         assert_eq!(reqs.len(), 13);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pressure_uses_available_memory_and_process_rss() {
+        const GIB: u64 = 1 << 30;
+        let total = 16 * GIB;
+        assert_eq!(
+            linux_pressure(LinuxMemory {
+                total,
+                available: 8 * GIB,
+                process_rss: GIB,
+            }),
+            Pressure::Normal
+        );
+        assert_eq!(
+            linux_pressure(LinuxMemory {
+                total,
+                available: 1900 * MIB,
+                process_rss: GIB,
+            }),
+            Pressure::Warning
+        );
+        assert_eq!(
+            linux_pressure(LinuxMemory {
+                total,
+                available: 700 * MIB,
+                process_rss: GIB,
+            }),
+            Pressure::Critical
+        );
+        assert_eq!(
+            linux_pressure(LinuxMemory {
+                total,
+                available: 8 * GIB,
+                process_rss: 9 * GIB,
+            }),
+            Pressure::Critical
+        );
+        assert!(linux_memory().is_some_and(|m| m.total > 0));
     }
 }

@@ -16,7 +16,124 @@ pub mod animation;
 pub mod avif;
 pub mod exr;
 pub mod icc;
+#[cfg(target_os = "macos")]
 pub mod imageio;
+#[cfg(not(target_os = "macos"))]
+pub mod imageio {
+    use super::{
+        Animation, ImageBackend, ImageFormat, Rgba, StillImage, ffmpeg_still,
+        pool_rgba, raster, rgba_unit,
+    };
+    use crate::error::{MediaError, Result};
+    use crate::pool::FramePool;
+    use pm_protocol::color::{AlphaMode, Transfer};
+    use std::path::Path;
+
+    pub fn pixel_size(path: &Path) -> Result<(u32, u32)> {
+        image::image_dimensions(path).map_err(|e| {
+            MediaError::Image(format!("cannot read dimensions of {}: {e}", path.display()))
+        })
+    }
+
+    pub fn decoded_bytes_estimate(path: &Path) -> Result<usize> {
+        let (w, h) = pixel_size(path)?;
+        Ok((w as usize).saturating_mul(h as usize).saturating_mul(4))
+    }
+
+    pub fn preview_bytes_estimate(path: &Path, edge: u32) -> Result<usize> {
+        let whole = decoded_bytes_estimate(path)?;
+        let (w, h) = pixel_size(path)?;
+        let ratio = (f64::from(edge) / f64::from(w.max(h).max(1))).min(1.0);
+        Ok(((whole as f64) * ratio * ratio).ceil() as usize)
+    }
+
+    pub fn has_gain_map(_path: &Path) -> Result<bool> {
+        Ok(false)
+    }
+
+    pub fn animation(_path: &Path) -> Result<Option<Animation>> {
+        Ok(None)
+    }
+
+    pub fn read_still(
+        path: &Path,
+        pool: &FramePool,
+        format: ImageFormat,
+        _hdr: bool,
+    ) -> Result<StillImage> {
+        read_frame(path, 0, pool, format)
+    }
+
+    pub fn read_frame(
+        path: &Path,
+        index: usize,
+        pool: &FramePool,
+        format: ImageFormat,
+    ) -> Result<StillImage> {
+        if index > 0 {
+            return Err(MediaError::Image(format!(
+                "animated frame {index} requires macOS ImageIO for {}",
+                path.display()
+            )));
+        }
+        raster::read(path, pool, format).or_else(|_| ffmpeg_still(path, pool))
+    }
+
+    pub fn read_preview(path: &Path, pool: &FramePool, _max_edge: u32) -> Result<StillImage> {
+        super::read(path, pool)
+    }
+
+    pub fn convert_to_linear_srgb(
+        still: &StillImage,
+        pool: &FramePool,
+        alpha: AlphaMode,
+    ) -> Result<StillImage> {
+        let unit = rgba_unit(&still.frame)?;
+        let (w, h) = (still.frame.format.width, still.frame.format.height);
+        let to_lin = |c: f32| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let mut out = Vec::with_capacity(unit.len());
+        for px in unit.chunks_exact(4) {
+            let a = if matches!(alpha, AlphaMode::Opaque) {
+                1.0
+            } else {
+                px[3]
+            };
+            let (r, g, b) = if matches!(alpha, AlphaMode::Premultiplied) && a > 1e-6 {
+                (px[0] / a, px[1] / a, px[2] / a)
+            } else {
+                (px[0], px[1], px[2])
+            };
+            let (lr, lg, lb) = match still.color.transfer {
+                Transfer::Linear => (r, g, b),
+                _ => (to_lin(r), to_lin(g), to_lin(b)),
+            };
+            out.extend_from_slice(&[lr * a, lg * a, lb * a, a]);
+        }
+        let frame = pool_rgba(pool, w, h, Rgba::F32(&out), true, 32, "linear_srgb".into())?;
+        let mut color = still.color.clone();
+        color.transfer = Transfer::Linear;
+        color.alpha = AlphaMode::Premultiplied;
+        color.icc = None;
+        color.icc_bytes = None;
+        color.icc_class = Some(super::icc::IccClass::ConvertedToSrgb);
+        Ok(StillImage {
+            frame,
+            format: still.format,
+            backend: ImageBackend::ImageCrate,
+            bit_depth: 32,
+            float: true,
+            color,
+            orientation: 1,
+            oriented: true,
+        })
+    }
+}
 pub mod jpeg;
 pub mod png_color;
 pub mod raster;
@@ -254,6 +371,53 @@ pub enum Rendition {
     SdrBase,
 }
 
+/// The pixel size an image is drawn at (after its orientation), read from
+/// its header without decoding it.
+pub fn pixel_size(path: &Path) -> Result<(u32, u32)> {
+    imageio::pixel_size(path)
+}
+
+/// The samples of a packed RGBA frame as 0..1 RGBA (integers over their
+/// maximum code; floats as stored).
+pub fn rgba_unit(f: &crate::frame::DecodedFrame) -> Result<Vec<f32>> {
+    use crate::frame::PlaneFormat;
+    let (w, h) = (f.format.width, f.format.height);
+    let format = f.format.planes[0].format;
+    let max = ((1u32 << f.format.bits.clamp(1, 16)) - 1) as f32;
+    f.with_planes(|pl| {
+        let p = &pl[0];
+        let mut out = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            // SAFETY: the plane holds `height` rows of `stride` bytes.
+            let row = |n: usize| unsafe { std::slice::from_raw_parts(p.ptr.add(y * p.stride), n) };
+            match format {
+                PlaneFormat::Rgba8 => out.extend(row(w * 4).iter().map(|&v| f32::from(v) / max)),
+                PlaneFormat::Rgba16 => out.extend(
+                    row(w * 8)
+                        .chunks_exact(2)
+                        .map(|c| f32::from(u16::from_le_bytes([c[0], c[1]])) / max),
+                ),
+                PlaneFormat::Rgba16Float => out.extend(
+                    row(w * 8)
+                        .chunks_exact(2)
+                        .map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32()),
+                ),
+                _ => out.extend(
+                    row(w * 16)
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                ),
+            }
+        }
+        out
+    })
+}
+
+/// Decode a viewer-sized image without allocating the native-resolution bitmap.
+pub fn read_preview(path: &Path, pool: &FramePool, max_edge: u32) -> Result<StillImage> {
+    imageio::read_preview(path, pool, max_edge)
+}
+
 /// Reads a still (the first frame of an animation); a still with a gain
 /// map as HDR.
 pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
@@ -343,6 +507,7 @@ fn read_native(
         // The `image` crate reads RGB and gray TIFFs only: it fails on
         // palette, YCbCr, and Lab, and turns CMYK into RGB without its
         // profile. ImageIO converts those through their profile.
+        #[cfg(target_os = "macos")]
         ImageFormat::Tiff if !matches!(raster::tiff_photometric(path)?, Some(0..=2)) => {
             imageio::read_frame(path, 0, pool, format)
         }

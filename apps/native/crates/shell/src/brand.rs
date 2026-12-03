@@ -192,6 +192,7 @@ pub fn app_icon(side: f32, dark: bool, scale: f32) -> AnyElement {
     }
 }
 
+#[cfg(target_os = "macos")]
 /// Official Powermove Aerolite wordmark as a cached AppKit `NSImage` at
 /// `height` points (1× and 2× representations), for Settings › Account cards.
 pub fn aerolite_wordmark_ns(

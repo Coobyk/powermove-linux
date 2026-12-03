@@ -631,7 +631,7 @@ impl Scene3dRenderer {
     /// The math mode the programs compile with on `device` (fast when the
     /// device has no passthrough shaders).
     pub fn math_mode(&self, device: &wgpu::Device) -> MathMode {
-        if self.math != MathMode::Fast && pm_gpu::msl::supported(device) {
+        if self.math != MathMode::Fast && crate::glsl::passthrough_msl(device) {
             self.math
         } else {
             MathMode::Fast
@@ -777,7 +777,7 @@ impl Scene3dRenderer {
             }
             s
         };
-        let safe = self.math != MathMode::Fast && pm_gpu::msl::supported(device);
+        let safe = self.math != MathMode::Fast && crate::glsl::passthrough_msl(device);
         let points = params.shader_type == "PointsMaterial";
         let (
             vertex,
@@ -1979,7 +1979,7 @@ impl Scene3dRenderer {
 
     /// Whether a color pass weights its samples ([`super::karis`]).
     fn weighted(&self, device: &wgpu::Device) -> bool {
-        self.samples > 1 && pm_gpu::msl::supported(device)
+        self.samples > 1 && crate::glsl::passthrough_msl(device)
     }
 
     fn output(&self, device: &wgpu::Device, pool: &mut TargetPool, w: u32, h: u32) -> Target {

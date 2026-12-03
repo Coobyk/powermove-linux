@@ -478,7 +478,9 @@ impl Properties {
         let path = PathContext::read(self, model, layer, time);
         let preset = kind == "shape" && data.and_then(|d| d.get("shape")).is_some();
         if let Some(context) = &path {
-            if context.editing && let Some(point) = self.vector_points(context, locked, time) {
+            if context.editing
+                && let Some(point) = self.vector_points(context, locked, time)
+            {
                 sections.push(point);
             }
             sections.push(self.vector_path(model, layer, time, context)?);
@@ -998,7 +1000,8 @@ impl Properties {
         ];
         if added > 0 {
             let unit = if added == 1 { "point" } else { "points" };
-            rows[2]["control"]["options"][0]["label"] = json!(format!("Auto ({added} {unit} added)"));
+            rows[2]["control"]["options"][0]["label"] =
+                json!(format!("Auto ({added} {unit} added)"));
         }
         let mut section = self.vector_section("vector-morph", "Morph", rows);
         let from_name = model

@@ -33,7 +33,6 @@ resvg = { version = "=0.48.1", default-features = false, features = ["text", "sy
 
 [dev-dependencies]
 pm-protocol = { path = "../../../../engine/crates/pm-protocol" }
-libc = "=0.2.186"
 tar = "0.4"
 flate2 = "1"
 regex = "1"
@@ -54,9 +53,13 @@ objc2-av-foundation = { version = "0.3.2", default-features = false, features = 
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMTime"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+libc = "=0.2.186"
 objc2-app-kit = "0.3.2"
 objc2-web-kit = "0.3.2"
 
 [[test]]
 name = "webkit_join"
 harness = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.186"

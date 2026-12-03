@@ -268,6 +268,7 @@ impl BackgroundHasher {
         let worker = std::thread::Builder::new()
             .name("pm-media-hash".into())
             .spawn(move || {
+                #[cfg(target_os = "macos")]
                 unsafe {
                     libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0)
                 };

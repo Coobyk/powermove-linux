@@ -889,11 +889,20 @@ def Xform "Deck" {
         let texture = material["pbrMetallicRoughness"]["baseColorTexture"]["index"]
             .as_u64()
             .unwrap() as usize;
-        let sampler = &doc["samplers"][doc["textures"][texture]["sampler"].as_u64().unwrap() as usize];
+        let sampler =
+            &doc["samplers"][doc["textures"][texture]["sampler"].as_u64().unwrap() as usize];
         (sampler["wrapS"].as_u64(), sampler["wrapT"].as_u64())
     };
-    assert_eq!(wraps(grille), (Some(33071), Some(33071)), "authored clamp across tiled UVs");
-    assert_eq!(wraps(find("Tiled")), (Some(10497), Some(10497)), "authored repeat");
+    assert_eq!(
+        wraps(grille),
+        (Some(33071), Some(33071)),
+        "authored clamp across tiled UVs"
+    );
+    assert_eq!(
+        wraps(find("Tiled")),
+        (Some(10497), Some(10497)),
+        "authored repeat"
+    );
 
     let model = pm_geom3d::gltf::load(&prepared.bytes).unwrap();
     assert!(

@@ -1,10 +1,12 @@
 //! Adapted from engine-host: bounded cached/leased surfaces, nonblocking GPU
 //! completion and exact Metal-device injection. The final consumer is the viewer.
 use crate::policy::{Moment, Output};
+use crate::surface_export::ExportedSurface;
 use crate::trace::{Trace, now};
 use anyhow::{Result, anyhow, bail};
+#[cfg(target_os = "macos")]
 use foreign_types::ForeignTypeRef;
-use pm_gpu::{Gpu, Target, bridge_out::surface::ExportedSurface};
+use pm_gpu::{Gpu, Target};
 use pm_protocol::snapshot::CompatNeed;
 use pm_protocol::{
     color::Precision,
@@ -230,20 +232,23 @@ impl FrameSpec {
     pub(crate) fn wide_viewport(&self, scene: &Scene) -> bool {
         use pm_eval::node::{array, member, truthy};
 
-        let Some(crop) = self.output.crop.filter(|_| {
-            self.moment == Moment::Paused && !self.exact && self.output.is_zoomed()
-        }) else {
+        let Some(crop) = self
+            .output
+            .crop
+            .filter(|_| self.moment == Moment::Paused && !self.exact && self.output.is_zoomed())
+        else {
             return false;
         };
-        if f64::from(crop.canvas_width) * f64::from(crop.canvas_height)
-            * self.scale * self.scale < (12 << 20) as f64
+        if f64::from(crop.canvas_width) * f64::from(crop.canvas_height) * self.scale * self.scale
+            < (12 << 20) as f64
         {
             return false;
         }
         pm_eval::Comp::resolve(&scene.doc, &scene.comp).is_ok_and(|comp| {
             comp.layers().iter().any(|layer| {
                 array(member(Some(layer), "fx")).is_some_and(|fx| {
-                    fx.iter().any(|effect| member(Some(effect), "on").is_none_or(|on| truthy(Some(on))))
+                    fx.iter()
+                        .any(|effect| member(Some(effect), "on").is_none_or(|on| truthy(Some(on))))
                 })
             })
         })
@@ -320,10 +325,13 @@ impl FrameSpec {
         // capture asks for Final itself): a paused frame is not a delivery.
         request.viewer = true;
         #[cfg(test)]
-        SAMPLED
-            .lock()
-            .unwrap()
-            .push((scene.doc.edition(), self.exact, self.moment, self.scale, request.sampling));
+        SAMPLED.lock().unwrap().push((
+            scene.doc.edition(),
+            self.exact,
+            self.moment,
+            self.scale,
+            request.sampling,
+        ));
         #[cfg(test)]
         MEDIA_SAMPLED
             .lock()
@@ -384,8 +392,7 @@ fn static_title(node: &pm_model::Node, depth: usize, remaining: &mut usize) -> b
             }
         }),
         NodeKind::Array(values) => {
-            values.len() <= 64
-                && values.iter().all(|v| static_title(v, depth + 1, remaining))
+            values.len() <= 64 && values.iter().all(|v| static_title(v, depth + 1, remaining))
         }
         NodeKind::String(s) => s.as_bytes().len() <= 4096,
         _ => true,
@@ -581,6 +588,35 @@ fn tone_id(tone: Option<pm_render::OutputTone>) -> u64 {
     format!("{tone:?}").hash(&mut hash);
     hash.finish()
 }
+#[cfg(target_os = "macos")]
+pub type NativeDevice = metal::Device;
+#[cfg(not(target_os = "macos"))]
+pub type NativeDevice = wgpu::Device;
+
+/// The native viewer layer type. macOS viewers attach a CAMetalLayer; Linux
+/// presentation is offscreen, so this is an inert marker preserving the
+/// viewer configuration shape for cross-platform callers.
+#[cfg(target_os = "macos")]
+pub type NativeLayer = metal::MetalLayer;
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug)]
+pub struct NativeLayer(Arc<()>);
+
+#[cfg(not(target_os = "macos"))]
+impl Default for NativeLayer {
+    fn default() -> Self {
+        Self(Arc::new(()))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl NativeLayer {
+    pub fn as_ptr(&self) -> *const std::ffi::c_void {
+        Arc::as_ptr(&self.0).cast()
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn metal_device(gpu: &Gpu) -> metal::Device {
     // HAL owns +1; to_owned retains a separate +1 for metal 0.33 and GPUI.
     unsafe {
@@ -591,13 +627,30 @@ pub fn metal_device(gpu: &Gpu) -> metal::Device {
         .to_owned()
     }
 }
+
+/// The device layers/popouts use on macOS, or the wgpu device itself on
+/// platforms whose presentation is an offscreen texture.
+pub fn native_device(gpu: &Gpu) -> NativeDevice {
+    #[cfg(target_os = "macos")]
+    {
+        metal_device(gpu)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        gpu.device.clone()
+    }
+}
 pub struct Engine {
     pub mastering: crate::color::Mastering,
     gpu: Gpu,
     renderer: Renderer,
-    metal: metal::Device,
+    metal: NativeDevice,
+    #[cfg(target_os = "macos")]
     queue: metal::CommandQueue,
+    #[cfg(target_os = "macos")]
     pipeline: metal::RenderPipelineState,
+    #[cfg(not(target_os = "macos"))]
+    pipeline: wgpu::RenderPipeline,
     pool: Vec<Arc<ExportedSurface>>,
     pub(crate) fonts: Option<pm_render::text::host::RenderFonts>,
     font_generation: Option<u64>,
@@ -620,9 +673,15 @@ pub struct Engine {
     /// How long a look at the media stands (a test holds it open).
     #[cfg(test)]
     pub(crate) media_look: Duration,
+    #[cfg(target_os = "macos")]
     offscreen: Option<metal::Texture>,
+    #[cfg(not(target_os = "macos"))]
+    offscreen: Option<wgpu::Texture>,
     /// A capture of an SDR view: the frame presented without the delivery clip.
+    #[cfg(target_os = "macos")]
     capture_target: Option<metal::Texture>,
+    #[cfg(not(target_os = "macos"))]
+    capture_target: Option<wgpu::Texture>,
     pub cache_enabled: bool,
     /// Document edition and the equivalent edition for setup-only reads.
     setup_edition: Option<(u64, u64)>,
@@ -781,16 +840,68 @@ pub struct Maintained {
     pub idle: bool,
 }
 
+#[cfg(not(target_os = "macos"))]
+pub struct LinuxCommand {
+    pub(crate) buffer: std::sync::Mutex<Option<wgpu::CommandBuffer>>,
+    pub(crate) queue: wgpu::Queue,
+    pub(crate) device: wgpu::Device,
+    pub(crate) submission: std::sync::Mutex<Option<wgpu::SubmissionIndex>>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl std::fmt::Debug for LinuxCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinuxCommand").finish_non_exhaustive()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone)]
+pub struct LinuxReadback {
+    pub(crate) buffer: wgpu::Buffer,
+    pub(crate) device: wgpu::Device,
+    pub(crate) padded_row: usize,
+    pub(crate) row: usize,
+    pub(crate) size: u64,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl std::fmt::Debug for LinuxReadback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinuxReadback").finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub type PlatformCommand = metal::CommandBuffer;
+#[cfg(not(target_os = "macos"))]
+pub type PlatformCommand = LinuxCommand;
+#[cfg(target_os = "macos")]
+pub type PlatformReadback = metal::Buffer;
+#[cfg(not(target_os = "macos"))]
+pub type PlatformReadback = LinuxReadback;
+#[cfg(target_os = "macos")]
+pub type PlatformDrawable = metal::MetalDrawable;
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug)]
+pub struct PlatformDrawable;
+
+#[cfg(target_os = "macos")]
+pub type PlatformCommandStatus = metal::MTLCommandBufferStatus;
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlatformCommandStatus;
+
 pub struct Submission {
-    pub drawable: Option<metal::MetalDrawable>,
+    pub drawable: Option<PlatformDrawable>,
     pub trace: Arc<std::sync::Mutex<Trace>>,
-    pub command: metal::CommandBuffer,
+    pub command: PlatformCommand,
     pub surface: Arc<ExportedSurface>,
-    pub readback: Option<metal::Buffer>,
+    pub readback: Option<PlatformReadback>,
     /// Tests: the presented picture of a capture whose readback skipped the
     /// presentation's SDR clip.
     #[cfg(test)]
-    pub presented: Option<metal::Buffer>,
+    pub presented: Option<PlatformReadback>,
     #[cfg(test)]
     pub before_completed: Option<crate::CompletionHook>,
     pub width: u32,
@@ -804,6 +915,20 @@ pub struct Submission {
     pub compat_late: Vec<CompatNeed>,
 }
 impl Engine {
+    pub(crate) fn gpu_allocated_bytes(&self) -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            self.metal.current_allocated_size()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // wgpu does not expose Vulkan allocator accounting. Report the
+            // engine-owned presentation/readback stores separately and use
+            // zero rather than pretending to know the driver total.
+            0
+        }
+    }
+
     pub fn memory_usage(&self) -> crate::memory::CacheUsage {
         let media = self.renderer.media_usage();
         // With what the settling renderer holds between its pictures.
@@ -838,7 +963,7 @@ impl Engine {
                 + self.renderer.scene3d_resident().map_bytes
                 + settling.geometry,
             binding_bytes: self.renderer.binding_cache_bytes(),
-            gpu_allocated_bytes: self.metal.current_allocated_size(),
+            gpu_allocated_bytes: self.gpu_allocated_bytes(),
             scrub_extra_bytes: self.budgeted_extra,
             // Counted by the service across engine rebuilds.
             project_releases: 0,
@@ -860,7 +985,7 @@ impl Engine {
     }
 
     pub fn release_idle_memory(&mut self) {
-        objc2::rc::autoreleasepool(|_| self.release_idle_memory_inner());
+        crate::autoreleasepool(|_| self.release_idle_memory_inner());
         crate::memory::pressure_relief();
     }
 
@@ -930,7 +1055,7 @@ impl Engine {
 
     pub fn release_project_memory(&mut self) {
         self.renderer.release_kept_decoders();
-        objc2::rc::autoreleasepool(|_| self.release_project_memory_inner());
+        crate::autoreleasepool(|_| self.release_project_memory_inner());
         crate::memory::pressure_relief();
     }
 
@@ -995,7 +1120,7 @@ impl Engine {
     /// cache, reports the usage to the broker, and returns that usage: the
     /// one sample of [`Self::memory_usage`] a loop pass takes.
     pub fn govern_memory(&mut self) -> crate::memory::CacheUsage {
-        objc2::rc::autoreleasepool(|_| self.govern_memory_inner())
+        crate::autoreleasepool(|_| self.govern_memory_inner())
     }
 
     fn govern_memory_inner(&mut self) -> crate::memory::CacheUsage {
@@ -1114,7 +1239,9 @@ impl Engine {
                 .apply_media_lease(pm_media::decode::service::MediaLease {
                     frame_cache: (frames + extra * 6 / 10) as usize,
                     decoders: knob("PM_ABL_DECODERS_MIB")
-                        .map_or((cache * decoder_part / 100) as usize, |m| (m << 20) as usize),
+                        .map_or((cache * decoder_part / 100) as usize, |m| {
+                            (m << 20) as usize
+                        }),
                 });
             self.renderer.set_converted_frame_budget(
                 knob("PM_ABL_CONVERTED_MIB")
@@ -1211,14 +1338,14 @@ impl Engine {
     }
     /// Non-blocking: runs wgpu's completed callbacks, a device loss among them.
     pub fn poll(&self) {
-        objc2::rc::autoreleasepool(|_| {
+        crate::autoreleasepool(|_| {
             let _ = self.gpu.device.poll(wgpu::PollType::Poll);
         });
     }
     pub fn lost(&self) -> bool {
         self.lost.load(std::sync::atomic::Ordering::Acquire)
     }
-    pub fn metal(&self) -> &metal::DeviceRef {
+    pub fn metal(&self) -> &NativeDevice {
         &self.metal
     }
     /// Test hook: lose the device as a removed or reset GPU does.
@@ -1279,34 +1406,118 @@ impl Engine {
                     wgpu::Error::Internal { .. } => lose(&flag, &wake),
                 }
             }));
-        let metal = metal_device(&gpu);
-        let library = metal
-            .new_library_with_source(
-                &format!(
-                    "#define SDR_MIN {:?}\n#define SDR_MAX {:?}\n{}",
-                    pm_color::delivery::SDR_MIN,
-                    pm_color::delivery::SDR_MAX,
-                    include_str!("viewer.metal")
-                ),
-                &metal::CompileOptions::new(),
-            )
-            .map_err(|s| anyhow!(s))?;
-        let desc = metal::RenderPipelineDescriptor::new();
-        let vertex = library
-            .get_function("vs", None)
-            .map_err(anyhow::Error::msg)?;
-        let fragment = library
-            .get_function("fs", None)
-            .map_err(anyhow::Error::msg)?;
-        desc.set_vertex_function(Some(&vertex));
-        desc.set_fragment_function(Some(&fragment));
-        desc.color_attachments()
-            .object_at(0)
-            .unwrap()
-            .set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
-        let pipeline = metal
-            .new_render_pipeline_state(&desc)
-            .map_err(|s| anyhow!(s))?;
+        #[cfg(target_os = "macos")]
+        let (metal, pipeline) = {
+            let metal = metal_device(&gpu);
+            let library = metal
+                .new_library_with_source(
+                    &format!(
+                        "#define SDR_MIN {:?}\n#define SDR_MAX {:?}\n{}",
+                        pm_color::delivery::SDR_MIN,
+                        pm_color::delivery::SDR_MAX,
+                        include_str!("viewer.metal")
+                    ),
+                    &metal::CompileOptions::new(),
+                )
+                .map_err(|s| anyhow!(s))?;
+            let desc = metal::RenderPipelineDescriptor::new();
+            let vertex = library
+                .get_function("vs", None)
+                .map_err(anyhow::Error::msg)?;
+            let fragment = library
+                .get_function("fs", None)
+                .map_err(anyhow::Error::msg)?;
+            desc.set_vertex_function(Some(&vertex));
+            desc.set_fragment_function(Some(&fragment));
+            desc.color_attachments()
+                .object_at(0)
+                .unwrap()
+                .set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
+            let pipeline = metal
+                .new_render_pipeline_state(&desc)
+                .map_err(|s| anyhow!(s))?;
+            (metal, pipeline)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (metal, pipeline) = {
+            let source = include_str!("viewer.wgsl")
+                .replace(
+                    "const SDR_MIN: f32 = -0.05;",
+                    &format!("const SDR_MIN: f32 = {:?}f;", pm_color::delivery::SDR_MIN),
+                )
+                .replace(
+                    "const SDR_MAX: f32 = 1.05;",
+                    &format!("const SDR_MAX: f32 = {:?}f;", pm_color::delivery::SDR_MAX),
+                );
+            let shader = gpu
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("viewer presentation"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+            let layout = gpu
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("viewer presentation"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+            let pipeline_layout =
+                gpu.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("viewer presentation"),
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    });
+            let pipeline = gpu
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("viewer presentation"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: Default::default(),
+                    cache: None,
+                });
+            (gpu.device.clone(), pipeline)
+        };
         let memory_request = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let pending = memory_request.clone();
         // A lease request or a pressure change wakes an idle worker: it
@@ -1354,6 +1565,7 @@ impl Engine {
             // Use the producer's actual queue. Metal tracks the shared source
             // texture between producer and consumer command buffers. No CPU
             // completion wait or cross-queue race is needed (§3.3 / N8).
+            #[cfg(target_os = "macos")]
             queue: unsafe {
                 let hal = gpu.queue.as_hal::<wgpu_hal::api::Metal>().unwrap();
                 metal::CommandQueueRef::from_ptr(
@@ -1557,9 +1769,13 @@ impl Engine {
     }
     fn studio_activity(&mut self, scene: &Scene) -> &crate::frame_inputs::StudioActivity {
         let edition = self.setup_edition(scene);
-        if self.studio_presence.as_ref().is_none_or(|((known, content, comp), _)| {
-            *known != edition || *content != scene.content || *comp != scene.comp
-        }) {
+        if self
+            .studio_presence
+            .as_ref()
+            .is_none_or(|((known, content, comp), _)| {
+                *known != edition || *content != scene.content || *comp != scene.comp
+            })
+        {
             let activity = crate::frame_inputs::StudioActivity::new(&scene.doc, &scene.comp);
             self.studio_presence = Some(((edition, scene.content, scene.comp.clone()), activity));
         }
@@ -1603,7 +1819,8 @@ impl Engine {
         // other members): looked at again now, not in two seconds.
         let sequences = crate::sequence_watch::global().version();
         let fresh = at.is_some_and(|at| {
-            self.media_seen[at].looked.elapsed() < stands && self.media_seen[at].sequences == sequences
+            self.media_seen[at].looked.elapsed() < stands
+                && self.media_seen[at].sequences == sequences
         });
         if let (Some(at), true) = (at, fresh) {
             self.media_seen[at].identity()
@@ -1693,14 +1910,14 @@ impl Engine {
         if let Some((generation, armed)) = interrupt
             && large_scene(scene)
         {
-            let gate: pm_render::slices::Gate = Arc::new(move |_| {
-                generation.load(std::sync::atomic::Ordering::Acquire) != armed
-            });
+            let gate: pm_render::slices::Gate =
+                Arc::new(move |_| generation.load(std::sync::atomic::Ordering::Acquire) != armed);
             if let Some(slices) = self.renderer.slices_mut() {
                 slices.set_gate(gate);
             } else {
                 let budget = Duration::from_secs_f64(crate::policy::SETTLE_SLICE_SECONDS);
-                self.renderer.set_slices(Some(pm_render::slices::Slices::new(budget, gate)));
+                self.renderer
+                    .set_slices(Some(pm_render::slices::Slices::new(budget, gate)));
             }
         } else if self.frame_interrupt.is_some() {
             self.renderer.set_slices(None);
@@ -1711,9 +1928,13 @@ impl Engine {
     }
 
     fn check_frame_interrupt(&self) -> Result<()> {
-        if self.frame_interrupt.as_ref().is_some_and(|(generation, armed)| {
-            generation.load(std::sync::atomic::Ordering::Acquire) != *armed
-        }) {
+        if self
+            .frame_interrupt
+            .as_ref()
+            .is_some_and(|(generation, armed)| {
+                generation.load(std::sync::atomic::Ordering::Acquire) != *armed
+            })
+        {
             return Err(RenderError::Abandoned.into());
         }
         Ok(())
@@ -1783,7 +2004,8 @@ impl Engine {
     /// Pixel-neutral to skip: it only warms media caches. Kept per document,
     /// revision, content and composition.
     pub fn has_visual_media(&mut self, scene: &Scene) -> bool {
-        self.visual_media.get(&scene.doc, scene.content, &scene.comp)
+        self.visual_media
+            .get(&scene.doc, scene.content, &scene.comp)
     }
 
     /// Opens and warms the videos of a coming frame on background workers, so
@@ -1860,13 +2082,28 @@ impl Engine {
     }
     #[cfg(feature = "kernel")]
     pub(crate) fn start_export_calibration(
-        &mut self, scene: &Scene, time: Ticks, size: Size, frames: u64, render_scale:f32,wake:std::sync::mpsc::SyncSender<()>,
+        &mut self,
+        scene: &Scene,
+        time: Ticks,
+        size: Size,
+        frames: u64,
+        render_scale: f32,
+        wake: std::sync::mpsc::SyncSender<()>,
     ) -> Result<crate::export_estimate::Calibration> {
         self.sync_studio(scene, time)?;
         crate::export_estimate::Calibration::new(
-            self.gpu.device.clone(), self.gpu.queue.clone(), scene, time, size, frames,render_scale,
-            self.renderer.definitions(), self.fonts.as_ref(),wake,
-        ).map_err(anyhow::Error::msg)
+            self.gpu.device.clone(),
+            self.gpu.queue.clone(),
+            scene,
+            time,
+            size,
+            frames,
+            render_scale,
+            self.renderer.definitions(),
+            self.fonts.as_ref(),
+            wake,
+        )
+        .map_err(anyhow::Error::msg)
     }
     pub(crate) fn pick_surface(
         &mut self,
@@ -1894,12 +2131,17 @@ impl Engine {
         // answer; the same scene costs a comparison. Before the effects:
         // definitions still loading must not hold it back.
         let edition = self.setup_edition(scene);
-        if !self.drag_frame && let Some(fonts) = &self.fonts {
+        if !self.drag_frame
+            && let Some(fonts) = &self.fonts
+        {
             self.font_warm
                 .request(&scene.doc, &scene.comp, fonts, edition);
         }
         let studio = self.draws_studio(scene, time)
-            && !pm_eval::node::is_str(pm_eval::node::member(scene.doc.root(), "render3d"), "electron");
+            && !pm_eval::node::is_str(
+                pm_eval::node::member(scene.doc.root(), "render3d"),
+                "electron",
+            );
         let key = (
             studio,
             // A flat scene does not keep a Studio source holding its document.
@@ -1907,7 +2149,11 @@ impl Engine {
             if studio { scene.doc.edition() } else { edition },
             scene.content,
             scene.comp.clone(),
-            if studio { self.studio_preview } else { crate::studio::Preview::Fast },
+            if studio {
+                self.studio_preview
+            } else {
+                crate::studio::Preview::Fast
+            },
             // Selecting a named camera changes document evaluation. Free View
             // and orthographic poses only change projection.
             if studio && matches!(self.studio_view, crate::studio::ViewCamera::Layer { .. }) {
@@ -1915,9 +2161,16 @@ impl Engine {
             } else {
                 crate::studio::ViewCamera::Active.key()
             },
-            self.fonts.as_ref().filter(|_| studio).map(|f| f.generation()),
+            self.fonts
+                .as_ref()
+                .filter(|_| studio)
+                .map(|f| f.generation()),
             // A model or environment file saved again is read again.
-            if studio { self.observed_media(scene) } else { 0 },
+            if studio {
+                self.observed_media(scene)
+            } else {
+                0
+            },
         );
         let effects_for = (
             scene
@@ -2142,7 +2395,7 @@ impl Engine {
         &mut self,
         scene: &Scene,
         spec: FrameSpec,
-        layer: Option<&metal::MetalLayer>,
+        layer: Option<&NativeLayer>,
         overlays: &crate::OverlayGeometry,
         read: impl Into<Readback>,
         trace: Arc<std::sync::Mutex<Trace>>,
@@ -2152,13 +2405,13 @@ impl Engine {
         self.govern_memory();
         self.last_frame = Instant::now();
         self.idle_released = false;
-        objc2::rc::autoreleasepool(|_| self.encode_inner(scene, spec, layer, overlays, read, trace))
+        crate::autoreleasepool(|_| self.encode_inner(scene, spec, layer, overlays, read, trace))
     }
     fn encode_inner(
         &mut self,
         scene: &Scene,
         spec: FrameSpec,
-        layer: Option<&metal::MetalLayer>,
+        layer: Option<&NativeLayer>,
         overlays: &crate::OverlayGeometry,
         read: Readback,
         trace: Arc<std::sync::Mutex<Trace>>,
@@ -2315,9 +2568,8 @@ impl Engine {
         };
         // A paused frame shows the frame on disk when it would draw the whole
         // composition at its own size (at Fit or zoomed/panned in Full/Auto).
-        let as_drawn = spec.moment != Moment::Paused
-            || spec.settles_final(scene)
-            || zoom_whole_size.is_some();
+        let as_drawn =
+            spec.moment != Moment::Paused || spec.settles_final(scene) || zoom_whole_size.is_some();
         let fits = |disk_size: &Size| {
             as_drawn
                 && ((canvas.0 <= disk_size.width && canvas.1 <= disk_size.height)
@@ -2435,8 +2687,9 @@ impl Engine {
                 let target = Target::wrap(surface.texture.clone());
                 let mut request = if let Some(cs) = zoom_whole_size {
                     let mut req = pm_render::RenderRequest::sized(cs, Precision::Float16);
-                    req.motion_blur =
-                        pm_render::motion::MotionBlur::Kind(pm_protocol::frame::MotionBlurKind::Export);
+                    req.motion_blur = pm_render::motion::MotionBlur::Kind(
+                        pm_protocol::frame::MotionBlurKind::Export,
+                    );
                     req.sampling = pm_render::sampling::Sampling::Final;
                     req.read_ahead = false;
                     req.output_kind = pm_render::OutputKind::Final;
@@ -2451,7 +2704,9 @@ impl Engine {
                 request.sampling = self.frame_sampling(scene, &spec);
                 request.output_tone = self.output_tone;
                 request.focus_group = (!spec.exact).then(|| self.focus_group.clone()).flatten();
-                request.point_edit_layer = (!spec.exact).then(|| self.point_edit_layer.clone()).flatten();
+                request.point_edit_layer = (!spec.exact)
+                    .then(|| self.point_edit_layer.clone())
+                    .flatten();
                 // An exact read never takes a stand-in, whatever the moment,
                 // and draws from original media without reused draws.
                 // PM_ABL_PREVIEW=0 turns preview-size media off (measurement only).
@@ -2603,168 +2858,11 @@ impl Engine {
                 .get_or_insert_with(|| crate::scopes::Tap::new(self.gpu.device.clone()))
                 .frame(&self.gpu.device, &self.gpu.queue, &surface, config, frames);
         }
-        let source = unsafe {
-            let hal = surface.texture.as_hal::<wgpu_hal::api::Metal>().unwrap();
-            metal::TextureRef::from_ptr(
-                (hal.raw_handle() as *const _ as *mut metal::MTLTexture).cast(),
-            )
-            .to_owned()
-        };
-        trace.lock().unwrap().drawable_asked = now();
-        let drawable = if let Some(layer) = layer {
-            // A rebuilt engine has a new device; the layer follows it.
-            if layer.device().as_ptr() != self.metal.as_ptr() {
-                layer.set_device(&self.metal);
-            }
-            let Some(d) = layer.next_drawable() else {
-                return Ok(None);
-            };
-            Some(d.to_owned())
-        } else {
-            None
-        };
-        trace.lock().unwrap().drawable_acquired = now();
-        // The drawable is what is shown. A layer resized after the last
-        // configure (its size publication can lag or be refused) is drawn at
-        // its real size: dropping the drawable would retry this frame forever
-        // and never show another.
-        let output = match &drawable {
-            Some(d) => output.resized(d.texture().width() as u32, d.texture().height() as u32),
-            None => output,
-        };
-        if drawable.is_none()
-            && self.offscreen.as_ref().is_none_or(|t| {
-                t.width() != output.width as u64 || t.height() != output.height as u64
-            })
-        {
-            let desc = metal::TextureDescriptor::new();
-            desc.set_texture_type(metal::MTLTextureType::D2);
-            desc.set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
-            desc.set_width(output.width as u64);
-            desc.set_height(output.height as u64);
-            desc.set_storage_mode(metal::MTLStorageMode::Private);
-            desc.set_usage(
-                metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead,
-            );
-            self.offscreen = Some(self.metal.new_texture(&desc));
-        }
-        let destination = drawable.as_ref().map_or_else(
-            || self.offscreen.as_ref().unwrap().as_ref(),
-            |d| d.texture(),
-        );
-        let command = self.queue.new_command_buffer().to_owned();
-        let mut params = overlays.params();
-        params.output = hdr
-            .map_or(self.mastering, |v| v.mastering(self.mastering))
-            .params()?;
-        // What the delivery holds, for the range overlay: an HDR project's
-        // master in Rec. 2020, or SDR white in Rec. 709 (an SDR project, or
-        // an HDR project's SDR view, whose picture is already toned).
-        params.range = match hdr {
-            Some(v) if params.output[0] != 3. => [v.mastering_peak / 203., 1.],
-            _ => [1., 0.],
-        };
-        params.reduced = u32::from(size != Size::new(output.width, output.height));
-        params.whole = u32::from(whole);
-        params.drawable = [output.width as f32, output.height as f32];
-        params.canvas = match output.crop {
-            Some(c) => [
-                c.x as f32,
-                c.y as f32,
-                c.canvas_width as f32,
-                c.canvas_height as f32,
-            ],
-            None => [0., 0., output.width as f32, output.height as f32],
-        };
-        // A capture reads the engine's frame, not the display's picture: the
-        // SDR delivery clip (mode 3) and the channel view are presentation
-        // only, so a capture of such a view is drawn again without them.
-        let unclipped_capture = capture && (params.output[0] == 3. || params.channels != 0);
-        if unclipped_capture
-            && self.capture_target.as_ref().is_none_or(|t| {
-                t.width() != output.width as u64 || t.height() != output.height as u64
-            })
-        {
-            let desc = metal::TextureDescriptor::new();
-            desc.set_texture_type(metal::MTLTextureType::D2);
-            desc.set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
-            desc.set_width(output.width as u64);
-            desc.set_height(output.height as u64);
-            desc.set_storage_mode(metal::MTLStorageMode::Private);
-            desc.set_usage(
-                metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead,
-            );
-            self.capture_target = Some(self.metal.new_texture(&desc));
-        }
-        let present = |target: &metal::TextureRef, params: &crate::OverlayParams| {
-            let desc = metal::RenderPassDescriptor::new();
-            let color = desc.color_attachments().object_at(0).unwrap();
-            color.set_texture(Some(target));
-            color.set_load_action(metal::MTLLoadAction::Clear);
-            color.set_store_action(metal::MTLStoreAction::Store);
-            let pass = command.new_render_command_encoder(desc);
-            pass.set_render_pipeline_state(&self.pipeline);
-            pass.set_fragment_texture(0, Some(&source));
-            pass.set_fragment_bytes(
-                0,
-                size_of_val(params) as u64,
-                (params as *const crate::OverlayParams).cast(),
-            );
-            pass.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
-            pass.end_encoding();
-        };
-        present(destination, &params);
-        let read_texture = |texture: &metal::TextureRef| {
-            let b = self.metal.new_buffer(
-                output.width as u64 * output.height as u64 * 8,
-                metal::MTLResourceOptions::StorageModeShared,
-            );
-            let blit = command.new_blit_command_encoder();
-            blit.copy_from_texture_to_buffer(
-                texture,
-                0,
-                0,
-                metal::MTLOrigin { x: 0, y: 0, z: 0 },
-                metal::MTLSize {
-                    width: output.width as u64,
-                    height: output.height as u64,
-                    depth: 1,
-                },
-                &b,
-                0,
-                output.width as u64 * 8,
-                output.width as u64 * output.height as u64 * 8,
-                metal::MTLBlitOption::None,
-            );
-            blit.end_encoding();
-            b
-        };
-        #[cfg(test)]
-        let mut presented = None;
-        let readback = if unclipped_capture {
-            let target = self.capture_target.as_ref().unwrap();
-            present(
-                target,
-                &crate::OverlayParams {
-                    output: if params.output[0] == 3. {
-                        [0.; 4]
-                    } else {
-                        params.output
-                    },
-                    channels: 0,
-                    ..params
-                },
-            );
-            #[cfg(test)]
-            {
-                presented = Some(read_texture(destination));
-            }
-            Some(read_texture(target))
-        } else if read != Readback::None {
-            // What was presented, exactly: the drawable itself.
-            Some(read_texture(destination))
-        } else {
-            None
+        let Some((drawable, command, readback, presented, output)) = present_platform(
+            self, &surface, layer, output, size, whole, hdr, overlays, capture, read, &trace,
+        )?
+        else {
+            return Ok(None);
         };
         trace.lock().unwrap().encode_end = now();
         Ok(Some(Submission {
@@ -2784,15 +2882,428 @@ impl Engine {
             compat_late,
         }))
     }
-    #[cfg(test)]
+}
+
+#[cfg(target_os = "macos")]
+fn present_platform(
+    engine: &mut Engine,
+    surface: &Arc<ExportedSurface>,
+    layer: Option<&NativeLayer>,
+    output: Output,
+    size: Size,
+    whole: bool,
+    hdr: Option<crate::color::HdrView>,
+    overlays: &crate::OverlayGeometry,
+    capture: bool,
+    read: Readback,
+    trace: &Arc<std::sync::Mutex<Trace>>,
+) -> Result<
+    Option<(
+        Option<PlatformDrawable>,
+        PlatformCommand,
+        Option<PlatformReadback>,
+        Option<PlatformReadback>,
+        Output,
+    )>,
+> {
+    let source = unsafe {
+        let hal = surface.texture.as_hal::<wgpu_hal::api::Metal>().unwrap();
+        metal::TextureRef::from_ptr((hal.raw_handle() as *const _ as *mut metal::MTLTexture).cast())
+            .to_owned()
+    };
+    trace.lock().unwrap().drawable_asked = now();
+    let drawable = if let Some(layer) = layer {
+        // A rebuilt engine has a new device; the layer follows it.
+        if layer.device().as_ptr() != engine.metal.as_ptr() {
+            layer.set_device(&engine.metal);
+        }
+        let Some(d) = layer.next_drawable() else {
+            return Ok(None);
+        };
+        Some(d.to_owned())
+    } else {
+        None
+    };
+    trace.lock().unwrap().drawable_acquired = now();
+    // The drawable is what is shown. A layer resized after the last configure
+    // is drawn at its real size: dropping the drawable retries forever.
+    let output = match &drawable {
+        Some(d) => output.resized(d.texture().width() as u32, d.texture().height() as u32),
+        None => output,
+    };
+    if drawable.is_none()
+        && engine
+            .offscreen
+            .as_ref()
+            .is_none_or(|t| t.width() != output.width as u64 || t.height() != output.height as u64)
+    {
+        let desc = metal::TextureDescriptor::new();
+        desc.set_texture_type(metal::MTLTextureType::D2);
+        desc.set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
+        desc.set_width(output.width as u64);
+        desc.set_height(output.height as u64);
+        desc.set_storage_mode(metal::MTLStorageMode::Private);
+        desc.set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
+        engine.offscreen = Some(engine.metal.new_texture(&desc));
+    }
+    let destination = drawable.as_ref().map_or_else(
+        || engine.offscreen.as_ref().unwrap().as_ref(),
+        |d| d.texture(),
+    );
+    let command = engine.queue.new_command_buffer().to_owned();
+    let mut params = overlays.params();
+    params.output = hdr
+        .map_or(engine.mastering, |v| v.mastering(engine.mastering))
+        .params()?;
+    params.range = match hdr {
+        Some(v) if params.output[0] != 3. => [v.mastering_peak / 203., 1.],
+        _ => [1., 0.],
+    };
+    params.reduced = u32::from(size != Size::new(output.width, output.height));
+    params.whole = u32::from(whole);
+    params.drawable = [output.width as f32, output.height as f32];
+    params.canvas = match output.crop {
+        Some(c) => [
+            c.x as f32,
+            c.y as f32,
+            c.canvas_width as f32,
+            c.canvas_height as f32,
+        ],
+        None => [0., 0., output.width as f32, output.height as f32],
+    };
+    let unclipped_capture = capture && (params.output[0] == 3. || params.channels != 0);
+    if unclipped_capture
+        && engine
+            .capture_target
+            .as_ref()
+            .is_none_or(|t| t.width() != output.width as u64 || t.height() != output.height as u64)
+    {
+        let desc = metal::TextureDescriptor::new();
+        desc.set_texture_type(metal::MTLTextureType::D2);
+        desc.set_pixel_format(metal::MTLPixelFormat::RGBA16Float);
+        desc.set_width(output.width as u64);
+        desc.set_height(output.height as u64);
+        desc.set_storage_mode(metal::MTLStorageMode::Private);
+        desc.set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
+        engine.capture_target = Some(engine.metal.new_texture(&desc));
+    }
+    let present = |target: &metal::TextureRef, params: &crate::OverlayParams| {
+        let desc = metal::RenderPassDescriptor::new();
+        let color = desc.color_attachments().object_at(0).unwrap();
+        color.set_texture(Some(target));
+        color.set_load_action(metal::MTLLoadAction::Clear);
+        color.set_store_action(metal::MTLStoreAction::Store);
+        let pass = command.new_render_command_encoder(desc);
+        pass.set_render_pipeline_state(&engine.pipeline);
+        pass.set_fragment_texture(0, Some(&source));
+        pass.set_fragment_bytes(
+            0,
+            size_of_val(params) as u64,
+            (params as *const crate::OverlayParams).cast(),
+        );
+        pass.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 3);
+        pass.end_encoding();
+    };
+    present(destination, &params);
+    let read_texture = |texture: &metal::TextureRef| {
+        let b = engine.metal.new_buffer(
+            output.width as u64 * output.height as u64 * 8,
+            metal::MTLResourceOptions::StorageModeShared,
+        );
+        let blit = command.new_blit_command_encoder();
+        blit.copy_from_texture_to_buffer(
+            texture,
+            0,
+            0,
+            metal::MTLOrigin { x: 0, y: 0, z: 0 },
+            metal::MTLSize {
+                width: output.width as u64,
+                height: output.height as u64,
+                depth: 1,
+            },
+            &b,
+            0,
+            output.width as u64 * 8,
+            output.width as u64 * output.height as u64 * 8,
+            metal::MTLBlitOption::None,
+        );
+        blit.end_encoding();
+        b
+    };
+    let mut presented = None;
+    let readback = if unclipped_capture {
+        let target = engine.capture_target.as_ref().unwrap();
+        present(
+            target,
+            &crate::OverlayParams {
+                output: if params.output[0] == 3. {
+                    [0.; 4]
+                } else {
+                    params.output
+                },
+                channels: 0,
+                ..params
+            },
+        );
+        presented = Some(read_texture(destination));
+        Some(read_texture(target))
+    } else if read != Readback::None {
+        Some(read_texture(destination))
+    } else {
+        None
+    };
+    Ok(Some((drawable, command, readback, presented, output)))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn overlay_params_bytes(params: &crate::OverlayParams) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(64 + crate::OverlayGeometry::MAX_LINES * 32);
+    for v in [params.count, params.reduced, params.whole, params.channels] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in params
+        .output
+        .iter()
+        .chain(&params.canvas)
+        .chain(&params.drawable)
+        .chain(&params.range)
+    {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for line in &params.lines {
+        for v in line.ends.iter().chain(&line.color) {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+#[cfg(not(target_os = "macos"))]
+fn linux_texture(device: &wgpu::Device, output: Output, label: &'static str) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: output.width,
+            height: output.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn present_platform(
+    engine: &mut Engine,
+    surface: &Arc<ExportedSurface>,
+    _layer: Option<&NativeLayer>,
+    output: Output,
+    size: Size,
+    whole: bool,
+    hdr: Option<crate::color::HdrView>,
+    overlays: &crate::OverlayGeometry,
+    capture: bool,
+    read: Readback,
+    trace: &Arc<std::sync::Mutex<Trace>>,
+) -> Result<
+    Option<(
+        Option<PlatformDrawable>,
+        PlatformCommand,
+        Option<PlatformReadback>,
+        Option<PlatformReadback>,
+        Output,
+    )>,
+> {
+    trace.lock().unwrap().drawable_asked = now();
+    // Linux presentation is offscreen: the compositor-facing API is the
+    // surface/readback contract rather than a platform layer drawable.
+    let drawable = None;
+    trace.lock().unwrap().drawable_acquired = now();
+    if engine
+        .offscreen
+        .as_ref()
+        .is_none_or(|t| t.width() != output.width || t.height() != output.height)
+    {
+        engine.offscreen = Some(linux_texture(
+            &engine.gpu.device,
+            output,
+            "viewer offscreen",
+        ));
+    }
+    let mut params = overlays.params();
+    params.output = hdr
+        .map_or(engine.mastering, |v| v.mastering(engine.mastering))
+        .params()?;
+    params.range = match hdr {
+        Some(v) if params.output[0] != 3. => [v.mastering_peak / 203., 1.],
+        _ => [1., 0.],
+    };
+    params.reduced = u32::from(size != Size::new(output.width, output.height));
+    params.whole = u32::from(whole);
+    params.drawable = [output.width as f32, output.height as f32];
+    params.canvas = match output.crop {
+        Some(c) => [
+            c.x as f32,
+            c.y as f32,
+            c.canvas_width as f32,
+            c.canvas_height as f32,
+        ],
+        None => [0., 0., output.width as f32, output.height as f32],
+    };
+    let unclipped_capture = capture && (params.output[0] == 3. || params.channels != 0);
+    if unclipped_capture
+        && engine
+            .capture_target
+            .as_ref()
+            .is_none_or(|t| t.width() != output.width || t.height() != output.height)
+    {
+        engine.capture_target = Some(linux_texture(&engine.gpu.device, output, "viewer capture"));
+    }
+
+    let mut encoder = engine
+        .gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("viewer presentation"),
+        });
+    let bind_layout = engine.pipeline.get_bind_group_layout(0);
+    let present = |encoder: &mut wgpu::CommandEncoder,
+                   target: &wgpu::Texture,
+                   params: &crate::OverlayParams| {
+        let uniform = engine.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewer presentation params"),
+            size: (64 + crate::OverlayGeometry::MAX_LINES * 32) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        engine
+            .gpu
+            .queue
+            .write_buffer(&uniform, 0, &overlay_params_bytes(params));
+        let bind = engine
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("viewer presentation"),
+                layout: &bind_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&surface.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: uniform.as_entire_binding(),
+                    },
+                ],
+            });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("viewer presentation"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: Default::default(),
+        });
+        pass.set_pipeline(&engine.pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..3, 0..1);
+    };
+    let destination = engine.offscreen.as_ref().unwrap().clone();
+    present(&mut encoder, &destination, &params);
+
+    let read_texture = |encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture| {
+        let row = output.width as usize * 8;
+        let padded_row = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let size = padded_row as u64 * u64::from(output.height);
+        let buffer = engine.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewer readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row as u32),
+                    rows_per_image: Some(output.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: output.width,
+                height: output.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        LinuxReadback {
+            buffer,
+            device: engine.gpu.device.clone(),
+            padded_row,
+            row,
+            size,
+        }
+    };
+    let mut presented = None;
+    let readback = if unclipped_capture {
+        let target = engine.capture_target.as_ref().unwrap().clone();
+        present(
+            &mut encoder,
+            &target,
+            &crate::OverlayParams {
+                output: if params.output[0] == 3. {
+                    [0.; 4]
+                } else {
+                    params.output
+                },
+                channels: 0,
+                ..params
+            },
+        );
+        presented = Some(read_texture(&mut encoder, &destination));
+        Some(read_texture(&mut encoder, &target))
+    } else if read != Readback::None {
+        Some(read_texture(&mut encoder, &destination))
+    } else {
+        None
+    };
+    let command = LinuxCommand {
+        buffer: std::sync::Mutex::new(Some(encoder.finish())),
+        queue: engine.gpu.queue.clone(),
+        device: engine.gpu.device.clone(),
+        submission: std::sync::Mutex::new(None),
+    };
+    Ok(Some((drawable, command, readback, presented, output)))
+}
+
+impl Engine {
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn invalidate_submission(&self, submission: &mut Submission) {
         assert!(submission.drawable.is_none());
         // The queue records just one blit with an unretained reference.
         // Releasing its buffer before commit gives a real Invalid Resource
         // completion, without executing a faulting shader.
-        submission.command = objc2::rc::autoreleasepool(|_| {
+        submission.command = crate::autoreleasepool(|_| {
             let command = self.queue.new_command_buffer_with_unretained_references();
-            let buffer = self.metal.new_buffer(4096, metal::MTLResourceOptions::StorageModePrivate);
+            let buffer = self
+                .metal
+                .new_buffer(4096, metal::MTLResourceOptions::StorageModePrivate);
             let blit = command.new_blit_command_encoder();
             blit.fill_buffer(&buffer, metal::NSRange::new(0, 4096), 0);
             blit.end_encoding();
@@ -2917,6 +3428,7 @@ impl Engine {
                 }
                 let s = Arc::new(ExportedSurface::create(
                     &self.gpu.device,
+                    &self.gpu.queue,
                     &SurfaceRequest {
                         size,
                         format: SurfaceFormat::Rgba16Float,
@@ -2937,9 +3449,17 @@ impl Engine {
                 0
             } else if self.showing.iter().any(|(_, c)| Arc::ptr_eq(&c.surface, s)) {
                 1
-            } else if self.settled.as_ref().is_some_and(|c| Arc::ptr_eq(&c.surface, s)) {
+            } else if self
+                .settled
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(&c.surface, s))
+            {
                 2
-            } else if self.disk_next.as_ref().is_some_and(|d| Arc::ptr_eq(&d.surface, s)) {
+            } else if self
+                .disk_next
+                .as_ref()
+                .is_some_and(|d| Arc::ptr_eq(&d.surface, s))
+            {
                 3
             } else {
                 4
@@ -2949,13 +3469,16 @@ impl Engine {
         for s in &self.pool {
             counts[held_by(s)] += 1;
         }
-        let sizes = self.pool.iter().fold(Vec::<(Size, usize)>::new(), |mut v, s| {
-            match v.iter_mut().find(|(size, _)| *size == s.size) {
-                Some((_, n)) => *n += 1,
-                None => v.push((s.size, 1)),
-            }
-            v
-        });
+        let sizes = self
+            .pool
+            .iter()
+            .fold(Vec::<(Size, usize)>::new(), |mut v, s| {
+                match v.iter_mut().find(|(size, _)| *size == s.size) {
+                    Some((_, n)) => *n += 1,
+                    None => v.push((s.size, 1)),
+                }
+                v
+            });
         let sizes: Vec<String> = sizes
             .iter()
             .map(|(s, n)| format!("{n} at {}×{}", s.width, s.height))
@@ -3015,7 +3538,9 @@ impl Engine {
         let mut request = spec.request(scene)?;
         request.output_tone = self.output_tone;
         request.focus_group = (!spec.exact).then(|| self.focus_group.clone()).flatten();
-        request.point_edit_layer = (!spec.exact).then(|| self.point_edit_layer.clone()).flatten();
+        request.point_edit_layer = (!spec.exact)
+            .then(|| self.point_edit_layer.clone())
+            .flatten();
         let surface = self.cache_surface(size)?;
         let job = crate::settle::Job {
             key,
@@ -3109,7 +3634,7 @@ impl Engine {
         &mut self,
         scene: &Scene,
         spec: FrameSpec,
-        layer: Option<&metal::MetalLayer>,
+        layer: Option<&NativeLayer>,
         overlays: &crate::OverlayGeometry,
         capture: bool,
         trace: Arc<std::sync::Mutex<Trace>>,
@@ -3208,30 +3733,65 @@ pub fn picture_hash(width: u32, height: u32, bytes: &[u8]) -> u64 {
 }
 
 impl Submission {
-    pub fn pixels(&self) -> Vec<[f64; 3]> {
+    #[cfg(target_os = "macos")]
+    fn readback_bytes(&self) -> Vec<u8> {
         let b = self.readback.as_ref().unwrap();
-        let values = unsafe {
+        unsafe {
             std::slice::from_raw_parts(
-                b.contents().cast::<u16>(),
-                self.width as usize * self.height as usize * 4,
+                b.contents().cast::<u8>(),
+                self.width as usize * self.height as usize * 8,
             )
+        }
+        .to_vec()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn readback_bytes(&self) -> Vec<u8> {
+        let b = self.readback.as_ref().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        b.buffer
+            .slice(..b.size)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        loop {
+            if let Ok(result) = rx.try_recv() {
+                if result.is_err() {
+                    return Vec::new();
+                }
+                break;
+            }
+            let _ = b.device.poll(wgpu::PollType::Poll);
+            std::thread::yield_now();
+        }
+        let Ok(mapped) = b.buffer.slice(..b.size).get_mapped_range() else {
+            b.buffer.unmap();
+            return Vec::new();
         };
-        values
+        let height = self.height as usize;
+        let mut bytes = Vec::with_capacity(b.row * height);
+        for y in 0..height {
+            let start = y * b.padded_row;
+            bytes.extend_from_slice(&mapped[start..start + b.row]);
+        }
+        drop(mapped);
+        b.buffer.unmap();
+        bytes
+    }
+
+    pub fn pixels(&self) -> Vec<[f64; 3]> {
+        self.readback_bytes()
+            .chunks_exact(2)
+            .map(|v| half::f16::from_le_bytes([v[0], v[1]]).to_f64())
+            .collect::<Vec<_>>()
             .chunks_exact(4)
-            .map(|p| [p[0], p[1], p[2]].map(|v| half::f16::from_bits(v).to_f64()))
+            .map(|p| [p[0], p[1], p[2]])
             .collect()
     }
     /// A hash of the picture read back, as stored (half floats, alpha
     /// included) with its size: equal hashes are equal pictures.
     pub fn picture_hash(&self) -> u64 {
-        let b = self.readback.as_ref().unwrap();
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                b.contents().cast::<u8>(),
-                self.width as usize * self.height as usize * 8,
-            )
-        };
-        picture_hash(self.width, self.height, bytes)
+        picture_hash(self.width, self.height, &self.readback_bytes())
     }
     pub fn commit(&self) {
         self.submit(None);
@@ -3253,8 +3813,10 @@ impl Submission {
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
         sync: Option<impl FnOnce()>,
     ) {
-        objc2::rc::autoreleasepool(|_| self.submit_inner(due, wake, sync));
+        crate::autoreleasepool(|_| self.submit_inner(due, wake, sync));
     }
+
+    #[cfg(target_os = "macos")]
     fn submit_inner(
         &self,
         due: Option<f64>,
@@ -3341,11 +3903,64 @@ impl Submission {
             objc2_quartz_core::CATransaction::flush();
         }
     }
+
+    #[cfg(not(target_os = "macos"))]
+    fn submit_inner(
+        &self,
+        _due: Option<f64>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        sync: Option<impl FnOnce()>,
+    ) {
+        let Some(buffer) = self.command.buffer.lock().unwrap().take() else {
+            return;
+        };
+        self.trace.lock().unwrap().present_requested = now();
+        let index = self.command.queue.submit(Some(buffer));
+        *self.command.submission.lock().unwrap() = Some(index);
+        self.trace.lock().unwrap().scheduled = now();
+        let t = self.trace.clone();
+        let lease = self.surface.clone();
+        self.command.queue.on_submitted_work_done(move || {
+            let _keep_until_complete = &lease;
+            let mut t = t.lock().unwrap();
+            t.completed = now();
+            // wgpu reports validation/device faults through the device's error
+            // callbacks rather than a per-submission status. Reaching this
+            // callback means the submission itself completed execution.
+            t.gpu_ok = true;
+            drop(t);
+            if let Some(wake) = &wake {
+                wake();
+            }
+        });
+        if let Some(sync) = sync {
+            sync();
+        }
+        self.trace.lock().unwrap().commit = now();
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn complete(&self) -> Result<()> {
         self.command.wait_until_completed();
         if self.command.status() != metal::MTLCommandBufferStatus::Completed {
             bail!("Metal consumer failed: {:?}", self.command.status());
         }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn complete(&self) -> Result<()> {
+        if self.command.buffer.lock().unwrap().is_some() {
+            self.commit();
+        }
+        let index = self.command.submission.lock().unwrap().clone();
+        self.command
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: index,
+                timeout: None,
+            })
+            .map_err(|error| anyhow!("Vulkan consumer failed: {error}"))?;
         Ok(())
     }
 }
@@ -3357,6 +3972,7 @@ impl Drop for Engine {
 
 /// The drawable's layer presents in a Core Animation transaction (`on`) or
 /// by itself. Changed only when it differs: playing frames go by themselves.
+#[cfg(target_os = "macos")]
 fn presents_with_transaction(drawable: &metal::MetalDrawableRef, on: bool) {
     unsafe {
         use objc2::{msg_send, runtime::AnyObject};
@@ -3371,6 +3987,7 @@ fn presents_with_transaction(drawable: &metal::MetalDrawableRef, on: bool) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn gpu_time(b: &metal::CommandBufferRef, start: bool) -> f64 {
     unsafe {
         use objc2::{msg_send, runtime::AnyObject};
@@ -3484,22 +4101,30 @@ mod lifetime_tests {
     }
     #[test]
     fn a_heavy_frame_can_give_way_after_planning() {
-        use std::sync::{Mutex, atomic::{AtomicU64, Ordering}};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicU64, Ordering},
+        };
 
-        let mut project = pm_model::json::parse(include_str!("../tests/fixtures/shapes.json")).unwrap();
+        let mut project =
+            pm_model::json::parse(include_str!("../tests/fixtures/shapes.json")).unwrap();
         let layers = project.as_object_mut().unwrap().get_mut("layers").unwrap();
         let layers = layers.as_array_mut().unwrap();
         let template = layers[0].clone();
-        *layers = (0..256).map(|i| {
-            let mut layer = template.clone();
-            layer.as_object_mut().unwrap().insert(
-                "id", pm_model::Value::String(format!("layer-{i}").into()),
-            );
-            layer
-        }).collect();
+        *layers = (0..256)
+            .map(|i| {
+                let mut layer = template.clone();
+                layer
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("id", pm_model::Value::String(format!("layer-{i}").into()));
+                layer
+            })
+            .collect();
         let scene = Scene {
             doc: Arc::new(pm_model::Document::new(
-                Some(pm_model::canonical::canonical_project(project)), 1,
+                Some(pm_model::canonical::canonical_project(project)),
+                1,
             )),
             comp: "Pshapes-primitives-root".into(),
             media: Default::default(),
@@ -3509,27 +4134,42 @@ mod lifetime_tests {
         let spec = FrameSpec {
             exact: false,
             moment: Moment::Scrub,
-            ..FrameSpec::exact(Ticks::ZERO, Output {
-                width: 64, height: 64, display: 0, headroom: 1., crop: None,
-            })
+            ..FrameSpec::exact(
+                Ticks::ZERO,
+                Output {
+                    width: 64,
+                    height: 64,
+                    display: 0,
+                    headroom: 1.,
+                    crop: None,
+                },
+            )
         };
         let generation = Arc::new(AtomicU64::new(0));
         engine.set_frame_interrupt(&scene, Some((generation.clone(), 0)));
         let inject_input = generation.clone();
-        engine.renderer.slices_mut().expect("large frames draw in slices").set_gate(
-            Arc::new(move |_| {
+        engine
+            .renderer
+            .slices_mut()
+            .expect("large frames draw in slices")
+            .set_gate(Arc::new(move |_| {
                 inject_input.store(1, Ordering::Release);
                 true
-            }),
-        );
+            }));
         let draw = |engine: &mut Engine| {
             engine.frame(
-                &scene, spec, None, &Default::default(), false,
+                &scene,
+                spec,
+                None,
+                &Default::default(),
+                false,
                 Arc::new(Mutex::new(Trace::default())),
             )
         };
         assert!(matches!(
-            draw(&mut engine).err().and_then(|e| e.downcast::<RenderError>().ok()),
+            draw(&mut engine)
+                .err()
+                .and_then(|e| e.downcast::<RenderError>().ok()),
             Some(RenderError::Abandoned)
         ));
         assert_eq!(generation.load(Ordering::Acquire), 1);
@@ -3689,6 +4329,7 @@ mod lifetime_tests {
         assert!(engine.settle_now(&scene(2), spec, || false).unwrap());
         assert!(engine.settled.is_some());
     }
+    #[cfg(target_os = "macos")]
     #[test]
     fn delayed_metal_completion_retains_the_actual_source_texture() {
         let mut engine = Engine::new(Gpu::new("completion-lease-test").unwrap()).unwrap();
@@ -3916,7 +4557,14 @@ mod lifetime_tests {
         let trace = Arc::new(std::sync::Mutex::new(Trace::default()));
         let submission = loop {
             if let Some(submission) = engine
-                .frame(&scene, spec, None, &Default::default(), false, trace.clone())
+                .frame(
+                    &scene,
+                    spec,
+                    None,
+                    &Default::default(),
+                    false,
+                    trace.clone(),
+                )
                 .unwrap()
             {
                 break submission;
@@ -4085,7 +4733,10 @@ mod lifetime_tests {
             Arc::ptr_eq(&surface, &engine.showing[0].1.surface),
             "critical pressure dropped the visible frame"
         );
-        assert!(draw(&mut engine, viewer), "critical pressure forced a reload");
+        assert!(
+            draw(&mut engine, viewer),
+            "critical pressure forced a reload"
+        );
         let edited = Scene {
             doc: Arc::new(pm_model::Document::new(
                 Some(pm_model::canonical::canonical_project(
@@ -4522,11 +5173,9 @@ mod playback_pool_tests {
 
     #[test]
     fn a_playing_pool_returns_surplus_without_increasing_its_grant() {
-        let mut engine = Engine::without_definitions(
-            Gpu::new("playing-pool-returns-surplus").unwrap(),
-            None,
-        )
-        .unwrap();
+        let mut engine =
+            Engine::without_definitions(Gpu::new("playing-pool-returns-surplus").unwrap(), None)
+                .unwrap();
         let size = Size::new(1612, 850);
         let grant = engine.memory_client.grant();
         let held: Vec<_> = (0..6)
@@ -4540,7 +5189,11 @@ mod playback_pool_tests {
                 flights.pop_front();
             }
             flights.push_back(engine.cache_surface_for(size, true).unwrap());
-            assert_eq!(engine.pool.len(), 3, "free surfaces of past frames must return");
+            assert_eq!(
+                engine.pool.len(),
+                3,
+                "free surfaces of past frames must return"
+            );
             assert_eq!(
                 engine.memory_client.grant(),
                 grant,
@@ -4704,7 +5357,7 @@ mod paused_media_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod viewer_output_tests {
     use super::*;
     use crate::color::Mastering;
@@ -4958,7 +5611,14 @@ mod viewer_output_tests {
             engine.mastering = mastering;
             engine.sync_tone(&scene);
             let sub = engine
-                .frame(&scene, spec, None, &Default::default(), true, Arc::default())
+                .frame(
+                    &scene,
+                    spec,
+                    None,
+                    &Default::default(),
+                    true,
+                    Arc::default(),
+                )
                 .unwrap()
                 .unwrap();
             sub.commit();
@@ -6203,7 +6863,10 @@ mod frame_cache_tests {
             sub.commit();
             sub.complete().unwrap();
             let t = trace.lock().unwrap();
-            assert!(t.cache_hit, "step {i}: zoom/pan must hit cached whole surface");
+            assert!(
+                t.cache_hit,
+                "step {i}: zoom/pan must hit cached whole surface"
+            );
             assert_eq!(
                 t.render_start, 0.,
                 "step {i}: zoom/pan must not invoke pm_render"
@@ -6417,8 +7080,18 @@ fn keep_paused_decoders() -> bool {
     if std::env::var_os("PM_KEEP_PAUSED_DECODERS").is_some_and(|v| v == "0") {
         return false;
     }
-    let app = objc2_app_kit::NSRunningApplication::currentApplication();
-    app.isActive() && !app.isHidden()
+    #[cfg(target_os = "macos")]
+    {
+        let app = objc2_app_kit::NSRunningApplication::currentApplication();
+        app.isActive() && !app.isHidden()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // There is no AppKit frontmost-application concept in the headless
+        // Linux engine. Keeping paused decoders is the useful default there;
+        // memory pressure and the explicit knob above still release them.
+        true
+    }
 }
 
 #[cfg(all(test, feature = "kernel"))]
@@ -6449,9 +7122,17 @@ mod layer_drag_profile {
 
         let mut comp = json!({"id":"test","w":64,"h":64,"fps":30,"dur":4,"layers":[]});
         let mut object = new_layer(
-            &comp, "sphere", "Sphere", Role::Object,
-            json!({"object":{"source":{"primitive":"sphere"}}}), json!({}), true, None, 0.,
-        ).unwrap();
+            &comp,
+            "sphere",
+            "Sphere",
+            Role::Object,
+            json!({"object":{"source":{"primitive":"sphere"}}}),
+            json!({}),
+            true,
+            None,
+            0.,
+        )
+        .unwrap();
         object["from"] = json!(1);
         object["dur"] = json!(1);
         let mut disabled = object.clone();
@@ -6460,11 +7141,14 @@ mod layer_drag_profile {
         disabled["dur"] = json!(4);
         disabled["on"] = json!(false);
         comp["layers"] = json!([object, disabled]);
-        let project = json!({"id":"inactive-studio","compId":"test","comps":{"test":comp},"assets":{}});
+        let project =
+            json!({"id":"inactive-studio","compId":"test","comps":{"test":comp},"assets":{}});
         let scene = Scene {
             doc: pm_kernel::DocumentStore::new_untitled(
                 pm_model::json::parse(&project.to_string()).unwrap(),
-            ).snapshot().document,
+            )
+            .snapshot()
+            .document,
             comp: "test".into(),
             media: Default::default(),
             content: 1,
@@ -6473,13 +7157,27 @@ mod layer_drag_profile {
         engine.studio_preview(crate::studio::Preview::Final);
         let draw_inactive = |engine: &mut Engine, t: Ticks| {
             assert!(!engine.draws_studio(&scene, t));
-            let spec = FrameSpec::exact(t, Output {
-                width: 64, height: 64, display: 0, headroom: 1., crop: None,
-            });
-            let frame = engine.frame(
-                &scene, spec, None, &Default::default(), false,
-                Arc::new(Mutex::new(Trace::default())),
-            ).unwrap().unwrap();
+            let spec = FrameSpec::exact(
+                t,
+                Output {
+                    width: 64,
+                    height: 64,
+                    display: 0,
+                    headroom: 1.,
+                    crop: None,
+                },
+            );
+            let frame = engine
+                .frame(
+                    &scene,
+                    spec,
+                    None,
+                    &Default::default(),
+                    false,
+                    Arc::new(Mutex::new(Trace::default())),
+                )
+                .unwrap()
+                .unwrap();
             frame.commit();
             frame.complete().unwrap();
             assert!(engine.studio_source.is_none());
@@ -6487,7 +7185,9 @@ mod layer_drag_profile {
         };
         draw_inactive(&mut engine, Ticks::ZERO);
         engine.studio_preview(crate::studio::Preview::Fast);
-        engine.sync_studio(&scene, Ticks::from_whole_seconds(1)).unwrap();
+        engine
+            .sync_studio(&scene, Ticks::from_whole_seconds(1))
+            .unwrap();
         assert!(engine.studio_source.is_some());
         let registrations = engine.effects_registered;
         draw_inactive(&mut engine, Ticks::from_whole_seconds(3));
@@ -6502,15 +7202,26 @@ mod layer_drag_profile {
 
         let mut comp = json!({"id":"test","w":64,"h":64,"fps":30,"dur":1,"layers":[]});
         let object = new_layer(
-            &comp, "sphere", "Sphere", Role::Object,
-            json!({"object":{"source":{"primitive":"sphere"}}}), json!({}), true, None, 0.,
-        ).unwrap();
+            &comp,
+            "sphere",
+            "Sphere",
+            Role::Object,
+            json!({"object":{"source":{"primitive":"sphere"}}}),
+            json!({}),
+            true,
+            None,
+            0.,
+        )
+        .unwrap();
         comp["layers"] = json!([object]);
-        let project = json!({"id":"studio-camera-cache","compId":"test","comps":{"test":comp},"assets":{}});
+        let project =
+            json!({"id":"studio-camera-cache","compId":"test","comps":{"test":comp},"assets":{}});
         let scene = Scene {
             doc: pm_kernel::DocumentStore::new_untitled(
                 pm_model::json::parse(&project.to_string()).unwrap(),
-            ).snapshot().document,
+            )
+            .snapshot()
+            .document,
             comp: "test".into(),
             media: Default::default(),
             content: 1,
@@ -6521,14 +7232,24 @@ mod layer_drag_profile {
         let source = engine.studio_source.clone().unwrap();
         let effects_registered = engine.effects_registered;
         let request = crate::studio::SceneRequest {
-            composition: scene.comp.clone(), revision: scene.doc.revision(),
-            ticks: 0, width: 64, height: 64,
+            composition: scene.comp.clone(),
+            revision: scene.doc.revision(),
+            ticks: 0,
+            width: 64,
+            height: 64,
         };
 
         for x in [1., 2.] {
-            engine.studio_camera(Some(crate::studio::FreeView {
-                eye: [x, 2., 5.], target: [0.; 3], zoom: 1., ortho: false, roll: 0.,
-            }).into());
+            engine.studio_camera(
+                Some(crate::studio::FreeView {
+                    eye: [x, 2., 5.],
+                    target: [0.; 3],
+                    zoom: 1.,
+                    ortho: false,
+                    roll: 0.,
+                })
+                .into(),
+            );
             engine.sync_studio(&scene, Ticks::ZERO).unwrap();
             assert!(Arc::ptr_eq(engine.studio_source.as_ref().unwrap(), &source));
             assert_eq!(engine.effects_registered, effects_registered);

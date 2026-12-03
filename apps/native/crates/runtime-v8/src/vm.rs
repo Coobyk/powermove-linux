@@ -36,7 +36,7 @@ macro_rules! v8_flags {
          --no-maglev-build-code-on-background --no-maglev-deopt-data-on-background"
     };
 }
-pub(crate) const FLAGS: &str = if cfg!(feature = "macos-sandbox") {
+pub(crate) const FLAGS: &str = if cfg!(all(feature = "macos-sandbox", target_os = "macos")) {
     concat!(v8_flags!(), ";sandbox=true")
 } else {
     concat!(v8_flags!(), ";sandbox=false")

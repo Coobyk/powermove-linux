@@ -182,10 +182,7 @@ fn vector_panels_point_position_keys_whole_path_and_multi_edit_is_atomic() {
     new_selection["points"] = json!([{"contour":0,"id":"p2"}]);
     properties.vector_selection(&new_selection);
     let snapshot = properties.snapshot(&mut inspector, 0.5, false).unwrap();
-    assert_eq!(
-        section(&snapshot, "vector-point")["title"],
-        "Point 2 of 2"
-    );
+    assert_eq!(section(&snapshot, "vector-point")["title"], "Point 2 of 2");
     assert!(
         properties
             .write(
@@ -276,7 +273,10 @@ fn vector_panels_show_selected_morph_controls_before_paint() {
     let matching = &section(&snapshot, "vector-morph")["rows"][2]["control"];
     assert_eq!(matching["kind"], "choice");
     assert_eq!(matching["options"][0]["label"], "Auto (1 point added)");
-    assert_eq!(section(&snapshot, "vector-path")["rows"][1]["label"], "Ghosts");
+    assert_eq!(
+        section(&snapshot, "vector-path")["rows"][1]["label"],
+        "Ghosts"
+    );
 }
 
 #[test]

@@ -248,11 +248,17 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
         // CMYK and YCCK: colorimetric through a CMYK profile (ICC.1, by
         // ColorSync), otherwise device CMYK.
         let cmyk_profile = profile(&h).is_some_and(|p| p.get(16..20) == Some(b"CMYK"));
-        return if cmyk_profile {
-            super::imageio::read_frame(path, 0, pool, ImageFormat::Jpeg)
-        } else {
-            device_cmyk(&h, &bytes, &info, pool)
-        };
+        #[cfg(target_os = "macos")]
+        if cmyk_profile {
+            return super::imageio::read_frame(path, 0, pool, ImageFormat::Jpeg);
+        }
+        #[cfg(not(target_os = "macos"))]
+        if cmyk_profile {
+            return Err(MediaError::unsupported(
+                "CMYK JPEGs with a CMYK ICC profile require ColorSync on macOS",
+            ));
+        }
+        return device_cmyk(&h, &bytes, &info, pool);
     }
     let (w, ht) = (info.width, info.height);
     if w == 0 || ht == 0 || w > 1 << 16 || ht > 1 << 16 {

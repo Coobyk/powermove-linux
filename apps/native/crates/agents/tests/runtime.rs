@@ -67,9 +67,20 @@ fn fake(provider: Runtime, name: &str, kind: u8) -> (Pin, Fake) {
     };
     (p, f)
 }
+fn codex_path(name: &str) -> String {
+    #[cfg(target_os = "macos")]
+    let triple = "aarch64-apple-darwin";
+    #[cfg(target_os = "linux")]
+    let triple = "aarch64-unknown-linux-musl";
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let triple = "aarch64-unknown-none";
+    format!("package/vendor/{triple}/{name}")
+}
+
 #[test]
 fn pinned_package_selection_matches_reviewed_archives() {
-    let layout: Value = serde_json::from_str(include_str!("../fixtures/runtime-layout.json")).unwrap();
+    let layout: Value =
+        serde_json::from_str(include_str!("../fixtures/runtime-layout.json")).unwrap();
     for provider in [Runtime::Codex, Runtime::Claude] {
         for arch in [Arch::Arm64, Arch::X64] {
             let p = runtime::bundled_pin(provider, arch);
@@ -80,12 +91,18 @@ fn pinned_package_selection_matches_reviewed_archives() {
             );
             assert!(!p.registry_url().unwrap().contains("latest"));
             let url = p.registry_url().unwrap().replace("%2F", "/");
-            assert!(layout["layouts"].as_array().unwrap().iter().any(|entry| {
-                let Some((package, version)) = entry["package"].as_str().and_then(|s| s.rsplit_once('@')) else {
-                    return false;
-                };
-                url.ends_with(&format!("/{package}/{version}")) && entry["integrity"] == p.integrity
-            }), "{url} must have reviewed archive evidence");
+            assert!(
+                layout["layouts"].as_array().unwrap().iter().any(|entry| {
+                    let Some((package, version)) =
+                        entry["package"].as_str().and_then(|s| s.rsplit_once('@'))
+                    else {
+                        return false;
+                    };
+                    url.ends_with(&format!("/{package}/{version}"))
+                        && entry["integrity"] == p.integrity
+                }),
+                "{url} must have reviewed archive evidence"
+            );
             assert_eq!(
                 STANDARD
                     .decode(p.integrity.strip_prefix("sha512-").unwrap())
@@ -178,11 +195,7 @@ fn executable_version_mismatch_does_not_activate() {
 #[test]
 fn codex_extracts_native_executable_without_node_launcher() {
     let t = Temp::new();
-    let (p, mut f) = fake(
-        Runtime::Codex,
-        "package/vendor/aarch64-apple-darwin/bin/codex",
-        b'0',
-    );
+    let (p, mut f) = fake(Runtime::Codex, &codex_path("bin/codex"), b'0');
     let binary =
         runtime::install(&t.0, "app", &p, &mut f, &mut Version("codex-cli 1.2.3")).unwrap();
     assert!(binary.ends_with("bin/codex"));
@@ -230,35 +243,25 @@ fn up_to_date_runtime_performs_no_registry_or_auth_access() {
 #[test]
 fn codex_update_retains_helper_binary_and_resource_tree() {
     let t = Temp::new();
-    let (p, mut f) = fake(
-        Runtime::Codex,
-        "package/vendor/aarch64-apple-darwin/bin/codex",
-        b'0',
-    );
+    let (p, mut f) = fake(Runtime::Codex, &codex_path("bin/codex"), b'0');
     let mut body = vec![];
     for (name, data) in [
+        (codex_path("bin/codex"), b"main".as_slice()),
         (
-            "package/vendor/aarch64-apple-darwin/bin/codex",
-            b"main".as_slice(),
-        ),
-        (
-            "package/vendor/aarch64-apple-darwin/bin/codex-code-mode-host",
+            codex_path("bin/codex-code-mode-host"),
             b"native helper".as_slice(),
         ),
+        (codex_path("codex-path/rg"), b"native search".as_slice()),
         (
-            "package/vendor/aarch64-apple-darwin/codex-path/rg",
-            b"native search".as_slice(),
-        ),
-        (
-            "package/vendor/aarch64-apple-darwin/codex-resources/runtime.json",
+            codex_path("codex-resources/runtime.json"),
             b"{\"version\":1}".as_slice(),
         ),
         (
-            "package/vendor/aarch64-apple-darwin/codex-resources/voice/model.bin",
+            codex_path("codex-resources/voice/model.bin"),
             b"unused voice payload".as_slice(),
         ),
     ] {
-        let archive = tar(name, b'0', data);
+        let archive = tar(&name, b'0', data);
         let mut raw = vec![];
         flate2::read::GzDecoder::new(archive.as_slice())
             .read_to_end(&mut raw)

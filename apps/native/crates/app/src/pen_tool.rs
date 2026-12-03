@@ -781,8 +781,11 @@ impl GizmoSurface {
     }
 
     pub(super) fn pen_cursor_style(&self, at: [f64; 2], scale: f64) -> CursorStyle {
+        #[cfg(target_os = "macos")]
         use objc2::AnyThread;
+        #[cfg(target_os = "macos")]
         use objc2_app_kit::{NSCursor, NSImage};
+        #[cfg(target_os = "macos")]
         use objc2_foundation::{NSData, NSPoint, NSSize};
         if self.pen.as_ref().is_some_and(|p| p.locked) {
             return CursorStyle::OperationNotAllowed;
@@ -794,16 +797,28 @@ impl GizmoSurface {
         } as u8;
         let accent = self.tokens.colors.accent;
         let key = (u64::from(accent) << 8) | u64::from(mark);
-        gpui_macos::register_cursor(key, || {
-            let png = pm_shell::icons::pen_cursor_png(mark, accent)?;
-            let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&png))?;
-            image.setSize(NSSize::new(23., 23.));
-            Some(NSCursor::initWithImage_hotSpot(
-                NSCursor::alloc(),
-                &image,
-                NSPoint::new(3., 16.),
-            ))
-        })
+        #[cfg(target_os = "macos")]
+        {
+            gpui_macos::register_cursor(key, || {
+                let png = pm_shell::icons::pen_cursor_png(mark, accent)?;
+                let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&png))?;
+                image.setSize(NSSize::new(23., 23.));
+                Some(NSCursor::initWithImage_hotSpot(
+                    NSCursor::alloc(),
+                    &image,
+                    NSPoint::new(3., 16.),
+                ))
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = key;
+            match mark {
+                1 => CursorStyle::Crosshair,
+                2 => CursorStyle::PointingHand,
+                _ => CursorStyle::Crosshair,
+            }
+        }
     }
 
     pub(super) fn point_cursor(&self, at: [f64; 2], scale: f64, tool: Tool) -> CursorStyle {

@@ -11,7 +11,7 @@
 
 mod action_toast;
 mod access;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "../../../vendor/gpui-ce/crates/gpui_macos/src/native_text_selection.rs"]
 mod native_text_selection;
 mod after_open;
@@ -207,7 +207,7 @@ fn export_folder(profile: &std::path::Path, home: Option<std::ffi::OsString>) ->
     let home = home.filter(|home| !home.is_empty()).map(PathBuf::from);
     match home {
         Some(home)
-            if pm_first_launch::default_paths(&home.join("Library/Application Support"))
+            if pm_first_launch::default_paths(&crate::first_run::application_support(home.as_os_str()))
                 .native_profile
                 == profile =>
         {
@@ -296,7 +296,7 @@ fn profile_refusal(
         }
     };
     let home = home.filter(|h| !h.is_empty()).map(PathBuf::from)?;
-    let support = home.join("Library/Application Support");
+    let support = crate::first_run::application_support(home.as_os_str());
     let mine = resolved(&given);
     // Both apps' native profiles (Powermove and Powermove Preview) and v1's.
     [
@@ -426,10 +426,11 @@ fn main() -> Result<()> {
         );
     }
     diag::mark_start();
+    #[cfg(target_os = "macos")]
     gpui_macos::launch::mark("main");
     // Development builds: the first-run stage drawn offscreen (stills, a
     // recording and frame costs) into a folder; no window opens.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "macos"))]
     if args.first().is_some_and(|a| a == "--stage-capture") {
         let out = args.get(1).context(
             "Usage: powermove-native --stage-capture <folder> [stills|reduced|pacing|window|offer]",
@@ -542,7 +543,7 @@ fn main() -> Result<()> {
         || !lane_flags.is_empty();
     // The lane launcher's development flag (never the environment): sheets
     // wait while the app is inactive, and with `--open` stand for captures.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "macos"))]
     if let Some(stage) = sheet_hold(&lane_flags) {
         gpui_macos::child_window::hold_sheets_while_inactive(stage);
     }
@@ -672,12 +673,17 @@ fn main() -> Result<()> {
             viewer.load(std::sync::atomic::Ordering::Acquire) || export_coordinator::exporting()
         }),
     );
+    #[cfg(target_os = "macos")]
     gpui_macos::launch::mark("engine");
     // Filled once the library is attached; the MCP server waits for that too.
     let server = Arc::new(std::sync::Mutex::new(None));
     let handle = actor.handle();
+    #[cfg(target_os = "macos")]
     let device = engine.metal_device();
+    #[cfg(target_os = "macos")]
     let telemetry_mode = telemetry::init(&profile, info_plist.as_deref(), development, &device);
+    #[cfg(not(target_os = "macos"))]
+    let telemetry_mode = telemetry::init(&profile, info_plist.as_deref(), development);
     diag::line(serde_json::json!({"telemetry": format!("{telemetry_mode:?}")}));
     let service = Rc::new(RefCell::new(
         FontService::new().map_err(anyhow::Error::msg)?,
@@ -691,9 +697,7 @@ fn main() -> Result<()> {
     // The command-line project opens in the first window only.
     let launch = Cell::new(launch);
     let drop_directory = profile.join("media/received");
-    let result = pm_shell::run_gated(
-        device,
-        Rc::new({
+    let factory = Rc::new({
             let engine = engine.clone();
             let broker = broker.clone();
             move |host, window, cx| {
@@ -804,7 +808,18 @@ fn main() -> Result<()> {
                 perf_gate::install(&entity, cx);
                 Rc::new(session::Bridge(entity))
             }
-        }),
+        });
+    #[cfg(target_os = "macos")]
+    let result = pm_shell::run_gated(
+        device,
+        factory,
+        gate,
+        Rc::new(entry::receive),
+        drop_directory,
+    );
+    #[cfg(not(target_os = "macos"))]
+    let result = pm_shell::run_gated(
+        factory,
         gate,
         Rc::new(entry::receive),
         drop_directory,

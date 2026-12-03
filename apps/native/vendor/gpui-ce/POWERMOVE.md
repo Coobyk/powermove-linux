@@ -5,9 +5,10 @@ Pinned commit: `bc577476a0eb55173ef985585cfb487f75ab1cab`.
 License: Apache-2.0, retained in LICENSE.md and crate license/notice files.
 Shallow-cloned with `git clone --depth 1`, then removed the nested .git.
 Omitted root assets, examples, benches, tooling, CI and upstream lockfile.
-Only the macOS Metal dependency closure is retained (14 crates). WGPU, other
-platforms, fonts/example packages, tests and their dev-dependency edges are omitted.
-Linux feature names remain inert for the core test-support manifest; this fork is macOS-only.
+The macOS Metal dependency closure is retained intact. The Linux Wayland/X11
+backend, its WGPU/Vulkan renderer, the cross-platform integration crate and the
+small test-font crate have now been restored from the pinned upstream commit;
+Windows, Web, examples, benches and unrelated helper crates remain omitted.
 The upstream Rust-authored shaders are retained, rather than replacing their pipeline.
 
 Powermove modifications are described below as they are introduced. Upstream source
@@ -18,7 +19,36 @@ References inspected: Frame's excluded vendor workspace/path overrides
 https://github.com/luciascarlet/gpui-glass-demo. The latter uses custom WGPU glass;
 we use AppKit materials per the native composition contract, with no shader code copied.
 
-Pruned unused crates: gpui_ce_fonts, gpui_elements, gpui_linux, gpui_path, gpui_platform, gpui_tokio, gpui_web, gpui_wgpu, gpui_windows, gpui_zed_util.
+Pruned unused crates: gpui_elements, gpui_path, gpui_tokio, gpui_web, gpui_windows, gpui_zed_util.
+
+## Restored Linux backend
+
+`gpui_linux`, `gpui_wgpu`, `gpui_platform` and `gpui_ce_fonts` were restored
+verbatim from upstream commit `bc577476a0eb55173ef985585cfb487f75ab1cab` as the
+starting point, including their Apache-2.0 notices. `gpui_platform` remains the
+non-`cfg` consumer entry point (`application`, `headless`, `current_platform`).
+Its Windows/Web dependency edges are removed in this vendored macOS+Linux closure;
+Linux Wayland and X11 use the upstream `accesskit_unix` adapters. Powermove
+parity additions are:
+
+* `NativeTexture` exists on Linux/FreeBSD as a type-erased retained WGPU texture
+  plus device-pixel size, with no Metal types in `gpui`; `Window::paint_texture`
+  is cross-platform and reaches the existing upstream WGPU texture surface path.
+  WGPU queue ordering replaces the macOS event/fence pair. Cross-device import
+  and explicit completion leases are not represented on Linux yet.
+* `gpui_wgpu::WgpuHeadlessRenderer` is built in ordinary non-wasm builds rather
+  than only test-support builds. Linux headless windows lazily use it for
+  `render_to_image`; Wayland/X11 windows expose capture through their existing
+  renderer when the matching `headless-support`/`frame-capture` feature is enabled.
+  `gpui_platform::current_headless_renderer` uses the same renderer on
+  Linux/FreeBSD when device initialization succeeds. The optional macOS WGPU
+  renderer feature/dependency edge is preserved for `macos-wgpu` consumers.
+* Composition/native-slot hooks retain their core default no-op implementation on
+  Linux. Accessibility tree updates, focus, bounds and AccessKit actions use the
+  restored upstream `accesskit_unix` integration; the macOS foreign-native-slot
+  graft remains macOS-only.
+* Powermove cursor extensions compile with Linux fallbacks (`Move`, zoom,
+  crosshair/default for custom, split and rotate).
 
 ## Powermove patches (S2)
 

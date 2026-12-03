@@ -1,7 +1,8 @@
 //! The engine's wgpu device (plan section 8, "Device").
 //!
-//! One [`Gpu`] per engine process: a Metal device on the high-performance
-//! adapter with the features the render graph needs. `rgba32float`
+//! One [`Gpu`] per engine process: a device on the high-performance adapter
+//! (Metal on macOS, Vulkan on Linux) with the features the render graph
+//! needs. `rgba32float`
 //! filtering and blending (32-bit precision) are requested when the adapter
 //! has them (S2: every reference machine reports both); without them
 //! 32-bit precision is unavailable and [`Gpu::supports_precision`] says so.
@@ -11,7 +12,7 @@ use pm_protocol::interop::AdapterIdentity;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeviceError {
-    #[error("no Metal adapter: {0}")]
+    #[error("no suitable GPU adapter: {0}")]
     Adapter(String),
     #[error("device request failed: {0}")]
     Device(String),
@@ -24,7 +25,8 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub info: wgpu::AdapterInfo,
-    /// The Metal `registryID`, used to match Chromium's GPU process.
+    /// The Metal `registryID`, used to match Chromium's GPU process. `None`
+    /// off Metal.
     pub registry_id: Option<u64>,
     pub limits: wgpu::Limits,
 }
@@ -47,16 +49,38 @@ pub fn optional_features() -> wgpu::Features {
 }
 
 impl Gpu {
-    /// A device on the high-performance Metal adapter.
+    /// A device on the platform's high-performance GPU adapter. Linux uses
+    /// Vulkan and deliberately falls back to its software adapter (typically
+    /// lavapipe/llvmpipe) when no hardware Vulkan device is available.
     pub fn new(label: &str) -> Result<Gpu, DeviceError> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::METAL;
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| DeviceError::Adapter(e.to_string()))?;
+        let instance = gpu_instance();
+        let request = |force_fallback_adapter| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter,
+                ..Default::default()
+            }))
+        };
+        let adapter = match request(false) {
+            Ok(adapter)
+                if cfg!(not(target_os = "linux"))
+                    || adapter.get_info().device_type != wgpu::DeviceType::Cpu =>
+            {
+                adapter
+            }
+            first => {
+                let first_error = first.err().map(|e| e.to_string());
+                match request(true) {
+                    Ok(adapter) => adapter,
+                    Err(fallback) => {
+                        return Err(DeviceError::Adapter(match first_error {
+                            Some(first) => format!("{first}; fallback: {fallback}"),
+                            None => fallback.to_string(),
+                        }));
+                    }
+                }
+            }
+        };
         Self::from_adapter(&adapter, label)
     }
 
@@ -66,8 +90,15 @@ impl Gpu {
         if !available.contains(required_features()) {
             return Err(DeviceError::Missing("TEXTURE_FORMAT_16BIT_NORM"));
         }
-        let ray_query = available.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && std::env::var_os("STUDIO_NO_RT").is_none();
-        let features = required_features() | (available & optional_features()) | if ray_query { wgpu::Features::EXPERIMENTAL_RAY_QUERY } else { wgpu::Features::empty() };
+        let ray_query = available.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+            && std::env::var_os("STUDIO_NO_RT").is_none();
+        let features = required_features()
+            | (available & optional_features())
+            | if ray_query {
+                wgpu::Features::EXPERIMENTAL_RAY_QUERY
+            } else {
+                wgpu::Features::empty()
+            };
         let adapter_limits = adapter.limits();
         let mut limits = wgpu::Limits {
             max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d.min(16384),
@@ -78,22 +109,31 @@ impl Gpu {
                 .min(12),
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
             max_buffer_size: adapter_limits.max_buffer_size,
-            max_storage_textures_per_shader_stage: adapter_limits.max_storage_textures_per_shader_stage.min(8),
+            max_storage_textures_per_shader_stage: adapter_limits
+                .max_storage_textures_per_shader_stage
+                .min(8),
             max_color_attachment_bytes_per_sample: adapter_limits
                 .max_color_attachment_bytes_per_sample,
             ..wgpu::Limits::default()
         };
         if ray_query {
-            limits.max_blas_primitive_count=adapter_limits.max_blas_primitive_count;
-            limits.max_blas_geometry_count=adapter_limits.max_blas_geometry_count;
-            limits.max_tlas_instance_count=adapter_limits.max_tlas_instance_count;
-            limits.max_acceleration_structures_per_shader_stage=adapter_limits.max_acceleration_structures_per_shader_stage.max(1);
-            limits.max_buffers_and_acceleration_structures_per_shader_stage=adapter_limits.max_buffers_and_acceleration_structures_per_shader_stage;
+            limits.max_blas_primitive_count = adapter_limits.max_blas_primitive_count;
+            limits.max_blas_geometry_count = adapter_limits.max_blas_geometry_count;
+            limits.max_tlas_instance_count = adapter_limits.max_tlas_instance_count;
+            limits.max_acceleration_structures_per_shader_stage = adapter_limits
+                .max_acceleration_structures_per_shader_stage
+                .max(1);
+            limits.max_buffers_and_acceleration_structures_per_shader_stage =
+                adapter_limits.max_buffers_and_acceleration_structures_per_shader_stage;
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some(label),
             required_features: features,
-            experimental_features: if ray_query { unsafe { wgpu::ExperimentalFeatures::enabled() } } else { wgpu::ExperimentalFeatures::disabled() },
+            experimental_features: if ray_query {
+                unsafe { wgpu::ExperimentalFeatures::enabled() }
+            } else {
+                wgpu::ExperimentalFeatures::disabled()
+            },
             required_limits: limits.clone(),
             ..Default::default()
         }))
@@ -122,12 +162,35 @@ impl Gpu {
 
     /// The adapter identity of contract 3.
     pub fn adapter_identity(&self) -> AdapterIdentity {
-        match self.registry_id {
-            Some(id) => AdapterIdentity::Metal {
+        if let Some(id) = self.registry_id {
+            return AdapterIdentity::Metal {
                 registry_id: id.to_string(),
                 name: self.info.name.clone(),
-            },
-            None => AdapterIdentity::Software,
+            };
+        }
+        match (self.info.backend, self.info.device_type) {
+            (wgpu::Backend::Vulkan, wgpu::DeviceType::Cpu) => AdapterIdentity::Software,
+            (wgpu::Backend::Vulkan, _) => {
+                // wgpu does not expose VkPhysicalDeviceIDProperties::deviceUUID.
+                // The backend's stable vendor/device/PCI triple is the available
+                // process-local hardware identity; format it as 32 hex digits in
+                // the contract's text field rather than collapsing every Vulkan
+                // GPU to Software. This is an adapter-matching key, not a VK UUID.
+                let stable = format!(
+                    "{:08x}{:08x}{:016x}",
+                    self.info.vendor,
+                    self.info.device,
+                    self.info
+                        .device_pci_bus_id
+                        .bytes()
+                        .fold(0u64, |a, b| a.wrapping_mul(257).wrapping_add(u64::from(b)))
+                );
+                AdapterIdentity::Vulkan {
+                    uuid: stable,
+                    name: self.info.name.clone(),
+                }
+            }
+            _ => AdapterIdentity::Software,
         }
     }
 
@@ -135,6 +198,43 @@ impl Gpu {
     pub fn wait_idle(&self) {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
+}
+
+/// The backend the engine uses on this platform.
+pub const fn backend() -> wgpu::Backends {
+    #[cfg(target_os = "macos")]
+    {
+        wgpu::Backends::METAL
+    }
+    #[cfg(target_os = "linux")]
+    {
+        wgpu::Backends::VULKAN
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        wgpu::Backends::PRIMARY
+    }
+}
+
+/// An instance restricted to the engine's backend on this platform.
+pub fn gpu_instance() -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = backend();
+    wgpu::Instance::new(desc)
+}
+
+/// The cross-platform default engine device.
+pub fn default_device(label: &str) -> Result<Gpu, DeviceError> {
+    Gpu::new(label)
+}
+
+/// The cross-platform device helper in the `(device, queue, adapter info)`
+/// shape presentation code uses.
+pub fn gpu_device(
+    label: &str,
+) -> Result<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo), DeviceError> {
+    let gpu = Gpu::new(label)?;
+    Ok((gpu.device, gpu.queue, gpu.info))
 }
 
 #[cfg(target_os = "macos")]

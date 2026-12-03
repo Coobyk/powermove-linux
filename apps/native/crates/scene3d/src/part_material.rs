@@ -326,6 +326,9 @@ mod tests {
         let Action::Data { data, .. } = &plan.actions[0] else {
             panic!()
         };
-        assert_eq!(data["object"]["sourceMaterials"]["1"]["color"], json!({"layerId":"t"}));
+        assert_eq!(
+            data["object"]["sourceMaterials"]["1"]["color"],
+            json!({"layerId":"t"})
+        );
     }
 }

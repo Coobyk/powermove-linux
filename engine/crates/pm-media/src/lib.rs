@@ -35,6 +35,11 @@ pub mod preview;
 pub mod probe;
 pub mod sys;
 pub mod time;
+#[cfg(target_os = "macos")]
+#[path = "vt.rs"]
+pub mod vt;
+#[cfg(not(target_os = "macos"))]
+#[path = "vt_portable.rs"]
 pub mod vt;
 
 pub use error::{MediaError, Result};

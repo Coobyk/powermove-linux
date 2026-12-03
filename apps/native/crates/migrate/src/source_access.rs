@@ -117,7 +117,10 @@ impl Drop for Scope {
     }
 }
 
-/// This Mac's guarded folders, by the name Finder shows.
+/// This Mac's guarded folders, by the name Finder shows. Linux has no
+/// per-folder consent prompt, so nothing is guarded there and every open is
+/// direct.
+#[cfg(target_os = "macos")]
 pub fn default_roots() -> Vec<(PathBuf, String)> {
     let mut roots = Vec::new();
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
@@ -148,6 +151,10 @@ pub fn default_roots() -> Vec<(PathBuf, String)> {
         }
     }
     roots
+}
+#[cfg(not(target_os = "macos"))]
+pub fn default_roots() -> Vec<(PathBuf, String)> {
+    Vec::new()
 }
 
 pub fn install(choice: Choice, activity: Arc<Activity>) -> Scope {

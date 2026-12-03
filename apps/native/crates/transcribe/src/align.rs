@@ -37,6 +37,7 @@ const MAX_LETTER_GAP: f64 = 0.3;
 /// A word this long after the one before starts at the sound's rise.
 const SNAP_PAUSE: f64 = 0.12;
 
+#[cfg(target_os = "macos")]
 #[allow(non_snake_case)]
 mod blas {
     #[link(name = "Accelerate", kind = "framework")]
@@ -60,19 +61,47 @@ mod blas {
         pub fn erff(x: f32) -> f32;
     }
 }
+#[cfg(not(target_os = "macos"))]
+mod blas {
+    #[link(name = "m")]
+    unsafe extern "C" {
+        pub fn erff(x: f32) -> f32;
+    }
+}
 /// `c[m×n] = a[m×k] · bᵀ` with `b` stored `[n×k]` (a PyTorch weight), row-major.
 fn matmul_t(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
     debug_assert!(a.len() >= m * k && b.len() >= n * k && c.len() >= m * n);
     if m == 0 {
         return;
     }
+    #[cfg(target_os = "macos")]
     // SAFETY: the slices hold the sizes asserted above; Accelerate reads a and
     // b and writes c within them.
     unsafe {
         blas::cblas_sgemm(
-            101, 111, 112, m as i32, n as i32, k as i32, 1., a.as_ptr(), k as i32, b.as_ptr(),
-            k as i32, 0., c.as_mut_ptr(), n as i32,
+            101,
+            111,
+            112,
+            m as i32,
+            n as i32,
+            k as i32,
+            1.,
+            a.as_ptr(),
+            k as i32,
+            b.as_ptr(),
+            k as i32,
+            0.,
+            c.as_mut_ptr(),
+            n as i32,
         );
+    }
+    #[cfg(not(target_os = "macos"))]
+    for row in 0..m {
+        let a = &a[row * k..row * k + k];
+        for (col, out) in c[row * n..row * n + n].iter_mut().enumerate() {
+            let b = &b[col * k..col * k + k];
+            *out = a.iter().zip(b).map(|(a, b)| a * b).sum();
+        }
     }
 }
 /// `c[m×n] = a[m×k] · b[k×n]`, row-major.
@@ -81,12 +110,38 @@ fn matmul(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
     if m == 0 {
         return;
     }
+    #[cfg(target_os = "macos")]
     // SAFETY: as in `matmul_t`.
     unsafe {
         blas::cblas_sgemm(
-            101, 111, 111, m as i32, n as i32, k as i32, 1., a.as_ptr(), k as i32, b.as_ptr(),
-            n as i32, 0., c.as_mut_ptr(), n as i32,
+            101,
+            111,
+            111,
+            m as i32,
+            n as i32,
+            k as i32,
+            1.,
+            a.as_ptr(),
+            k as i32,
+            b.as_ptr(),
+            n as i32,
+            0.,
+            c.as_mut_ptr(),
+            n as i32,
         );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        c[..m * n].fill(0.);
+        for row in 0..m {
+            for inner in 0..k {
+                let scale = a[row * k + inner];
+                let (b, c) = (&b[inner * n..inner * n + n], &mut c[row * n..row * n + n]);
+                for (out, b) in c.iter_mut().zip(b) {
+                    *out += scale * b;
+                }
+            }
+        }
     }
 }
 fn gelu(x: &mut [f32]) {
@@ -165,7 +220,12 @@ impl Tensors {
             }
             let shape = t["shape"]
                 .as_array()
-                .map(|s| s.iter().filter_map(|d| d.as_u64()).map(|d| d as usize).collect())
+                .map(|s| {
+                    s.iter()
+                        .filter_map(|d| d.as_u64())
+                        .map(|d| d as usize)
+                        .collect()
+                })
                 .unwrap_or_default();
             let at = &t["data_offsets"];
             let (Some(a), Some(b)) = (at[0].as_u64(), at[1].as_u64()) else {
@@ -173,7 +233,11 @@ impl Tensors {
             };
             index.insert(name.clone(), (shape, a, b));
         }
-        Ok(Self { file, data: 8 + len, index })
+        Ok(Self {
+            file,
+            data: 8 + len,
+            index,
+        })
     }
     fn get(&mut self, name: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
         let (have, a, b) = self
@@ -182,7 +246,9 @@ impl Tensors {
             .cloned()
             .ok_or_else(|| format!("The aligner lacks {name}."))?;
         if have != shape || b - a != 4 * shape.iter().product::<usize>() as u64 {
-            return Err(format!("The aligner’s {name} has shape {have:?}, not {shape:?}."));
+            return Err(format!(
+                "The aligner’s {name} has shape {have:?}, not {shape:?}."
+            ));
         }
         let mut bytes = vec![0u8; (b - a) as usize];
         self.file
@@ -215,16 +281,28 @@ impl Aligner {
         let group_norm = t.pair(&format!("{fe}.0.layer_norm"), &[512])?;
         let projection_norm = t.pair("wav2vec2.feature_projection.layer_norm", &[512])?;
         let projection = t.pair("wav2vec2.feature_projection.projection", &[HIDDEN, 512])?;
-        let g = t.get("wav2vec2.encoder.pos_conv_embed.conv.weight_g", &[1, 1, 128])?;
-        let mut v = t.get("wav2vec2.encoder.pos_conv_embed.conv.weight_v", &[HIDDEN, 48, 128])?;
+        let g = t.get(
+            "wav2vec2.encoder.pos_conv_embed.conv.weight_g",
+            &[1, 1, 128],
+        )?;
+        let mut v = t.get(
+            "wav2vec2.encoder.pos_conv_embed.conv.weight_v",
+            &[HIDDEN, 48, 128],
+        )?;
         // weight_norm over dim 2: each kernel tap scaled by g over its norm.
         for k in 0..128 {
-            let norm = (0..HIDDEN * 48).map(|i| v[i * 128 + k].powi(2)).sum::<f32>().sqrt();
+            let norm = (0..HIDDEN * 48)
+                .map(|i| v[i * 128 + k].powi(2))
+                .sum::<f32>()
+                .sqrt();
             for i in 0..HIDDEN * 48 {
                 v[i * 128 + k] *= g[k] / norm.max(1e-12);
             }
         }
-        let position = (v, t.get("wav2vec2.encoder.pos_conv_embed.conv.bias", &[HIDDEN])?);
+        let position = (
+            v,
+            t.get("wav2vec2.encoder.pos_conv_embed.conv.bias", &[HIDDEN])?,
+        );
         let encoder_norm = t.pair("wav2vec2.encoder.layer_norm", &[HIDDEN])?;
         let mut layers = vec![];
         for i in 0..LAYERS {
@@ -235,13 +313,25 @@ impl Aligner {
                 v: t.pair(&format!("{p}.attention.v_proj"), &[HIDDEN, HIDDEN])?,
                 out: t.pair(&format!("{p}.attention.out_proj"), &[HIDDEN, HIDDEN])?,
                 norm: t.pair(&format!("{p}.layer_norm"), &[HIDDEN])?,
-                up: t.pair(&format!("{p}.feed_forward.intermediate_dense"), &[3072, HIDDEN])?,
+                up: t.pair(
+                    &format!("{p}.feed_forward.intermediate_dense"),
+                    &[3072, HIDDEN],
+                )?,
                 down: t.pair(&format!("{p}.feed_forward.output_dense"), &[HIDDEN, 3072])?,
                 final_norm: t.pair(&format!("{p}.final_layer_norm"), &[HIDDEN])?,
             });
         }
         let head = t.pair("lm_head", &[CLASSES, HIDDEN])?;
-        Ok(Self { conv, group_norm, projection_norm, projection, position, encoder_norm, layers, head })
+        Ok(Self {
+            conv,
+            group_norm,
+            projection_norm,
+            projection,
+            position,
+            encoder_norm,
+            layers,
+            head,
+        })
     }
 
     /// Emissions and energy of all of `samples` (16 kHz mono).
@@ -253,7 +343,13 @@ impl Aligner {
     /// Reads audio as it arrives: the network runs on each 15 s as soon as
     /// the second after it is here, so a long file never sits in memory.
     pub fn stream(&self) -> Stream<'_> {
-        Stream { aligner: self, samples: vec![], base: 0, received: 0, out: Emissions::default() }
+        Stream {
+            aligner: self,
+            samples: vec![],
+            base: 0,
+            received: 0,
+            out: Emissions::default(),
+        }
     }
 
     /// One window through the network.
@@ -297,7 +393,9 @@ impl Aligner {
                 let (w, b) = &self.group_norm;
                 for c in 0..512 {
                     let mean = (0..frames).map(|t| y[t * 512 + c]).sum::<f32>() / frames as f32;
-                    let var = (0..frames).map(|t| (y[t * 512 + c] - mean).powi(2)).sum::<f32>()
+                    let var = (0..frames)
+                        .map(|t| (y[t * 512 + c] - mean).powi(2))
+                        .sum::<f32>()
                         / frames as f32;
                     let inv = 1. / (var + 1e-5).sqrt();
                     for t in 0..frames {
@@ -311,7 +409,12 @@ impl Aligner {
             width = 512;
         }
         let t = h.len() / 512;
-        layer_norm(&mut h, 512, &self.projection_norm.0, &self.projection_norm.1);
+        layer_norm(
+            &mut h,
+            512,
+            &self.projection_norm.0,
+            &self.projection_norm.1,
+        );
         let mut x = vec![0f32; t * HIDDEN];
         matmul_t(&h, &self.projection.0, t, HIDDEN, 512, &mut x);
         add_bias(&mut x, &self.projection.1);
@@ -335,7 +438,14 @@ impl Aligner {
                     }
                 }
             }
-            matmul_t(&col, &self.position.0[g * 48 * cols..(g + 1) * 48 * cols], t, 48, cols, &mut part);
+            matmul_t(
+                &col,
+                &self.position.0[g * 48 * cols..(g + 1) * 48 * cols],
+                t,
+                48,
+                cols,
+                &mut part,
+            );
             for r in 0..t {
                 pos[r * HIDDEN + g * 48..r * HIDDEN + g * 48 + 48]
                     .copy_from_slice(&part[r * 48..(r + 1) * 48]);
@@ -423,7 +533,6 @@ impl Aligner {
         }
         logits
     }
-
 }
 
 /// What the aligner heard: log-probabilities `[frames × 32]` (frame `f` is
@@ -471,9 +580,15 @@ impl Stream<'_> {
         let at = self.next_core();
         let from = at.saturating_sub(Self::context());
         let to = (at + Self::core() + Self::context()).min(self.received);
-        let rows = self.aligner.forward(&self.samples[from - self.base..to - self.base]);
+        let rows = self
+            .aligner
+            .forward(&self.samples[from - self.base..to - self.base]);
         let first = from / HOP;
-        let end = if last { frames_for(self.received) } else { (at + Self::core()) / HOP };
+        let end = if last {
+            frames_for(self.received)
+        } else {
+            (at + Self::core()) / HOP
+        };
         for f in at / HOP..end.max(at / HOP) {
             let local = f - first;
             let row = if local < rows.len() / CLASSES {
@@ -493,7 +608,7 @@ impl Stream<'_> {
     fn energy(&mut self, last: bool) {
         loop {
             let i = self.out.db.len();
-            let (c, ) = (i * 160,);
+            let (c,) = (i * 160,);
             if !last && c + 200 > self.received {
                 break;
             }
@@ -502,7 +617,11 @@ impl Stream<'_> {
             }
             let a = c.saturating_sub(200).max(self.base);
             let b = (c + 200).min(self.received);
-            let e = self.samples[a - self.base..b.max(a) - self.base].iter().map(|s| s * s).sum::<f32>() / 400.;
+            let e = self.samples[a - self.base..b.max(a) - self.base]
+                .iter()
+                .map(|s| s * s)
+                .sum::<f32>()
+                / 400.;
             self.out.db.push(10. * (e + 1e-10).log10());
         }
         self.trim();
@@ -539,16 +658,35 @@ pub fn refine(emissions: &Emissions, words: &mut [Word]) {
     let mut from = 0;
     while from < words.len() {
         let mut to = from + 1;
-        while to < words.len() && words[to].start - words[to - 1].end < BLOCK_PAUSE && to - from < 400 {
+        while to < words.len()
+            && words[to].start - words[to - 1].end < BLOCK_PAUSE
+            && to - from < 400
+        {
             to += 1;
         }
-        let before = if from > 0 { (words[from - 1].end + words[from].start) / 2. } else { 0. };
-        let after = if to < words.len() { (words[to - 1].end + words[to].start) / 2. } else { total };
+        let before = if from > 0 {
+            (words[from - 1].end + words[from].start) / 2.
+        } else {
+            0.
+        };
+        let after = if to < words.len() {
+            (words[to - 1].end + words[to].start) / 2.
+        } else {
+            total
+        };
         let a = (words[from].start - BLOCK_MARGIN).max(before).max(0.);
         let b = (words[to - 1].end + BLOCK_MARGIN).min(after).min(total);
-        let (fa, fb) = ((a / FRAME_SECONDS) as usize, ((b / FRAME_SECONDS).ceil() as usize).min(emissions.frames()));
+        let (fa, fb) = (
+            (a / FRAME_SECONDS) as usize,
+            ((b / FRAME_SECONDS).ceil() as usize).min(emissions.frames()),
+        );
         if fb > fa {
-            fit(&emissions.probs[fa * CLASSES..fb * CLASSES], &emissions.db, fa, &mut words[from..to]);
+            fit(
+                &emissions.probs[fa * CLASSES..fb * CLASSES],
+                &emissions.db,
+                fa,
+                &mut words[from..to],
+            );
         }
         from = to;
     }
@@ -611,7 +749,11 @@ pub fn viterbi(emissions: &[f32], labels: &[usize]) -> Option<Vec<(usize, usize)
         }
         std::mem::swap(&mut score, &mut next);
     }
-    let mut s = if score[states - 1] >= score[states - 2] { states - 1 } else { states - 2 };
+    let mut s = if score[states - 1] >= score[states - 2] {
+        states - 1
+    } else {
+        states - 2
+    };
     if !score[s].is_finite() {
         return None;
     }
@@ -653,7 +795,10 @@ pub fn letter_fits(emissions: &Emissions, words: &[&str]) -> Vec<Option<LetterFi
     };
     let letter = |k: usize, (a, b): (usize, usize)| -> f32 {
         let n = (b + 1 - a) as f32;
-        (a..=b).map(|f| emissions.probs[f * CLASSES + labels[k]]).sum::<f32>() / n
+        (a..=b)
+            .map(|f| emissions.probs[f * CLASSES + labels[k]])
+            .sum::<f32>()
+            / n
     };
     let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
     let mut at = 0;
@@ -684,7 +829,10 @@ fn energy_db(samples: &[f32]) -> Vec<f32> {
     (0..n)
         .map(|i| {
             let c = i as isize * 160;
-            let (a, b) = ((c - 200).max(0) as usize, ((c + 200).max(0) as usize).min(samples.len()));
+            let (a, b) = (
+                (c - 200).max(0) as usize,
+                ((c + 200).max(0) as usize).min(samples.len()),
+            );
             let e = samples[a.min(b)..b].iter().map(|s| s * s).sum::<f32>() / 400.;
             10. * (e + 1e-10).log10()
         })
@@ -748,7 +896,9 @@ fn fit(probs: &[f32], db: &[f32], first: usize, words: &mut [Word]) {
                 .rev()
                 .find_map(|j| timed[j].map(|t| t.1))
                 .unwrap_or(first as f64 * FRAME_SECONDS);
-            let after = (i + 1..words.len()).find_map(|j| timed[j].map(|t| t.0)).unwrap_or(before);
+            let after = (i + 1..words.len())
+                .find_map(|j| timed[j].map(|t| t.0))
+                .unwrap_or(before);
             words[i].start = round(before.min(after));
             words[i].end = round(after.max(before));
         }
@@ -759,7 +909,12 @@ fn fit(probs: &[f32], db: &[f32], first: usize, words: &mut [Word]) {
 mod tests {
     use super::*;
     fn word(text: &str, start: f64, end: f64) -> Word {
-        Word { text: text.into(), start, end, confidence: None }
+        Word {
+            text: text.into(),
+            start,
+            end,
+            confidence: None,
+        }
     }
     /// Emissions where `plan[f]` is the class frame `f` is sure of.
     fn sure(plan: &[usize]) -> Vec<f32> {
@@ -816,7 +971,13 @@ mod tests {
         let e = sure(&plan);
         // Silence, then a tone from 1.15 s: the letters say 1.2 s.
         let samples: Vec<f32> = (0..100 * HOP)
-            .map(|n| if n >= 18_400 { (n as f32 * 0.1).sin() * 0.3 } else { 0. })
+            .map(|n| {
+                if n >= 18_400 {
+                    (n as f32 * 0.1).sin() * 0.3
+                } else {
+                    0.
+                }
+            })
             .collect();
         let mut words = vec![word("ok", 0., 1.)];
         fit(&e, &energy_db(&samples), 0, &mut words);
@@ -830,7 +991,10 @@ mod tests {
         // 0.4 s early, but past a pause, so each is fitted on its own frames.
         let mut plan = vec![0; 150];
         (plan[50], plan[51], plan[80], plan[81]) = (o, k, o, k);
-        let em = Emissions { probs: sure(&plan), db: vec![] };
+        let em = Emissions {
+            probs: sure(&plan),
+            db: vec![],
+        };
         let mut words = vec![word("ok", 0.9, 1.0), word("ok", 1.3, 1.4)];
         refine(&em, &mut words);
         assert_eq!((words[0].start, words[0].end), (1.0, 1.04));
@@ -841,7 +1005,11 @@ mod tests {
         let a = spell("A")[0];
         let e = sure(&[0, a, 0, 0, 0, a, 0]);
         let samples = vec![0f32; 7 * HOP];
-        let mut words = vec![word("a", 0., 0.1), word("150", 0.1, 0.2), word("a", 0.2, 0.3)];
+        let mut words = vec![
+            word("a", 0., 0.1),
+            word("150", 0.1, 0.2),
+            word("a", 0.2, 0.3),
+        ];
         fit(&e, &energy_db(&samples), 0, &mut words);
         assert_eq!((words[1].start, words[1].end), (0.04, 0.1));
         let mut long = vec![word("abcdefgh", 0., 0.1)];
@@ -852,7 +1020,10 @@ mod tests {
     fn a_letter_the_sound_lacks_scores_low_at_its_end_of_the_word() {
         let (o, k) = (spell("O")[0], spell("K")[0]);
         // "ok" said whole, then an "ok" whose K was cut off.
-        let em = Emissions { probs: sure(&[0, o, k, 0, 0, o, 0]), db: vec![] };
+        let em = Emissions {
+            probs: sure(&[0, o, k, 0, 0, o, 0]),
+            db: vec![],
+        };
         let fits = letter_fits(&em, &["ok", "ok"]);
         let (whole, cut) = (fits[0].unwrap(), fits[1].unwrap());
         assert_eq!((whole.start, whole.end), (0.02, 0.06));

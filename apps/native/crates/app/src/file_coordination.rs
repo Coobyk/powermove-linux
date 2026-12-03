@@ -10,25 +10,52 @@
 //! the request and goes ahead without one.
 
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::ptr::NonNull;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::{Condvar, Mutex};
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
 use block2::RcBlock;
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2_foundation::{
     NSError, NSFileCoordinator, NSFileCoordinatorWritingOptions, NSFileManager, NSString, NSURL,
 };
 use pm_kernel::project_io::{SharedWriteCoordinator, TrashHook, WriteCoordinator};
 
 /// How long a save waits for its turn before it goes ahead without one.
+#[cfg(target_os = "macos")]
 const WAIT: Duration = Duration::from_secs(5);
 
-/// The system's file coordination, for the kernel.
+/// The system's file coordination, for the kernel. Linux has no
+/// NSFileCoordinator equivalent with cross-application presenter callbacks;
+/// the kernel's atomic durable-write protocol remains the correctness layer,
+/// and `coordinate` reports that no system grant was taken.
+#[cfg(target_os = "macos")]
 pub fn system() -> SharedWriteCoordinator {
     SharedWriteCoordinator(Arc::new(System { wait: WAIT }))
 }
 
+/// Linux fallback: run the write exactly once without claiming system
+/// coordination. This is deliberately `false`, matching the contract used
+/// when macOS coordination times out or is unavailable.
+#[cfg(not(target_os = "macos"))]
+pub fn system() -> SharedWriteCoordinator {
+    struct Direct;
+    impl WriteCoordinator for Direct {
+        fn coordinate(&self, _: &Path, work: &mut dyn FnMut(bool)) {
+            work(false);
+        }
+    }
+    SharedWriteCoordinator(Arc::new(Direct))
+}
+
+#[cfg(target_os = "macos")]
 struct System {
     wait: Duration,
 }
@@ -37,6 +64,7 @@ struct System {
 /// kernel puts versions of a project a save no longer needs instead of
 /// deleting them. An error where the volume has no Trash: the kernel then
 /// leaves the file where it is and lists it.
+#[cfg(target_os = "macos")]
 pub fn trash() -> TrashHook {
     TrashHook(Arc::new(|path: &Path| {
         objc2::rc::autoreleasepool(|_| {
@@ -52,6 +80,86 @@ pub fn trash() -> TrashHook {
     }))
 }
 
+/// XDG Trash fallback for Linux. Files and their `.trashinfo` records are
+/// owner-private; a name collision gets a numeric suffix, as desktop trash
+/// implementations do.
+#[cfg(target_os = "linux")]
+pub fn trash() -> TrashHook {
+    TrashHook(Arc::new(|path: &Path| {
+        use std::io::Write as _;
+        use std::os::unix::fs::DirBuilderExt as _;
+        let home = std::env::var_os("HOME").ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "HOME is not set")
+        })?;
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(home).join(".local/share"));
+        let trash = data.join("Trash");
+        let files = trash.join("files");
+        let info = trash.join("info");
+        for dir in [&files, &info] {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        let name = path.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+        })?;
+        let mut candidate = files.join(name);
+        let mut info_name = std::ffi::OsString::from(name);
+        for n in 1.. {
+            if !candidate.exists() && !info.join(&info_name).with_extension("trashinfo").exists() {
+                break;
+            }
+            let numbered = format!("{}.{n}", name.to_string_lossy());
+            candidate = files.join(&numbered);
+            info_name = std::ffi::OsString::from(numbered);
+            if n == 999 {
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free trash name"));
+            }
+        }
+        std::fs::rename(path, &candidate)?;
+        let deletion = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // The XDG field wants local ISO time; a compact UTC timestamp is
+        // accepted by common desktop implementations and avoids a chrono dependency.
+        let record = format!(
+            "[Trash Info]\nPath={}\nDeletionDate={}\n",
+            percent_encode_path(path),
+            deletion
+        );
+        let info_path = info.join(format!("{}.trashinfo", info_name.to_string_lossy()));
+        let mut file = std::fs::File::create(info_path)?;
+        file.write_all(record.as_bytes())?;
+        Ok(candidate)
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn percent_encode_path(path: &Path) -> String {
+    let mut out = String::new();
+    for byte in path.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'/' | b'.' | b'-' | b'_' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn trash() -> TrashHook {
+    TrashHook(Arc::new(|path: &Path| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("no Trash implementation for {}", path.display()),
+        ))
+    }))
+}
+
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, PartialEq)]
 enum Turn {
     Asking,
@@ -60,18 +168,23 @@ enum Turn {
     Done,
 }
 
+#[cfg(target_os = "macos")]
 type Shared = Arc<(Mutex<Turn>, Condvar)>;
 
 /// The coordinator object on its way to the thread that asks. The asking
 /// thread is the only one that uses it, apart from `cancel`, which the
 /// system allows from any thread.
+#[cfg(target_os = "macos")]
 struct Asking(Retained<NSFileCoordinator>);
 // SAFETY: see above; the object is not used from two threads at once
 // except for `cancel`.
+#[cfg(target_os = "macos")]
 unsafe impl Send for Asking {}
 
 /// Lets the write go when the work is over, however it ends.
+#[cfg(target_os = "macos")]
 struct Release(Shared);
+#[cfg(target_os = "macos")]
 impl Drop for Release {
     fn drop(&mut self) {
         let (turn, changed) = &*self.0;
@@ -80,6 +193,7 @@ impl Drop for Release {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl WriteCoordinator for System {
     fn coordinate(&self, path: &Path, work: &mut dyn FnMut(bool)) {
         let shared: Shared = Arc::new((Mutex::new(Turn::Asking), Condvar::new()));
@@ -152,7 +266,7 @@ impl WriteCoordinator for System {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use std::sync::mpsc;

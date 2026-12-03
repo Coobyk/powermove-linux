@@ -91,9 +91,8 @@ impl UsdMtlxIndex {
             }
             let name = file.name().trim_start_matches("./").to_string();
             let lower = name.to_ascii_lowercase();
-            let is_usd = lower.ends_with(".usdc")
-                || lower.ends_with(".usda")
-                || lower.ends_with(".usd");
+            let is_usd =
+                lower.ends_with(".usdc") || lower.ends_with(".usda") || lower.ends_with(".usd");
             let mut buf = Vec::with_capacity(file.size().min(16 * 1024 * 1024) as usize);
             if file.read_to_end(&mut buf).is_ok() {
                 if is_usd {
@@ -106,9 +105,7 @@ impl UsdMtlxIndex {
             let Some(data) = files.get(&entry) else {
                 continue;
             };
-            let base_dir = entry
-                .rsplit_once('/')
-                .map_or("", |(dir, _)| dir);
+            let base_dir = entry.rsplit_once('/').map_or("", |(dir, _)| dir);
             let mut layer = LayerData::default();
             if data.starts_with(b"PXR-USDC") {
                 if parse_usdc(data, &mut layer).is_err() {
@@ -245,7 +242,11 @@ fn eval_mtlx_material(
     let (shader_path, _) = prim_of(surface_output);
     let shader_id = layer.shader_ids.get(shader_path)?.as_str();
     let mut mat = MtlxMaterial {
-        name: mat_path.rsplit('/').next().unwrap_or("MaterialX").to_string(),
+        name: mat_path
+            .rsplit('/')
+            .next()
+            .unwrap_or("MaterialX")
+            .to_string(),
         ..MtlxMaterial::default()
     };
 
@@ -254,19 +255,36 @@ fn eval_mtlx_material(
         mat.roughness = 0.25;
         mat.metallic = 0.0;
         ("inputs:color", "inputs:opacity")
-    } else if shader_id.contains("pbr") || shader_id.contains("standard_surface") || shader_id.contains("UsdPreviewSurface") {
-        if let Some(AttrVal::Float(r)) = layer.defaults.get(&format!("{shader_path}.inputs:roughness")) {
+    } else if shader_id.contains("pbr")
+        || shader_id.contains("standard_surface")
+        || shader_id.contains("UsdPreviewSurface")
+    {
+        if let Some(AttrVal::Float(r)) = layer
+            .defaults
+            .get(&format!("{shader_path}.inputs:roughness"))
+        {
             mat.roughness = r.clamp(0., 1.);
         }
-        if let Some(AttrVal::Float(m)) = layer.defaults.get(&format!("{shader_path}.inputs:metallic")) {
+        if let Some(AttrVal::Float(m)) = layer
+            .defaults
+            .get(&format!("{shader_path}.inputs:metallic"))
+        {
             mat.metallic = m.clamp(0., 1.);
         }
-        let color_key = if layer.connections.contains_key(&format!("{shader_path}.inputs:baseColor"))
-            || layer.defaults.contains_key(&format!("{shader_path}.inputs:baseColor"))
+        let color_key = if layer
+            .connections
+            .contains_key(&format!("{shader_path}.inputs:baseColor"))
+            || layer
+                .defaults
+                .contains_key(&format!("{shader_path}.inputs:baseColor"))
         {
             "inputs:baseColor"
-        } else if layer.connections.contains_key(&format!("{shader_path}.inputs:diffuseColor"))
-            || layer.defaults.contains_key(&format!("{shader_path}.inputs:diffuseColor"))
+        } else if layer
+            .connections
+            .contains_key(&format!("{shader_path}.inputs:diffuseColor"))
+            || layer
+                .defaults
+                .contains_key(&format!("{shader_path}.inputs:diffuseColor"))
         {
             "inputs:diffuseColor"
         } else {
@@ -289,7 +307,11 @@ fn eval_mtlx_material(
     mat.color_scale = color_trace.scale;
 
     visited.clear();
-    let opacity_trace = trace_input(layer, &format!("{shader_path}.{opacity_prop}"), &mut visited);
+    let opacity_trace = trace_input(
+        layer,
+        &format!("{shader_path}.{opacity_prop}"),
+        &mut visited,
+    );
     if mat.texture_bytes.is_none()
         && let Some(tex) = opacity_trace.texture
     {
@@ -337,7 +359,10 @@ fn trace_input(layer: &LayerData, prop_path: &str, visited: &mut HashSet<String>
                 Some(AttrVal::Asset(s) | AttrVal::Token(s)) => Some(s.clone()),
                 _ => None,
             };
-            let no_flip_v = match layer.defaults.get(&format!("{src_shader}.inputs:no_flip_v")) {
+            let no_flip_v = match layer
+                .defaults
+                .get(&format!("{src_shader}.inputs:no_flip_v"))
+            {
                 Some(AttrVal::Bool(b)) => *b,
                 _ => true,
             };
@@ -447,7 +472,8 @@ fn parse_usdc(data: &[u8], out: &mut LayerData) -> Result<(), ()> {
         return Err(());
     }
     let tok_raw = usd_lz4_decompress(
-        data.get(tok_start + 24..tok_start + 24 + comp_len).ok_or(())?,
+        data.get(tok_start + 24..tok_start + 24 + comp_len)
+            .ok_or(())?,
         uncomp_len,
     )?;
     let tokens: Vec<String> = tok_raw
@@ -584,7 +610,11 @@ fn decode_scalar_value(
             let bits = if inlined {
                 payload as u32
             } else {
-                u32::from_le_bytes(data.get(payload as usize..payload as usize + 4)?.try_into().ok()?)
+                u32::from_le_bytes(
+                    data.get(payload as usize..payload as usize + 4)?
+                        .try_into()
+                        .ok()?,
+                )
             };
             Some(AttrVal::Float(f32::from_bits(bits)))
         }
@@ -593,7 +623,11 @@ fn decode_scalar_value(
             let v = if inlined {
                 f32::from_bits(payload as u32) as f64
             } else {
-                f64::from_le_bytes(data.get(payload as usize..payload as usize + 8)?.try_into().ok()?)
+                f64::from_le_bytes(
+                    data.get(payload as usize..payload as usize + 8)?
+                        .try_into()
+                        .ok()?,
+                )
             };
             Some(AttrVal::Float(v as f32))
         }
@@ -602,7 +636,11 @@ fn decode_scalar_value(
             let idx = if inlined {
                 payload as usize
             } else {
-                u32::from_le_bytes(data.get(payload as usize..payload as usize + 4)?.try_into().ok()?) as usize
+                u32::from_le_bytes(
+                    data.get(payload as usize..payload as usize + 4)?
+                        .try_into()
+                        .ok()?,
+                ) as usize
             };
             Some(AttrVal::Token(tokens.get(idx)?.clone()))
         }
@@ -611,7 +649,11 @@ fn decode_scalar_value(
             let idx = if inlined {
                 payload as usize
             } else {
-                u32::from_le_bytes(data.get(payload as usize..payload as usize + 4)?.try_into().ok()?) as usize
+                u32::from_le_bytes(
+                    data.get(payload as usize..payload as usize + 4)?
+                        .try_into()
+                        .ok()?,
+                ) as usize
             };
             Some(AttrVal::Asset(tokens.get(idx)?.clone()))
         }
@@ -697,7 +739,16 @@ fn build_paths(
         let j = jumps[idx] as i32;
         let has_child = j == -1 || j > 0;
         if has_child && idx + 1 < p_indices.len() {
-            build_paths(idx + 1, &cur, p_indices, e_tokens, jumps, tokens, out, depth + 1);
+            build_paths(
+                idx + 1,
+                &cur,
+                p_indices,
+                e_tokens,
+                jumps,
+                tokens,
+                out,
+                depth + 1,
+            );
         }
         if j > 0 {
             idx = idx.saturating_add(j as usize);
@@ -746,14 +797,20 @@ fn decode_delta_u32(data: &[u8], count: usize) -> Result<Vec<u32>, ()> {
             }
             2 => {
                 let v = i16::from_le_bytes(
-                    data.get(vpos..vpos + 2).ok_or(())?.try_into().map_err(|_| ())?,
+                    data.get(vpos..vpos + 2)
+                        .ok_or(())?
+                        .try_into()
+                        .map_err(|_| ())?,
                 );
                 vpos += 2;
                 i32::from(v)
             }
             _ => {
                 let v = i32::from_le_bytes(
-                    data.get(vpos..vpos + 4).ok_or(())?.try_into().map_err(|_| ())?,
+                    data.get(vpos..vpos + 4)
+                        .ok_or(())?
+                        .try_into()
+                        .map_err(|_| ())?,
                 );
                 vpos += 4;
                 v
@@ -777,7 +834,10 @@ fn usd_lz4_decompress(src: &[u8], uncompressed_size: usize) -> Result<Vec<u8>, (
     let mut pos = 1usize;
     for _ in 0..n_chunks {
         let csize = i32::from_le_bytes(
-            src.get(pos..pos + 4).ok_or(())?.try_into().map_err(|_| ())?,
+            src.get(pos..pos + 4)
+                .ok_or(())?
+                .try_into()
+                .map_err(|_| ())?,
         );
         if csize < 0 {
             return Err(());

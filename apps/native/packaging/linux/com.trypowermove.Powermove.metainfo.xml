@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.trypowermove.Powermove</id>
+  <name>Powermove</name>
+  <summary>Motion and video editor</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+  <developer>
+    <name>Iterative Computer</name>
+  </developer>
+  <launchable type="desktop-id">powermove.desktop</launchable>
+  <url type="homepage">https://trypowermove.com</url>
+  <url type="bugtracker">https://github.com/iterative-computer/powermove/issues</url>
+  <description>
+    <p>
+      Powermove is a free, open-source motion and video editor. It is written
+      in Rust with a native interface and GPU engine, and ships an agent that
+      builds effects, tools and panels inside the app while you edit.
+    </p>
+  </description>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Video</category>
+  </categories>
+  <keywords>
+    <keyword>video</keyword>
+    <keyword>editor</keyword>
+    <keyword>motion</keyword>
+    <keyword>audio</keyword>
+    <keyword>timeline</keyword>
+  </keywords>
+</component>

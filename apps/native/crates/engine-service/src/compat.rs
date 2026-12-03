@@ -71,6 +71,16 @@ pub struct LayerRasters {
 /// How long the base raster renderer outlives its last request.
 const RASTER_IDLE: Duration = Duration::from_secs(30);
 
+#[cfg(target_os = "macos")]
+fn with_autoreleasepool<R>(f: impl FnOnce() -> R) -> R {
+    objc2::rc::autoreleasepool(|_| f())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn with_autoreleasepool<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 impl LayerRasters {
     pub fn start(fonts: Option<pm_render::text::host::RenderFonts>) -> anyhow::Result<Arc<Self>> {
         let (tx, rx) = channel::<Job>();
@@ -83,7 +93,7 @@ impl LayerRasters {
                         match rx.recv_timeout(RASTER_IDLE) {
                             Ok(job) => job,
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                objc2::rc::autoreleasepool(|_| worker = None);
+                                with_autoreleasepool(|| worker = None);
                                 pm_memory::pressure_relief();
                                 continue;
                             }
@@ -97,7 +107,7 @@ impl LayerRasters {
                     };
                     let (request, reply) = job;
                     // This thread's implicit pool is never drained.
-                    objc2::rc::autoreleasepool(|_| {
+                    with_autoreleasepool(|| {
                         if worker.is_none() {
                             match pm_gpu::Gpu::new("pm-layer-rasters") {
                                 Ok(gpu) => {

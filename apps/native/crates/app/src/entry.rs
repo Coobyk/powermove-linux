@@ -16,7 +16,7 @@ use std::{collections::VecDeque, path::PathBuf};
 pub enum Pending {
     File(PathBuf),
     /// A received project keeps its underlying file through the window change.
-    ReceivedFile(PathBuf, gpui_macos::ReceivedDrop),
+    ReceivedFile(PathBuf, crate::platform::ReceivedDrop),
     /// A project in the library, by id (a copy offered from its file's window).
     Library(String),
     /// A project an agent opened while its window showed another: already
@@ -280,7 +280,7 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
     drain(cx);
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_os = "macos"))]
 fn review_hit(at: &str) -> String {
     use objc2_app_kit::NSApplication;
     let Some((x, y)) = at
@@ -317,7 +317,7 @@ fn review_hit(at: &str) -> String {
     out
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_os = "macos"))]
 fn review_drag_types() -> String {
     use objc2_app_kit::{NSApplication, NSView};
     fn walk(view: &NSView, depth: usize, out: &mut String) {
@@ -354,6 +354,16 @@ fn review_drag_types() -> String {
         }
     }
     out
+}
+
+#[cfg(all(debug_assertions, not(target_os = "macos")))]
+fn review_hit(_: &str) -> String {
+    String::new()
+}
+
+#[cfg(all(debug_assertions, not(target_os = "macos")))]
+fn review_drag_types() -> String {
+    String::new()
 }
 
 /// `<project name>/<context-menu label>`, percent-encoded, on Home.
@@ -453,8 +463,8 @@ pub fn register(controller: &Entity<Controller>, window: AnyWindowHandle, cx: &m
     if !entries.ready {
         entries.ready = true;
         cx.defer(|cx| {
-            let packaged = crate::platform::bundle_id().as_deref()
-                == Some(crate::updates::PRODUCTION_ID);
+            let packaged =
+                crate::platform::bundle_id().as_deref() == Some(crate::updates::PRODUCTION_ID);
             let _ = EntryQueue::register(packaged, false, &mut Hook { cx });
             drain(cx);
         });
@@ -549,6 +559,7 @@ impl EntryHook for Hook<'_> {
             .iter()
             .find(|(e, _)| e.read(cx).session.as_ref().is_some_and(|s| s.project == id))
         {
+            #[cfg(target_os = "macos")]
             gpui_macos::child_window::raise_if_active(&editor.read(cx).host.borrow().window);
             return Ok(());
         }

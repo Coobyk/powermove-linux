@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! The one selection ring every Settings picker draws (Appearance, Open
 //! Projects In, the plan cards): an accent stroke standing the same gap
 //! (`settings.picker_ring_gap`) outside the chosen tile on all four sides,

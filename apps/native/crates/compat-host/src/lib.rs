@@ -10,6 +10,17 @@ mod transport;
 pub use contract::*;
 pub use remote_dom::*;
 pub use transport::*;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::visual;
+#[cfg(target_os = "linux")]
+pub use linux::{
+    LinuxDomHost, MacDomHost, PanelSnapshotCache, SheetCall, SheetGate, StoreDataStores,
+    set_sheet_gate,
+};
+#[cfg(target_os = "linux")]
+pub const WARM_PANEL_LIMIT: usize = 0;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]

@@ -237,6 +237,10 @@ impl Environment {
         ]
         .into_iter()
         .flatten()
+        .chain(system_binaries(
+            name,
+            self.vars.get("HOME").map(PathBuf::from),
+        ))
         .find(|path| executable(path))
     }
     /// Whether a run can start. Being signed in is the runtime's own answer,
@@ -373,6 +377,77 @@ fn private_store(config: &Path) -> std::io::Result<()> {
 fn executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
+
+/// Provider CLIs already installed on the machine. Managed and bundled
+/// runtimes win; these are the fallback for people who installed Claude Code
+/// or Codex through npm, a version manager, or their OS package tools.
+fn system_binaries(name: &'static str, home: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    };
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if !dir.as_os_str().is_empty() {
+                push(dir.join(name));
+            }
+        }
+    }
+    if let Some(home) = home {
+        for dir in [
+            home.join(".local/bin"),
+            home.join(".npm-global/bin"),
+            home.join(".volta/bin"),
+            home.join(".asdf/shims"),
+            home.join(".bun/bin"),
+        ] {
+            push(dir.join(name));
+        }
+        let nvm = home.join(".nvm/versions/node");
+        if let Ok(versions) = fs::read_dir(nvm) {
+            let mut bins = versions
+                .filter_map(Result::ok)
+                .map(|entry| entry.path().join("bin").join(name))
+                .collect::<Vec<_>>();
+            bins.sort();
+            for path in bins.into_iter().rev() {
+                push(path);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        for path in [
+            home.join(format!(
+                "Applications/Claude.app/Contents/Resources/bin/{name}"
+            )),
+            home.join(format!(
+                "Applications/Codex.app/Contents/Resources/bin/{name}"
+            )),
+        ] {
+            push(path);
+        }
+    }
+    for path in [
+        PathBuf::from(format!("/usr/local/bin/{name}")),
+        PathBuf::from(format!("/opt/homebrew/bin/{name}")),
+        PathBuf::from(format!("/usr/bin/{name}")),
+    ] {
+        push(path);
+    }
+    #[cfg(target_os = "macos")]
+    for path in [
+        PathBuf::from(format!(
+            "/Applications/Claude.app/Contents/Resources/bin/{name}"
+        )),
+        PathBuf::from(format!(
+            "/Applications/Codex.app/Contents/Resources/bin/{name}"
+        )),
+    ] {
+        push(path);
+    }
+    out
+}
 /// The shape both providers' model ids share.
 pub fn is_valid_model_id(id: &str) -> bool {
     id.len() <= 128
@@ -450,7 +525,9 @@ pub fn launch(environment: &Environment, mut request: Request) -> Result<Handle,
     let token = grant.token().to_owned();
     if request.provider == Provider::Aero {
         use sha2::{Digest, Sha256};
-        let crate::aero::Launcher(open) = environment.aero.clone()
+        let crate::aero::Launcher(open) = environment
+            .aero
+            .clone()
             .ok_or("Aero's development switch is off.")?;
         let project = request
             .project
@@ -687,9 +764,13 @@ fn codex_app(
         env: env.codex_vars()?,
     };
     let mut config = editor_config(&command, &args, &env.composition_tools);
-    let servers = config["mcp_servers"].as_object_mut().expect("editor server map");
+    let servers = config["mcp_servers"]
+        .as_object_mut()
+        .expect("editor server map");
     for (name, server) in &user_mcp.servers {
-        servers.entry(name.clone()).or_insert_with(|| server.clone());
+        servers
+            .entry(name.clone())
+            .or_insert_with(|| server.clone());
     }
     let prompt = format!(
         "{}\n\nUSER REQUEST\n{}",

@@ -398,11 +398,15 @@ pub fn plan(
         }
         patch["p"] = p;
     }
-    if kind == "world" && patch["p"]["fogDensity"].as_f64().is_some_and(|v|v>0.)
-        && ["fogBaseHeight","fogHeightFalloff","fogDistance"].iter().all(|k| patch["p"].get(*k).is_none())
-        && existing.is_none_or(inactive_legacy_fog) {
-        patch["p"]["fogHeightFalloff"]=json!(0.06);
-        patch["p"]["fogDistance"]=json!(400.);
+    if kind == "world"
+        && patch["p"]["fogDensity"].as_f64().is_some_and(|v| v > 0.)
+        && ["fogBaseHeight", "fogHeightFalloff", "fogDistance"]
+            .iter()
+            .all(|k| patch["p"].get(*k).is_none())
+        && existing.is_none_or(inactive_legacy_fog)
+    {
+        patch["p"]["fogHeightFalloff"] = json!(0.06);
+        patch["p"]["fogDistance"] = json!(400.);
     }
     if adding {
         let id = args["id"]
@@ -589,10 +593,12 @@ pub fn validate_composition(comp: &Value) -> Result<()> {
     }
     for layer in layers {
         if layer["d"].get("extrusion").is_some() {
-            let data=crate::extrusion::parse(&layer["d"]["extrusion"])?;
+            let data = crate::extrusion::parse(&layer["d"]["extrusion"])?;
             for surface in crate::extrusion::SURFACES {
-                if let Some(maps)=data["surfaces"][surface]["maps"].as_object() {
-                    for source in maps.values() {check_source(source,layer["id"].as_str().unwrap_or(""),comp,layers)?;}
+                if let Some(maps) = data["surfaces"][surface]["maps"].as_object() {
+                    for source in maps.values() {
+                        check_source(source, layer["id"].as_str().unwrap_or(""), comp, layers)?;
+                    }
                 }
             }
         }

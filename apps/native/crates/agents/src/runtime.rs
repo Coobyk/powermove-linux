@@ -59,9 +59,20 @@ impl Arch {
         }
     }
     fn triple(self) -> &'static str {
+        #[cfg(target_os = "macos")]
         match self {
             Self::Arm64 => "aarch64-apple-darwin",
             Self::X64 => "x86_64-apple-darwin",
+        }
+        #[cfg(target_os = "linux")]
+        match self {
+            Self::Arm64 => "aarch64-unknown-linux-musl",
+            Self::X64 => "x86_64-unknown-linux-musl",
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        match self {
+            Self::Arm64 => "aarch64-unknown-none",
+            Self::X64 => "x86_64-unknown-none",
         }
     }
 }
@@ -72,17 +83,36 @@ pub struct Pin {
     pub version: String,
     pub integrity: String,
 }
+fn package_os() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "darwin"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "linux"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        std::env::consts::OS
+    }
+}
+
 impl Pin {
     pub fn package(&self) -> String {
         match self.provider {
-            Runtime::Claude => format!("@anthropic-ai/claude-code-darwin-{}", self.arch.name()),
+            Runtime::Claude => format!(
+                "@anthropic-ai/claude-code-{}-{}",
+                package_os(),
+                self.arch.name()
+            ),
             Runtime::Codex => "@openai/codex".into(),
         }
     }
     pub fn package_version(&self) -> String {
         match self.provider {
             Runtime::Claude => self.version.clone(),
-            Runtime::Codex => format!("{}-darwin-{}", self.version, self.arch.name()),
+            Runtime::Codex => format!("{}-{}-{}", self.version, package_os(), self.arch.name()),
         }
     }
     pub fn registry_url(&self) -> io::Result<String> {
@@ -342,7 +372,10 @@ pub fn install_with(
         app_version: app_version.into(),
         integrity: Some(pin.integrity.clone()),
     };
-    atomic_write(&target.join("installed.json"), &serde_json::to_vec(&installed)?)?;
+    atomic_write(
+        &target.join("installed.json"),
+        &serde_json::to_vec(&installed)?,
+    )?;
     sync_tree(&target)?;
     #[cfg(unix)]
     {
@@ -421,7 +454,10 @@ pub fn prune_inactive(root: &Path, provider: Runtime) -> io::Result<usize> {
             continue;
         }
         let path = entry.path();
-        if active.as_ref().is_some_and(|a| fs::canonicalize(&path).ok().as_ref() == Some(a)) {
+        if active
+            .as_ref()
+            .is_some_and(|a| fs::canonicalize(&path).ok().as_ref() == Some(a))
+        {
             continue;
         }
         if entry.file_type()?.is_dir() && fs::remove_dir_all(&path).is_ok() {
@@ -436,9 +472,9 @@ fn exclude_from_backup(path: &Path) {
     use std::os::unix::ffi::OsStrExt;
     // Standard macOS `NSURLIsExcludedFromBackupKey` binary plist ("com.apple.backupd").
     const EXCLUDE_PLIST: [u8; 61] = [
-        98, 112, 108, 105, 115, 116, 48, 48, 95, 16, 17, 99, 111, 109, 46, 97, 112, 112, 108,
-        101, 46, 98, 97, 99, 107, 117, 112, 100, 8, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0,
-        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 28,
+        98, 112, 108, 105, 115, 116, 48, 48, 95, 16, 17, 99, 111, 109, 46, 97, 112, 112, 108, 101,
+        46, 98, 97, 99, 107, 117, 112, 100, 8, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 28,
     ];
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         return;
@@ -597,8 +633,8 @@ pub fn bundled_pin(provider: Runtime, arch: Arch) -> Pin {
     let pins: Value = serde_json::from_str(include_str!("../fixtures/runtime-pins.json"))
         .expect("reviewed runtime pins");
     let package = match provider {
-        Runtime::Claude => format!("@anthropic-ai/claude-code-darwin-{}", arch.name()),
-        Runtime::Codex => format!("@openai/codex-darwin-{}", arch.name()),
+        Runtime::Claude => format!("@anthropic-ai/claude-code-{}-{}", package_os(), arch.name()),
+        Runtime::Codex => format!("@openai/codex-{}-{}", package_os(), arch.name()),
     };
     let integrity = pins["pins"]
         .as_array()

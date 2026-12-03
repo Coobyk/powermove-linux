@@ -22,9 +22,7 @@ use pm_first_launch::{
 };
 use pm_kernel::locks::{ElectronOwner, electron_owner};
 use pm_services::surface_backing::onboarding::{Choice as Chosen, Onboarding, Step as Onboard};
-use pm_shell::welcome::{
-    Button, Choice, Frame, Progress, Row, Severity, SignInStage, StepRow,
-};
+use pm_shell::welcome::{Button, Choice, Frame, Progress, Row, Severity, SignInStage, StepRow};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -37,6 +35,27 @@ use std::{
 };
 
 const APPLICATION_SUPPORT: &str = "Library/Application Support";
+
+/// The per-user application-data root Powermove's profiles live under.
+/// macOS keeps the historical `~/Library/Application Support` location;
+/// Linux follows the XDG base directory specification.
+pub(crate) fn application_support(home: &std::ffi::OsStr) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from(home).join(APPLICATION_SUPPORT)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(home).join(".local/share"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        PathBuf::from(home).join(APPLICATION_SUPPORT)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -62,7 +81,7 @@ impl Plan {
         let support = home
             .clone()
             .filter(|home| !home.is_empty())
-            .map(|home| PathBuf::from(home).join(APPLICATION_SUPPORT));
+            .map(|home| application_support(&home));
         let isolated = profile.is_some();
         let defaults = support.as_deref().map(pm_first_launch::default_paths);
         let profile = profile.or_else(|| defaults.as_ref().map(|c| c.native_profile.clone()))?;
@@ -608,7 +627,9 @@ impl Flow {
         match message {
             Message::Powermove(identity) => {
                 // A review's pretend account stays as it is.
-                if !(cfg!(debug_assertions) && std::env::var_os("PM_NATIVE_REVIEW_ACCOUNT").is_some()) {
+                if !(cfg!(debug_assertions)
+                    && std::env::var_os("PM_NATIVE_REVIEW_ACCOUNT").is_some())
+                {
                     self.powermove = identity;
                 }
                 vec![]
@@ -665,9 +686,10 @@ impl Flow {
             RecentEnd::Done => self.start_after_recent(),
             RecentEnd::WaitingForElectron => {
                 self.recent = Some(Recent::Waiting);
-                let local = self.plan.config.as_ref().is_some_and(|c| {
-                    electron_owner(&c.electron_profile) == ElectronOwner::Local
-                });
+                let local =
+                    self.plan.config.as_ref().is_some_and(|c| {
+                        electron_owner(&c.electron_profile) == ElectronOwner::Local
+                    });
                 if local { vec![Effect::Watch] } else { vec![] }
             }
             RecentEnd::Failed {
@@ -1083,7 +1105,11 @@ impl Flow {
         // A reviewed frame only quits: its buttons never copy, ask macOS or
         // touch the Keychain.
         if self.review {
-            return if id == "quit" { vec![Effect::Quit] } else { vec![] };
+            return if id == "quit" {
+                vec![Effect::Quit]
+            } else {
+                vec![]
+            };
         }
         self.error = None;
         match (&self.entry, id) {
@@ -1275,10 +1301,9 @@ fn sign_in_frame(s: &SignInFlow, powermove: Option<&str>, frame: &mut Frame) {
                 "Continue in your browser".to_owned(),
                 "Finish with Google, then come back here.".to_owned(),
             ),
-            SignInStage::Done | SignInStage::Handle => (
-                "You’re in".to_owned(),
-                format!("Signed in as {}.", s.email),
-            ),
+            SignInStage::Done | SignInStage::Handle => {
+                ("You’re in".to_owned(), format!("Signed in as {}.", s.email))
+            }
         };
         let ready = s.ready();
         frame.title = title;
@@ -1370,7 +1395,11 @@ pub(crate) fn step_frame(
             outline: Some(steps_outline(Some(0))),
             line: "Work the way you already do. Switch anytime.".into(),
             choices: vec![
-                row("layers", "Layers", "A row for each element, like After Effects."),
+                row(
+                    "layers",
+                    "Layers",
+                    "A row for each element, like After Effects.",
+                ),
                 row("tracks", "Tracks", "Clips share tracks, like Premiere Pro."),
             ],
             // The real timeline, in the mode chosen.
@@ -1439,7 +1468,13 @@ pub(crate) fn step_frame(
                     "provider.claude",
                     "claude",
                 ),
-                agent("chatgpt", "Codex", "With your ChatGPT account.", "provider.chatgpt", "chatgpt"),
+                agent(
+                    "chatgpt",
+                    "Codex",
+                    "With your ChatGPT account.",
+                    "provider.chatgpt",
+                    "chatgpt",
+                ),
             ],
             chosen: Some(choices.agent_for(accounts)),
             // Aero chosen on Free: its plan's card, to buy here.
@@ -1639,7 +1674,6 @@ pub(crate) fn welcome_frame() -> Frame {
         ..Frame::default()
     }
 }
-
 
 fn library_failed_frame(details: &str) -> Frame {
     Frame {
@@ -2013,7 +2047,9 @@ impl Driver {
             );
             let tx = self.tx.clone();
             let connecting = self.connecting.clone();
-            let accounts = Arc::new(std::sync::OnceLock::<std::sync::Weak<pm_agents::account::Accounts>>::new());
+            let accounts = Arc::new(std::sync::OnceLock::<
+                std::sync::Weak<pm_agents::account::Accounts>,
+            >::new());
             let reader = accounts.clone();
             let made = pm_agents::account::Accounts::new(
                 environment,
@@ -2298,9 +2334,7 @@ impl Driver {
                         spawn_bring_in(config, self.tx.clone());
                     }
                 }
-                Effect::WithdrawRequest => {
-                    later::cancel_request(&self.library.plan.profile)
-                }
+                Effect::WithdrawRequest => later::cancel_request(&self.library.plan.profile),
             }
         }
     }
@@ -2422,6 +2456,7 @@ impl Library {
         }
         if !self.attached.load(Ordering::Acquire) {
             attach_with_handoff(&self.kernel, &self.plan.profile)?;
+            #[cfg(target_os = "macos")]
             if let Err(error) =
                 gpui_macos::clear_incoming_drops(&self.plan.profile.join("media/received"))
             {
@@ -2608,34 +2643,39 @@ static CHIME_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// Plays on a background thread so CoreAudio initialization never stalls the
 /// intro's animation frames on the main UI thread.
 fn play_chime() {
-    use objc2::{AnyThread, MainThreadMarker};
-    use objc2_app_kit::{NSSound, NSWorkspace};
-    use objc2_foundation::NSData;
-    use std::sync::atomic::Ordering;
-    const SOUND: &[u8] = include_bytes!("../assets/onboarding-chime.wav");
-    if MainThreadMarker::new().is_none()
-        || NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    #[cfg(not(target_os = "macos"))]
+    return;
+    #[cfg(target_os = "macos")]
     {
-        return;
-    }
-    let id = CHIME_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    let _ = std::thread::Builder::new()
-        .name("onboarding-chime".into())
-        .spawn(move || {
-            let sound = NSSound::initWithData(NSSound::alloc(), &NSData::with_bytes(SOUND));
-            let Some(sound) = sound else { return };
-            if CHIME_GEN.load(Ordering::SeqCst) != id {
-                return;
-            }
-            sound.play();
-            while sound.isPlaying() {
+        use objc2::{AnyThread, MainThreadMarker};
+        use objc2_app_kit::{NSSound, NSWorkspace};
+        use objc2_foundation::NSData;
+        use std::sync::atomic::Ordering;
+        const SOUND: &[u8] = include_bytes!("../assets/onboarding-chime.wav");
+        if MainThreadMarker::new().is_none()
+            || NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+        {
+            return;
+        }
+        let id = CHIME_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = std::thread::Builder::new()
+            .name("onboarding-chime".into())
+            .spawn(move || {
+                let sound = NSSound::initWithData(NSSound::alloc(), &NSData::with_bytes(SOUND));
+                let Some(sound) = sound else { return };
                 if CHIME_GEN.load(Ordering::SeqCst) != id {
-                    sound.stop();
-                    break;
+                    return;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        });
+                sound.play();
+                while sound.isPlaying() {
+                    if CHIME_GEN.load(Ordering::SeqCst) != id {
+                        sound.stop();
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            });
+    }
 }
 fn stop_chime() {
     CHIME_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2659,10 +2699,24 @@ mod step_frame_tests {
         assert_eq!(ids, ["aero", "claude", "chatgpt"]);
         assert_eq!(frame.choices[0].label, "Aero");
         assert_eq!(frame.chosen.as_deref(), Some("aero"));
-        assert!(frame.choices.iter().all(|c| c.pill.as_deref() == Some("Connect") && c.status.is_none()));
+        assert!(
+            frame
+                .choices
+                .iter()
+                .all(|c| c.pill.as_deref() == Some("Connect") && c.status.is_none())
+        );
         // A ChatGPT sign-in is Codex's only; the Powermove account is Aero's.
-        let signed = std::collections::BTreeMap::from([("chatgpt".to_owned(), "Connected · a@b.c".to_owned())]);
-        let frame = step_frame(Onboard::Agent, &choices, &signed, Some("ana@example.com"), None);
+        let signed = std::collections::BTreeMap::from([(
+            "chatgpt".to_owned(),
+            "Connected · a@b.c".to_owned(),
+        )]);
+        let frame = step_frame(
+            Onboard::Agent,
+            &choices,
+            &signed,
+            Some("ana@example.com"),
+            None,
+        );
         for (choice, connected) in frame.choices.iter().zip([true, false, true]) {
             assert_eq!(choice.pill.is_none(), connected, "{}", choice.id);
             assert_eq!(choice.status.is_some(), connected, "{}", choice.id);
@@ -2674,16 +2728,11 @@ mod step_frame_tests {
     /// provider's initial `State::Checking` slot as "Checking…".
     #[test]
     fn connecting_one_agent_leaves_the_other_provider_untouched() {
-        let dir = std::env::temp_dir().join(format!(
-            "pm-first-run-accounts-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pm-first-run-accounts-{}", std::process::id()));
         let environment = pm_agents::launch::Environment::current(dir, vec![], vec![]);
-        let accounts = pm_agents::account::Accounts::new(
-            environment,
-            Arc::new(|_| Ok(())),
-            Arc::new(|| {}),
-        );
+        let accounts =
+            pm_agents::account::Accounts::new(environment, Arc::new(|_| Ok(())), Arc::new(|| {}));
         // Fresh `Accounts::new` starts both slots in `State::Checking`.
         assert_eq!(
             account_updates(&accounts, &[pm_agents::Provider::Chatgpt]),
@@ -2940,12 +2989,21 @@ mod step_frame_tests {
     fn step_titles_are_sentence_case() {
         let choices = Choices::default();
         let none = Default::default();
-        for step in [Onboard::Welcome, Onboard::Timeline, Onboard::Account, Onboard::Agent, Onboard::Transcription, Onboard::Workspace] {
+        for step in [
+            Onboard::Welcome,
+            Onboard::Timeline,
+            Onboard::Account,
+            Onboard::Agent,
+            Onboard::Transcription,
+            Onboard::Workspace,
+        ] {
             let title = step_frame(step, &choices, &none, None, None).title;
             assert!(!title.ends_with('.'), "{title}");
             let words: Vec<_> = title.split(' ').skip(1).collect();
             assert!(
-                words.iter().all(|w| w.chars().next().is_some_and(char::is_lowercase) || *w == "Powermove"),
+                words
+                    .iter()
+                    .all(|w| w.chars().next().is_some_and(char::is_lowercase) || *w == "Powermove"),
                 "{title}"
             );
         }

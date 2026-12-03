@@ -741,7 +741,7 @@ impl Executor {
             #[cfg(target_os = "macos")]
             let performance = performance_cores();
             #[cfg(not(target_os = "macos"))]
-            let performance = None;
+            let performance: Option<usize> = None;
             let count = worker_count(available);
             if crate::profile::enabled() {
                 crate::profile::worker_event(format!(
@@ -1185,10 +1185,13 @@ impl SchedulingCounters {
         if let Some(e) = status.hint_error {
             self.hint_error.store(e, Ordering::Relaxed);
         }
-        let counter = match status.method.label() {
-            "device-workgroup" | "custom-audio-interval" => &self.workgroup,
-            "mach-time-constraint" => &self.mach,
-            _ => &self.failed,
+        let counter = match status.method {
+            crate::realtime::ScheduleMethod::DeviceWorkgroup
+            | crate::realtime::ScheduleMethod::CustomAudioInterval => &self.workgroup,
+            crate::realtime::ScheduleMethod::MachTimeConstraint
+            | crate::realtime::ScheduleMethod::PosixRealtime
+            | crate::realtime::ScheduleMethod::NicePriority => &self.mach,
+            crate::realtime::ScheduleMethod::Unavailable => &self.failed,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }

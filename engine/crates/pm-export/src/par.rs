@@ -183,16 +183,16 @@ fn dispatch_bands<F: Fn(usize) + Sync>(bands: usize, qos: Qos, f: F) {
 
 /// Installs a playback-aware refresh callback for conversions on this thread.
 /// A nested call restores its predecessor when the scope exits.
-#[cfg(all(target_os = "macos", any(feature = "engine", test)))]
+#[cfg(any(feature = "engine", test))]
 pub(crate) fn install_qos_refresh(refresh: Option<Refresh>) -> RefreshGuard {
     let previous = QOS_REFRESH.with(|slot| slot.replace(refresh));
     RefreshGuard(previous)
 }
 
-#[cfg(all(target_os = "macos", any(feature = "engine", test)))]
+#[cfg(any(feature = "engine", test))]
 pub(crate) struct RefreshGuard(Option<Refresh>);
 
-#[cfg(all(target_os = "macos", any(feature = "engine", test)))]
+#[cfg(any(feature = "engine", test))]
 impl Drop for RefreshGuard {
     fn drop(&mut self) {
         QOS_REFRESH.with(|slot| {
@@ -201,7 +201,7 @@ impl Drop for RefreshGuard {
     }
 }
 
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(feature = "engine")]
 pub(crate) fn refresh_current_qos() {
     let refresh = QOS_REFRESH.with(|slot| slot.borrow().clone());
     if let Some(refresh) = refresh {

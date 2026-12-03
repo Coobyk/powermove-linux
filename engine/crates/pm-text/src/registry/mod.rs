@@ -17,6 +17,20 @@
 mod coretext;
 #[cfg(all(target_os = "macos", feature = "system"))]
 pub use coretext::{CoreTextRegistry, FontMemoryUsage, installed_family_axes};
+#[cfg(all(target_os = "linux", feature = "system"))]
+mod fontconfig;
+#[cfg(all(target_os = "linux", feature = "system"))]
+pub use fontconfig::{FontMemoryUsage, FontconfigRegistry, installed_family_axes};
+
+/// The platform's system font registry.
+#[cfg(all(target_os = "macos", feature = "system"))]
+pub type SystemFontRegistry = CoreTextRegistry;
+/// The platform's system font registry.
+#[cfg(all(target_os = "linux", feature = "system"))]
+pub type SystemFontRegistry = FontconfigRegistry;
+/// Compatibility with callers written against the macOS registry name.
+#[cfg(all(target_os = "linux", feature = "system"))]
+pub type CoreTextRegistry = FontconfigRegistry;
 
 use crate::font::{FontDesc, WebDescriptors};
 use serde::{Deserialize, Serialize};

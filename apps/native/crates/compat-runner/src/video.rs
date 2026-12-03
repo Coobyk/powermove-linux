@@ -9,6 +9,8 @@ use std::path::Path;
 pub(crate) struct Video {
     #[cfg(target_os = "macos")]
     generator: objc2::rc::Retained<objc2_av_foundation::AVAssetImageGenerator>,
+    #[cfg(target_os = "linux")]
+    path: std::path::PathBuf,
     pub duration: f64,
     pub width: u32,
     pub height: u32,
@@ -76,7 +78,86 @@ impl Video {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+impl Video {
+    pub fn open(path: &Path) -> Result<Self> {
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height:format=duration",
+                "-of",
+                "json",
+            ])
+            .arg(path)
+            .output()
+            .map_err(|_| unreadable())?;
+        if !output.status.success() {
+            return Err(unreadable());
+        }
+        let json: serde_json::Value =
+            serde_json::from_slice(&output.stdout).map_err(|_| unreadable())?;
+        let stream = json["streams"]
+            .as_array()
+            .and_then(|s| s.first())
+            .ok_or_else(unreadable)?;
+        let (width, height) = (
+            stream["width"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(unreadable)?,
+            stream["height"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(unreadable)?,
+        );
+        let duration = json["format"]["duration"]
+            .as_str()
+            .and_then(|v| v.parse::<f64>().ok())
+            .ok_or_else(unreadable)?;
+        if !(duration.is_finite() && duration > 0.) {
+            return Err(unreadable());
+        }
+        let video = Self {
+            path: path.into(),
+            duration,
+            width,
+            height,
+        };
+        let first = video.frame(0.)?;
+        if (first.width(), first.height()) != (width, height) {
+            return Err(unreadable());
+        }
+        Ok(video)
+    }
+    pub fn frame(&self, seconds: f64) -> Result<ImageData> {
+        let at = seconds.clamp(0., self.duration);
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(&self.path)
+            .args([
+                "-ss",
+                &format!("{at:.6}"),
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "pipe:1",
+            ])
+            .output()
+            .map_err(|_| unreadable())?;
+        if !output.status.success() {
+            return Err(unreadable());
+        }
+        ImageData::from_rgba(self.width, self.height, output.stdout).map_err(|_| unreadable())
+    }
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl Video {
     pub fn open(_: &Path) -> Result<Self> {
         Err(unreadable())

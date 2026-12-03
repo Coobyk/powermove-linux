@@ -47,10 +47,55 @@ impl PowerProbe for SystemPowerProbe {
             }
             Ok(String::from_utf8_lossy(&batt.stdout).contains("Battery Power"))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            // Linux exposes power supplies through sysfs. Batteries are the
+            // authoritative source when present; otherwise an online mains
+            // supply means AC. A machine with neither (many desktops and
+            // containers) is treated as AC, while unreadable sysfs remains
+            // an error rather than silently choosing a power policy.
+            let root = std::path::Path::new("/sys/class/power_supply");
+            let entries = std::fs::read_dir(root).map_err(ProxyError::Io)?;
+            let mut battery = false;
+            let mut discharging = false;
+            let mut mains_online = false;
+            for entry in entries {
+                let entry = entry.map_err(ProxyError::Io)?;
+                let base = entry.path();
+                // HID/UPS peripherals can expose batteries beside the system
+                // battery. Only system-scoped supplies decide input power.
+                if std::fs::read_to_string(base.join("scope"))
+                    .is_ok_and(|scope| scope.trim().eq_ignore_ascii_case("device"))
+                {
+                    continue;
+                }
+                let kind = std::fs::read_to_string(base.join("type")).map_err(ProxyError::Io)?;
+                match kind.trim() {
+                    "Battery" => {
+                        battery = true;
+                        let status =
+                            std::fs::read_to_string(base.join("status")).map_err(ProxyError::Io)?;
+                        discharging |= status.trim().eq_ignore_ascii_case("discharging");
+                    }
+                    "Mains" | "UPS" => {
+                        if let Ok(online) = std::fs::read_to_string(base.join("online")) {
+                            mains_online |= online.trim() == "1";
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // An online mains supply is authoritative. Otherwise a system
+            // battery is the power source while the kernel reports it as
+            // discharging. Charging/full batteries therefore remain AC when
+            // sysfs lacks a separate mains device, while desktops with no
+            // system battery remain AC as before.
+            Ok(battery && discharging && !mains_online)
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
         {
             Err(ProxyError::InvalidMedia(
-                "system power probing requires macOS".into(),
+                "system power probing is unsupported on this platform".into(),
             ))
         }
     }

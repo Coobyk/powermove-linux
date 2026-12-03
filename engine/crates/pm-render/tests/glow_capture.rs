@@ -3,6 +3,7 @@ mod support;
 use pm_protocol::{color::Precision, common::Size};
 use pm_render::{MapResolver, RenderRequest, Renderer};
 use serde_json::Value;
+#[cfg(target_os = "macos")]
 fn main() {
     let Ok(root) = std::env::var("PM_GLOW_AUDIT") else {
         return;
@@ -77,3 +78,6 @@ fn main() {
     )
     .unwrap();
 }
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}

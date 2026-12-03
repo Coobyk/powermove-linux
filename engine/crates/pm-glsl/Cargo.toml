@@ -41,9 +41,13 @@ required-features = ["macos-inventory"]
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 pm-render = { path = "../pm-render" }
 pm-gpu = { path = "../pm-gpu", default-features = false, features = ["glsl"] }
+wgpu = { version = "30", default-features = false, features = ["metal"] }
 
 [dev-dependencies]
 pm-color = { path = "../pm-color" }
 naga = { version = "30.0.1", features = ["wgsl-in"] }
-wgpu = { version = "30", default-features = false, features = ["metal", "naga-ir"] }
+wgpu = { version = "30", default-features = false, features = ["naga-ir"] }
 pollster = "0.4"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }

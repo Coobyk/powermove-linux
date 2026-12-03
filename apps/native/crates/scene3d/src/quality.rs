@@ -9,8 +9,14 @@ pub fn preset(name: &str) -> Result<Value> {
         "final" => (0.015, 512, 1024, 20., 8, true, 2),
         _ => return fail("Unknown Studio quality preset"),
     };
-    let mut quality=json!({"preset":name,"noiseThreshold":noise,"minSamples":min,"maxSamples":max,"timeLimitSeconds":time,"maxBounces":bounces,"caustics":caustics,"denoise":true,"motionBlurSamples":blur});
-    if name=="production" { quality["perceptualNoise"]=json!(true);quality["edgeSamplesMultiplier"]=json!(2);quality["diffuseBounces"]=json!(4);quality["glossyBounces"]=json!(8);quality["transmissionBounces"]=json!(8); }
+    let mut quality = json!({"preset":name,"noiseThreshold":noise,"minSamples":min,"maxSamples":max,"timeLimitSeconds":time,"maxBounces":bounces,"caustics":caustics,"denoise":true,"motionBlurSamples":blur});
+    if name == "production" {
+        quality["perceptualNoise"] = json!(true);
+        quality["edgeSamplesMultiplier"] = json!(2);
+        quality["diffuseBounces"] = json!(4);
+        quality["glossyBounces"] = json!(8);
+        quality["transmissionBounces"] = json!(8);
+    }
     Ok(quality)
 }
 pub fn get(comp: &Value) -> Result<Value> {
@@ -56,7 +62,11 @@ pub fn validate(v: Value) -> Result<Value> {
             "caustics",
             "denoise",
             "motionBlurSamples",
-            "perceptualNoise", "edgeSamplesMultiplier", "diffuseBounces", "glossyBounces", "transmissionBounces",
+            "perceptualNoise",
+            "edgeSamplesMultiplier",
+            "diffuseBounces",
+            "glossyBounces",
+            "transmissionBounces",
         ],
     )?;
     if !v["preset"]
@@ -80,14 +90,26 @@ pub fn validate(v: Value) -> Result<Value> {
             return fail(format!("Invalid Studio quality {key}"));
         }
     }
-    for (key,lo,hi) in [("edgeSamplesMultiplier",1.,8.),("diffuseBounces",0.,32.),("glossyBounces",0.,32.),("transmissionBounces",0.,32.)] {
-        if let Some(value)=v.get(key)
-            && !value.as_f64().is_some_and(|n|n.is_finite()&&n>=lo&&n<=hi&&n.fract()==0.) {return fail(format!("Invalid Studio quality {key}"));}
+    for (key, lo, hi) in [
+        ("edgeSamplesMultiplier", 1., 8.),
+        ("diffuseBounces", 0., 32.),
+        ("glossyBounces", 0., 32.),
+        ("transmissionBounces", 0., 32.),
+    ] {
+        if let Some(value) = v.get(key)
+            && !value
+                .as_f64()
+                .is_some_and(|n| n.is_finite() && n >= lo && n <= hi && n.fract() == 0.)
+        {
+            return fail(format!("Invalid Studio quality {key}"));
+        }
     }
     if v["minSamples"].as_f64() > v["maxSamples"].as_f64() {
         return fail("Minimum samples must not exceed maximum samples");
     }
-    if v.get("perceptualNoise").is_some_and(|p|!p.is_boolean()){return fail("Invalid Studio quality perceptualNoise");}
+    if v.get("perceptualNoise").is_some_and(|p| !p.is_boolean()) {
+        return fail("Invalid Studio quality perceptualNoise");
+    }
     for key in ["caustics", "denoise"] {
         if !v[key].is_boolean() {
             return fail(format!("Invalid Studio quality {key}"));

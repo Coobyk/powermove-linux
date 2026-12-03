@@ -38,7 +38,9 @@ import { resolveMedia, ref } from '../../../corpus/src/media';
 import { installCorpusPage } from '../../../corpus/src/page';
 import { allProjects } from '../../../corpus/src/projects';
 
-const DEFAULT_ROOT = path.join(os.homedir(), 'Library/Application Support/Powermove Engine Corpus');
+const DEFAULT_ROOT = process.platform === 'darwin'
+  ? path.join(os.homedir(), 'Library/Application Support/Powermove Engine Corpus')
+  : path.join(process.env.XDG_DATA_HOME ?? path.join(os.homedir(), '.local/share'), 'powermove-engine-corpus');
 
 interface AudioProject { name: string; doc: Doc; notes: string; after?: string; clicks?: Array<{ media: string; frames: number[]; fps: [number, number]; from: number; trim: number; rate: number }> }
 
@@ -81,7 +83,10 @@ function wavPlain(rate: number, channels: Float32Array[]): Uint8Array {
 }
 
 /** Our FFmpeg build's CLI, for compressed mono media (absent: those are skipped). */
-const FFMPEG = path.join(process.env.PM_FFMPEG_DIR ?? path.join(os.homedir(), 'Library/Caches/powermove-engine/ffmpeg/out'), 'bin/ffmpeg');
+const FFMPEG_CACHE = process.platform === 'darwin'
+  ? path.join(os.homedir(), 'Library/Caches/powermove-engine/ffmpeg/out')
+  : path.join(process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), '.cache'), 'powermove-engine/ffmpeg/out');
+const FFMPEG = path.join(process.env.PM_FFMPEG_DIR ?? FFMPEG_CACHE, 'bin/ffmpeg');
 
 /** Mono sources the mono project plays, in order, 0.5 s each. */
 const MONO_SOURCES = ['mono48-plain.wav', 'mono48-fc.wav', 'mono48-nomask.wav', 'mono22-fc.wav', 'mono-aac.m4a', 'mono-opus.ogg', 'mono-flac.flac'];

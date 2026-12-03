@@ -255,7 +255,7 @@ impl Controller {
         folder: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let received = gpui_macos::ReceivedDrop::for_paths(&paths);
+        let received = crate::platform::ReceivedDrop::for_paths(&paths);
         let mut choice = Choice::new(paths, required);
         if let Some(picked) = picked {
             choice = choice.picked(picked);
@@ -273,9 +273,7 @@ impl Controller {
             while let Ok(action) = actions.recv().await {
                 let rate = open.text("fps");
                 if action == "changed:fps" {
-                    duration.setStringValue(&objc2_foundation::NSString::from_str(
-                        &choice.duration(&rate),
-                    ));
+                    set_duration_label(&duration, &choice.duration(&rate));
                     open.enable("import", choice.can_import(&rate));
                     continue;
                 }
@@ -343,17 +341,62 @@ impl Controller {
     }
 }
 
+#[cfg(target_os = "macos")]
+type DurationLabel = objc2::rc::Retained<objc2_app_kit::NSTextField>;
+#[cfg(not(target_os = "macos"))]
+type DurationLabel = crate::platform::Retained<crate::dialogs::sheet_layout::native::NSTextField>;
+
+#[cfg(target_os = "macos")]
+fn duration_label(
+    sheet: &mut crate::dialogs::sheet_layout::native::Sheet,
+    value: &str,
+    body: f64,
+    colour_rgb: u32,
+    mtm: objc2::MainThreadMarker,
+) -> DurationLabel {
+    use crate::dialogs::sheet_layout::native::colour;
+    use objc2_app_kit::{NSAccessibility, NSFont, NSTextField};
+    use objc2_foundation::NSString;
+    let duration = NSTextField::labelWithString(&NSString::from_str(value), mtm);
+    duration.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+        body, 0.,
+    )));
+    duration.setTextColor(Some(&colour(colour_rgb)));
+    duration.setAccessibilityLabel(Some(&NSString::from_str("Clip duration")));
+    sheet.row("Clip duration", &duration);
+    duration
+}
+
+#[cfg(not(target_os = "macos"))]
+fn duration_label(
+    sheet: &mut crate::dialogs::sheet_layout::native::Sheet,
+    value: &str,
+    body: f64,
+    colour_rgb: u32,
+    _: (),
+) -> DurationLabel {
+    sheet.line(value, body, colour_rgb)
+}
+
+fn set_duration_label(label: &DurationLabel, value: &str) {
+    #[cfg(target_os = "macos")]
+    label.setStringValue(&objc2_foundation::NSString::from_str(value));
+    #[cfg(not(target_os = "macos"))]
+    label.setStringValue(value);
+}
+
 /// The sheet on the shared Settings-sheet recipe, and its duration label.
 fn sheet(
     choice: &Choice,
     fps: &str,
-    window: &objc2_app_kit::NSWindow,
+    window: &crate::platform::NSWindow,
     tokens: &pm_design::Tokens,
-) -> (OpenSheet, objc2::rc::Retained<objc2_app_kit::NSTextField>) {
-    use crate::dialogs::sheet_layout::native::{Sheet, colour};
-    use objc2_app_kit::{NSAccessibility, NSFont, NSTextField};
-    use objc2_foundation::NSString;
+) -> (OpenSheet, DurationLabel) {
+    use crate::dialogs::sheet_layout::native::Sheet;
+    #[cfg(target_os = "macos")]
     let mtm = objc2::MainThreadMarker::new().expect("sheets open on the main thread");
+    #[cfg(not(target_os = "macos"))]
+    let mtm = ();
     let warning = choice.warning();
     let mut sheet = Sheet::new(TITLE, tokens, false, mtm);
     let (body, minimum) = (
@@ -365,13 +408,7 @@ fn sheet(
     sheet.line(&choice.files(), minimum, tokens.colors.muted);
     sheet.number("fps", "Frame rate", fps, "fps", true);
     sheet.note("1–240 fps", "1–240 fps", tokens.colors.muted);
-    let duration = NSTextField::labelWithString(&NSString::from_str(&choice.duration(fps)), mtm);
-    duration.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
-        body, 0.,
-    )));
-    duration.setTextColor(Some(&colour(tokens.colors.text)));
-    duration.setAccessibilityLabel(Some(&NSString::from_str("Clip duration")));
-    sheet.row("Clip duration", &duration);
+    let duration = duration_label(&sheet, &choice.duration(fps), body, tokens.colors.text, mtm);
     if let Some((title, text)) = &warning {
         sheet.line(title, body, tokens.colors.text);
         sheet.line(text, minimum, tokens.colors.muted);

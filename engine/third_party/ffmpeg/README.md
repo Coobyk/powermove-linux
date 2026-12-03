@@ -1,9 +1,9 @@
 # Powermove's FFmpeg build
 
-A reproducible, LGPL-only FFmpeg for macOS arm64 and x86_64, built from pinned and checksummed
-sources. It replaces the bundled `ffmpeg-static` binary, a third-party build whose
+A reproducible, LGPL-only FFmpeg for macOS arm64/x86_64 and Linux x86_64/aarch64,
+built from pinned and checksummed sources. It replaces the bundled `ffmpeg-static` binary, a third-party build whose
 configuration includes GPL and nonfree components (plan section 24 item 1, decision 12). The engine
-links its dylibs; the `ffmpeg` and `ffprobe` executables come from the same configuration
+links its shared libraries; the `ffmpeg` and `ffprobe` executables come from the same configuration
 for transcription, agent media tools, the CLI, and test verification.
 
 The desktop app, the serve and MCP hosts, and the tests run this build; `ffmpeg-static`
@@ -38,22 +38,33 @@ after binary edits, before the manifest records their checksums.
 
 Environment overrides: `PM_FFMPEG_ARCH` (`arm64`, the default, or `x86_64`), `PM_FFMPEG_OUT`, `PM_FFMPEG_WORK`, `PM_FFMPEG_DOWNLOADS`,
 `PM_FFMPEG_JOBS`, `PM_FFMPEG_PYTHON` (python 3.10 or newer, for meson), and
-`PM_FFMPEG_SKIP_VERIFY=1`.
+`PM_FFMPEG_SKIP_VERIFY=1`. On Linux, `PM_FFMPEG_CC`/`PM_FFMPEG_CXX` select the compilers
+(clang is preferred, then cc/gcc) and `PM_FFMPEG_VAAPI=0` disables VAAPI auto-detection
+(`=1` makes libva mandatory).
+
+On Linux the default output is `${XDG_CACHE_HOME:-~/.cache}/powermove-engine/ffmpeg/out`.
+Linux builds are native x86_64 or aarch64 builds; cross-architecture Linux builds are not
+supported by this script.
 
 ### Build requirements
 
 - macOS on Apple silicon with the Xcode command line tools (clang, the macOS SDK, `lipo`,
-  `otool`, `codesign`).
-- `cmake`, `ninja`, `pkg-config`, `autoconf`, `automake`, `libtool` (as `glibtoolize`),
-  `xz`, and python 3.10 or newer, for example from Homebrew:
+  `otool`, `codesign`) for macOS builds, or GNU/Linux on x86_64/aarch64 for Linux builds.
+- `cmake`, `ninja`, `pkg-config`, `autoconf`, `automake`, `libtool` (`glibtoolize` on macOS,
+  `libtoolize` on Linux), `xz`, and python 3.10 or newer. On macOS, for example:
   `brew install cmake ninja pkg-config autoconf automake libtool xz python`.
+- Linux also needs a C/C++ toolchain (`clang`/`clang++` or `cc`/`c++`), `ar`, `ranlib`,
+  `sha256sum`, `readelf`, and `ldd`. `nasm` is required on x86_64. If libva development
+  files are installed, VAAPI is enabled automatically; the build does not fail when they
+  are absent.
 - Meson is not taken from the system: the pinned meson source in `sources.lock` runs from
   the work directory.
 
 The script clears `CFLAGS`, `LDFLAGS`, `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, and
 similar variables, points `PKG_CONFIG_LIBDIR` at its own prefix, and tells CMake to
-ignore `/opt/homebrew` and `/usr/local`, so no Homebrew library can be linked by
-accident. `verify.sh` checks that afterwards with `otool -L`.
+ignore `/opt/homebrew` and `/usr/local` on macOS, so no Homebrew library can be linked by
+accident. `verify.sh` checks linkage afterwards with `otool -L` on macOS and
+`readelf`/`ldd` on Linux.
 
 ## What is built
 
@@ -88,9 +99,11 @@ FFmpeg configuration highlights (the full line is in `build.sh` and in
 - `--enable-videotoolbox --enable-audiotoolbox`: VideoToolbox decode (hwaccel) and the
   `h264_videotoolbox`, `hevc_videotoolbox`, and `prores_videotoolbox` encoders;
   `aac_at`;
-- `--disable-encoder=prores,prores_aw,prores_ks`: ProRes is encoded only through
-  VideoToolbox (decision 12); `--disable-decoder=prores_raw`: camera RAW waits for
-  counsel (section 24 item 4).
+- macOS `--disable-encoder=prores,prores_aw,prores_ks`: ProRes is encoded only
+  through VideoToolbox (decision 12). Linux has no VideoToolbox, so the Linux build
+  keeps FFmpeg's LGPL `prores_ks` encoder for engine-generated ProRes proxies while
+  still disabling `prores` and `prores_aw`. `--disable-decoder=prores_raw`: camera
+  RAW waits for counsel (section 24 item 4).
 - no x264, x265, LAME, fdk-aac, libaom, or any GPL filter (`frei0r`, `vidstab`, ...).
 
 ### ProRes decode
@@ -111,13 +124,14 @@ engine/third_party/ffmpeg/package.sh [build-out-dir] [stage-dir]   # bun run sta
 ```
 
 `package.sh` runs `verify.sh` on a build (default `$PM_FFMPEG_DIR`, then the shared
-`~/Library/Caches/powermove-engine/ffmpeg/out`), stages only what ships into
+`~/Library/Caches/powermove-engine/ffmpeg/out` on macOS,
+`${XDG_CACHE_HOME:-~/.cache}/powermove-engine/ffmpeg/out` on Linux), stages only what ships into
 `apps/desktop/vendor/ffmpeg` (gitignored): `bin/ffmpeg`, `bin/ffprobe`, each dylib once
-under its install name as a regular file, `share/licenses/`, `manifest.json`, and
+under its install name/SONAME as a regular file, `share/licenses/`, `manifest.json`, and
 `NOTICE.txt` (the LGPL notice with the exact source URL and SHA-256). It then checks the
-stage (checksums against the manifest, every `@rpath` dependency inside `lib/`, the LGPL
-from both executables, the VideoToolbox encoders present, `libx264` and `prores_ks`
-absent) and replaces the stage atomically. electron-builder copies the stage to
+stage (checksums against the manifest, every library dependency inside `lib/` or the OS,
+the LGPL from both executables, the VideoToolbox encoders present on macOS, `libx264`
+absent, and `prores_ks` absent on macOS) and replaces the stage atomically. electron-builder copies the stage to
 `Contents/Resources/ffmpeg`; `scripts/after-pack.mjs` refuses a bundle without it, and
 `scripts/release-mac.mjs` checks that every binary there carries the app's Team ID and the
 hardened runtime.
@@ -132,15 +146,18 @@ host (`packages/cli`, which no longer depends on `ffmpeg-static`) uses
 ```
 out/
   bin/ffmpeg, bin/ffprobe        rpath @executable_path/../lib
-  lib/libav*.dylib, libsw*.dylib install names @rpath/<lib>.<major>.dylib; rpath @loader_path
+  macOS: lib/libav*.dylib, libsw*.dylib install names @rpath/<lib>.<major>.dylib; rpath @loader_path
+  Linux: lib/libav*.so.*, libsw*.so.* SONAMEs <lib>.so.<major>; runpath $ORIGIN
   lib/pkgconfig/*.pc             relocatable (prefix=${pcfiledir}/../..), for bindgen
   include/                       headers
   share/licenses/<component>/    license and patent texts of every shipped component
   manifest.json                  versions, checksums, configure line, toolchain, outputs
 ```
 
-All binaries are arm64, minimum macOS 13.0 (Electron 44's minimum), ad-hoc signed by
-the linker. Release packaging re-signs them with the Team ID and hardened runtime.
+All macOS binaries are arm64 or x86_64, minimum macOS 13.0 (Electron 44's minimum),
+ad-hoc signed by the linker. Release packaging re-signs them with the Team ID and hardened
+runtime. Linux binaries are ELF executables/shared objects whose executables use
+`$ORIGIN/../lib` and whose libraries use `$ORIGIN` as their runpath.
 
 `manifest.json` records each source's version, URL, SHA-256, and license; the configure
 flags and `-buildconf`; the toolchain (clang, SDK, cmake, ninja, meson, python,
@@ -158,11 +175,14 @@ built in-tree with relative source paths.
 
 - `ffmpeg -L` and `ffprobe -L` state the LGPL 2.1 or later; `-buildconf` contains no
   `gpl`, `nonfree`, or `version3`;
-- every binary is arm64, minimum macOS 13.0, validly signed, links only `@rpath` and
-  system libraries, and contains no local path (`/Users/`, `/opt/homebrew`,
-  `/usr/local`, the work directory);
-- every dylib's install name is `@rpath/` plus a name in `lib/` that resolves to it;
-- `ffmpeg` and `ffprobe` start with no `DYLD_*` help;
+- on macOS every binary has the requested architecture, minimum macOS 13.0, a valid
+  ad-hoc signature, links only `@rpath` and system libraries, and every dylib's install
+  name is `@rpath/` plus a name in `lib/` that resolves to it;
+- on Linux every ELF has the requested architecture, a `$ORIGIN` runpath, a SONAME that
+  resolves in `lib/`, dependencies that resolve correctly under `ldd`, and no system `libz`;
+- no binary contains a local path (`/Users/`, `/home/`, `/opt/homebrew`, `/usr/local`,
+  the work directory);
+- `ffmpeg` and `ffprobe` start with no `DYLD_*`/`LD_LIBRARY_PATH` help;
 - every component in `required-components.tsv` is present, or absent when it must be;
 - `manifest.json` checksums match the files.
 
@@ -241,10 +261,12 @@ FFmpeg.
 
 ## Known limits
 
-- macOS arm64 only. The plan's `packages/cli` darwin-x64 prebuilds and the later Linux
-  and Windows targets need their own builds.
-- `libbz2` and `libiconv` link from the OS (`/usr/lib`), not from pinned sources. They
-  are system libraries, so the output stays self-contained.
+- Linux builds are native x86_64/aarch64 builds. Linux cross-architecture builds and the
+  later Windows target need their own work. `smoke.ts` still exercises the macOS
+  VideoToolbox workflow and is not yet platform-neutral.
+- `libbz2` and `libiconv` link from the OS on macOS (`/usr/lib`), not from pinned sources.
+  On GNU/Linux, bzip2 is a system library and iconv is in glibc. They are system libraries,
+  so the output stays self-contained apart from the OS.
 - Reproducibility is shown on one machine and toolchain. zimg has no release tarball
   with a generated `configure`, so `autogen.sh` runs the host's autoconf, automake and
   libtool; those, cmake, ninja and pkg-config come from the host and are recorded in

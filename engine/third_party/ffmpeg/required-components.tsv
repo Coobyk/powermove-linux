@@ -6,6 +6,10 @@
 #   expect = present  the component must exist in the build
 #   expect = absent   the component must NOT exist (GPL, nonfree, or decision 12);
 #                     the call sites listed are the ones that break with this build
+#   expect = present-darwin / present-linux
+#                     required only on that platform, ignored on the other
+#   expect = absent-darwin / absent-linux
+#                     must NOT exist on that platform, ignored on the other
 #
 # Call sites were collected from apps/desktop/src/main/render-encoder.ts,
 # media-proxy.ts, agent-tools/media-ffmpeg.ts and media-tools.ts,
@@ -127,7 +131,7 @@ encoder	libvpx-vp9	present	media-proxy.ts all three converters; e2e VP9 fixtures
 encoder	libvpx	present	gen.sh vp8-opus.webm; plan section 17 WebM VP8 (plan 24.1)
 encoder	libopus	present	media-proxy.ts playbackConverter (plan 24.1)
 encoder	aac	present	render-encoder.ts MP4 audio mux; e2e agent-media-tools, media-intelligence
-encoder	aac_at	present	AudioToolbox AAC (plan section 16)
+encoder	aac_at	present-darwin	AudioToolbox AAC (plan section 16)
 encoder	pcm_s16le	present	apps/desktop/scripts/test-mcp.mjs; -f null audio; e2e media-intelligence; media-tools.test.ts; bridge.test.ts
 encoder	pcm_s24le	present	render-encoder.ts ProRes audio mux
 encoder	pcm_f32le	present	transcription/audio.ts
@@ -136,9 +140,9 @@ encoder	tiff	present	gen.sh still.tiff
 encoder	gif	present	gen.sh animated.gif
 encoder	apng	present	gen.sh animated-apng.png
 encoder	libsvtav1	present	gen.sh av1.mp4 and still.avif
-encoder	h264_videotoolbox	present	replacement for libx264 (plan section 17)
-encoder	hevc_videotoolbox	present	gen.sh hevc.mov, hevc.mp4, hevc-alpha.mov (plan section 17)
-encoder	prores_videotoolbox	present	replacement for prores_ks (plan section 17, decision 12)
+encoder	h264_videotoolbox	present-darwin	replacement for libx264 (plan section 17)
+encoder	hevc_videotoolbox	present-darwin	gen.sh hevc.mov, hevc.mp4, hevc-alpha.mov (plan section 17)
+encoder	prores_videotoolbox	present-darwin	replacement for prores_ks (plan section 17, decision 12)
 
 # ── Filters ──────────────────────────────────────────────────────────────────
 filter	scale	present	render-encoder.ts; media-ffmpeg.ts frameArgs, triageScanArgs; media-proxy.ts previewConverter; e2e frame reads
@@ -176,11 +180,12 @@ filter	zscale	present	SDR color reference, FFmpeg plus zimg (plan sections 2 and
 filter	bwdif	present	software deinterlace reference (plan section 13)
 
 # ── Hardware acceleration ────────────────────────────────────────────────────
-hwaccel	videotoolbox	present	ProRes, H.264, HEVC decode through VideoToolbox (decision 12)
+hwaccel	videotoolbox	present-darwin	ProRes, H.264, HEVC decode through VideoToolbox (decision 12)
 
 # ── Must be absent (GPL, nonfree, or ProRes outside VideoToolbox) ────────────
 encoder	libx264	absent	render-encoder.ts:15 encoderArgs (MP4 export, export_video mp4). Real MP4 exports through it: render-encoder.test.ts:41; e2e export-mp4 :7 and :61 (cancel), export-video-frames (5 mp4 export cases), native-export-performance:55 (profile, export at :90), media-intelligence:464 (SRT sidecar, export at :540); apps/desktop/scripts/test-mcp.mjs:77 (export_video mp4, inspected at :79-83). libx264 fixtures: e2e agent-media-tools:30, export-video-frames:19 (mp4 source, -crf 0), media-intelligence:59, video-scrubbing:31; media-tools.test.ts:36; gen.sh h264-aac.mp4, h264-aac.mov, converted.mkv (skipped, gen.sh checks)
-encoder	prores_ks	absent	render-encoder.ts:15 encoderArgs (ProRes export, export_video prores). Real ProRes exports through it: render-encoder.test.ts:15 (4444 alpha); e2e ae-audit-implementation:95 (queued alpha delivery, export at :98, asserts ap4h). prores_ks fixtures: e2e import-prores-alpha:22; gen.sh prores422.mov, prores4444-alpha.mov, and hevc-alpha.mov which is made from it (skipped, gen.sh checks)
+encoder	prores_ks	present-linux	pm-proxy Linux ProRes proxy generation (Linux has no VideoToolbox; prores_ks is LGPL)
+encoder	prores_ks	absent-darwin	render-encoder.ts:15 encoderArgs (ProRes export, export_video prores). Real ProRes exports through it: render-encoder.test.ts:15 (4444 alpha); e2e ae-audit-implementation:95 (queued alpha delivery, export at :98, asserts ap4h). prores_ks fixtures: e2e import-prores-alpha:22; gen.sh prores422.mov, prores4444-alpha.mov, and hevc-alpha.mov which is made from it (skipped, gen.sh checks)
 encoder	prores	absent	none today (decision 12)
 encoder	prores_aw	absent	none today (decision 12)
 decoder	prores_raw	absent	none today (camera RAW needs counsel, decision 12)

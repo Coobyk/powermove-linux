@@ -90,8 +90,7 @@ fn latest_searches(events: Vec<Event>) -> Vec<Event> {
     for event in events {
         if matches!(
             (&event, out.last()),
-            (Event::Search(_), Some(Event::Search(_)))
-                | (Event::Select(_), Some(Event::Select(_)))
+            (Event::Search(_), Some(Event::Search(_))) | (Event::Select(_), Some(Event::Select(_)))
         ) {
             out.pop();
         }
@@ -103,7 +102,7 @@ fn latest_searches(events: Vec<Event>) -> Vec<Event> {
 /// Frames the Settings window whose GPUI view is `view` (outside any update
 /// of that window) and sends what is done in its chrome to `owner`.
 pub(crate) fn install(
-    view: objc2::rc::Retained<objc2_app_kit::NSView>,
+    view: crate::platform::Retained<crate::platform::NSView>,
     owner: Entity<Controller>,
     cx: &mut App,
 ) -> Option<Rc<SettingsChrome>> {
@@ -153,7 +152,14 @@ pub(crate) fn install(
     let runtime = owner.update(cx, |v, cx| {
         v.builtins.settings_chrome = Some(chrome.clone());
         v.builtins.settings_history = History::default();
-        v.builtins.settings_form = Some(form::Form::new(chrome.page()));
+        #[cfg(target_os = "macos")]
+        {
+            v.builtins.settings_form = Some(form::Form::new(chrome.page()));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            v.builtins.settings_form = Some(form::Form::new());
+        }
         v.mount_settings_form(cx);
         v.builtins.runtime.clone()
     });
@@ -451,10 +457,20 @@ mod tests {
         use pm_shell::settings_window::Event::*;
         let s = |t: &str| Search(t.into());
         assert_eq!(
-            super::latest_searches(vec![s("p"), s("pr"), s("pro"), Select("media".into()), s("pro"), s("")]),
+            super::latest_searches(vec![
+                s("p"),
+                s("pr"),
+                s("pro"),
+                Select("media".into()),
+                s("pro"),
+                s("")
+            ]),
             vec![s("pro"), Select("media".into()), s("")]
         );
-        assert_eq!(super::latest_searches(vec![Back, Forward]), vec![Back, Forward]);
+        assert_eq!(
+            super::latest_searches(vec![Back, Forward]),
+            vec![Back, Forward]
+        );
     }
     use gpui::{AppContext as _, Empty, TestAppContext, WindowOptions};
     use std::{cell::Cell, rc::Rc};
@@ -464,13 +480,20 @@ mod tests {
     #[gpui::test]
     fn a_settings_window_closed_any_way_is_heard_once(cx: &mut TestAppContext) {
         let open = |cx: &mut TestAppContext| {
-            cx.update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)).unwrap())
+            cx.update(|cx| {
+                cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty))
+                    .unwrap()
+            })
         };
         let (settings, other) = (open(cx), open(cx));
         let heard = Rc::new(Cell::new(0));
         let _watch = cx.update(|cx| {
             let heard = heard.clone();
-            super::watch_close(settings.window_id(), move |_| heard.set(heard.get() + 1), cx)
+            super::watch_close(
+                settings.window_id(),
+                move |_| heard.set(heard.get() + 1),
+                cx,
+            )
         });
         other.update(cx, |_, w, _| w.remove_window()).unwrap();
         cx.run_until_parked();

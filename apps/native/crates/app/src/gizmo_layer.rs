@@ -4,15 +4,55 @@
 //! transaction that presents it ([`Lock`]): a dragged layer and its box move
 //! as one, never the box first. Guides and safe areas stay in the engine's
 //! overlay.
+#[cfg(target_os = "macos")]
 use objc2::{msg_send, rc::Retained, runtime::AnyObject};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, Weak},
     time::Instant,
 };
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{CGColor, CGColorSpace, CGMutablePath};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSPoint, NSRect, NSSize};
+#[cfg(target_os = "macos")]
 use objc2_quartz_core::{CALayer, CAShapeLayer, CATransaction};
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NSPoint {
+    pub x: f64,
+    pub y: f64,
+}
+#[cfg(not(target_os = "macos"))]
+impl NSPoint {
+    pub fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NSSize {
+    pub width: f64,
+    pub height: f64,
+}
+#[cfg(not(target_os = "macos"))]
+impl NSSize {
+    pub fn new(width: f64, height: f64) -> Self {
+        Self { width, height }
+    }
+}
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NSRect {
+    pub origin: NSPoint,
+    pub size: NSSize,
+}
+#[cfg(not(target_os = "macos"))]
+impl NSRect {
+    pub fn new(origin: NSPoint, size: NSSize) -> Self {
+        Self { origin, size }
+    }
+}
 use pm_engine_service::OverlayLine;
 
 /// Where the lines go: the composition's rectangle in the viewer view's
@@ -269,11 +309,13 @@ pub struct Look {
     pub width: f32,
     pub halo: Option<Halo>,
 }
+#[cfg(target_os = "macos")]
 pub struct GizmoLayer {
     parent: Retained<CALayer>,
     root: Retained<CALayer>,
     shapes: Vec<Retained<CAShapeLayer>>,
 }
+#[cfg(target_os = "macos")]
 impl GizmoLayer {
     pub fn new(parent: Retained<CALayer>) -> Self {
         let root = CALayer::new();
@@ -415,10 +457,18 @@ impl GizmoLayer {
         CATransaction::commit();
     }
 }
+#[cfg(target_os = "macos")]
 impl Drop for GizmoLayer {
     fn drop(&mut self) {
         self.root.removeFromSuperlayer();
     }
+}
+#[cfg(not(target_os = "macos"))]
+pub struct GizmoLayer;
+#[cfg(not(target_os = "macos"))]
+impl GizmoLayer {
+    pub fn set(&mut self, _lines: &[OverlayLine], _marks: &[Mark], _at: Placement, _scale: f64) {}
+    pub fn clear(&mut self) {}
 }
 /// One drawing of the outline: what [`GizmoLayer::set`] takes, and the
 /// document revision it shows (`None`: no revision, shown at once).
@@ -518,10 +568,18 @@ impl Locked {
 }
 impl Lock {
     /// Main thread: the layer under `parent` (the viewer's can be replaced).
+    #[cfg(target_os = "macos")]
     pub fn attach(&self, parent: Retained<CALayer>) {
         let mut l = self.0.lock().unwrap();
         if l.layer.as_ref().is_none_or(|layer| !layer.on(&parent)) {
             l.layer = Some(GizmoLayer::new(parent));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub fn attach<P>(&self, _parent: P) {
+        let mut l = self.0.lock().unwrap();
+        if l.layer.is_none() {
+            l.layer = Some(GizmoLayer);
         }
     }
     /// Main thread: shown now when its picture has already finished (or it
@@ -628,6 +686,7 @@ impl Lock {
     }
 }
 /// The viewer view's layer, as a CALayer.
+#[cfg(target_os = "macos")]
 pub fn layer_of(object: &AnyObject) -> Option<Retained<CALayer>> {
     let layer: Option<Retained<CALayer>> = unsafe { msg_send![object, layer] };
     layer

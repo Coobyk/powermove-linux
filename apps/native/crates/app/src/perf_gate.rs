@@ -92,10 +92,15 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         },
 
                         "focus" => {
-                            v.host.borrow().window.makeKeyAndOrderFront(None);
-                            let app=objc2_app_kit::NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
-                            #[allow(deprecated)]
-                            app.activateIgnoringOtherApps(true);
+                            #[cfg(target_os = "macos")]
+                            {
+                                v.host.borrow().window.makeKeyAndOrderFront(None);
+                                let app=objc2_app_kit::NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
+                                #[allow(deprecated)]
+                                app.activateIgnoringOtherApps(true);
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            crate::platform::request_attention();
                         },
                         "open" => {
                             let path = std::path::PathBuf::from(r["path"].as_str().ok_or_else(|| anyhow::anyhow!("missing path"))?);
@@ -156,20 +161,25 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         // (locked screen): GPUI's displayLayer: renders synchronously.
                         // Deferred so the frame callback never runs inside this update.
                         "redraw" => {
-                            let view = v.host.borrow().gpui.clone();
-                            // AppKit chrome (toolbar, tab bar) too: occluded windows skip display.
-                            let w = v.host.borrow().window.clone();
-                            if let Some(frame) = w.contentView().and_then(|c| unsafe { c.superview() }) {
-                                frame.layoutSubtreeIfNeeded();
-                            }
-                            w.display();
-                            cx.spawn(async move |_, _| unsafe {
-                                let layer: *mut objc2::runtime::AnyObject = objc2::msg_send![&*view, layer];
-                                if !layer.is_null() {
-                                    let _: () = objc2::msg_send![layer, setNeedsDisplay];
-                                    let _: () = objc2::msg_send![layer, displayIfNeeded];
+                            #[cfg(target_os = "macos")]
+                            {
+                                let view = v.host.borrow().gpui.clone();
+                                // AppKit chrome (toolbar, tab bar) too: occluded windows skip display.
+                                let w = v.host.borrow().window.clone();
+                                if let Some(frame) = w.contentView().and_then(|c| unsafe { c.superview() }) {
+                                    frame.layoutSubtreeIfNeeded();
                                 }
-                            }).detach();
+                                w.display();
+                                cx.spawn(async move |_, _| unsafe {
+                                    let layer: *mut objc2::runtime::AnyObject = objc2::msg_send![&*view, layer];
+                                    if !layer.is_null() {
+                                        let _: () = objc2::msg_send![layer, setNeedsDisplay];
+                                        let _: () = objc2::msg_send![layer, displayIfNeeded];
+                                    }
+                                }).detach();
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            cx.notify();
                         },
                         // `path`: Save As to it with no panel (the panel runs
                         // out of process, so a background check can't drive it).
@@ -187,23 +197,28 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         },
                         // Diagnostics: the window's AppKit view tree (class, frame, hidden).
                         "views" => {
-                            let w = v.host.borrow().window.clone();
-                            let mut out = vec![];
-                            fn walk(view: &objc2_app_kit::NSView, depth: usize, out: &mut Vec<String>) {
-                                let f = view.frame();
-                                out.push(format!("{}{} {:.0},{:.0} {:.0}x{:.0}{}", "  ".repeat(depth), view.class().name().to_string_lossy(), f.origin.x, f.origin.y, f.size.width, f.size.height, if view.isHidden() { " hidden" } else { "" }));
-                                if depth < 7 {
-                                    for s in view.subviews().to_vec() { walk(&s, depth + 1, out); }
+                            #[cfg(target_os = "macos")]
+                            {
+                                let w = v.host.borrow().window.clone();
+                                let mut out = vec![];
+                                fn walk(view: &objc2_app_kit::NSView, depth: usize, out: &mut Vec<String>) {
+                                    let f = view.frame();
+                                    out.push(format!("{}{} {:.0},{:.0} {:.0}x{:.0}{}", "  ".repeat(depth), view.class().name().to_string_lossy(), f.origin.x, f.origin.y, f.size.width, f.size.height, if view.isHidden() { " hidden" } else { "" }));
+                                    if depth < 7 {
+                                        for s in view.subviews().to_vec() { walk(&s, depth + 1, out); }
+                                    }
                                 }
-                            }
-                            let app = objc2_app_kit::NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
-                            for win in app.windows().to_vec() {
-                                out.push(format!("WINDOW {} visible={} tabs={}", win.windowNumber(), win.isVisible(), win.tabbedWindows().map_or(0, |t| t.count())));
-                                if let Some(frame) = win.contentView().and_then(|c| unsafe { c.superview() }) {
-                                    walk(&frame, 0, &mut out);
+                                let app = objc2_app_kit::NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
+                                for win in app.windows().to_vec() {
+                                    out.push(format!("WINDOW {} visible={} tabs={}", win.windowNumber(), win.isVisible(), win.tabbedWindows().map_or(0, |t| t.count())));
+                                    if let Some(frame) = win.contentView().and_then(|c| unsafe { c.superview() }) {
+                                        walk(&frame, 0, &mut out);
+                                    }
                                 }
+                                reply(json!({"views": out, "window": w.windowNumber(), "visible": w.isVisible(), "key": w.isKeyWindow(), "selected": w.tabGroup().and_then(|g| g.selectedWindow()).map(|s| s.windowNumber())}));
                             }
-                            reply(json!({"views": out, "window": w.windowNumber(), "visible": w.isVisible(), "key": w.isKeyWindow(), "selected": w.tabGroup().and_then(|g| g.selectedWindow()).map(|s| s.windowNumber())}));
+                            #[cfg(not(target_os = "macos"))]
+                            reply(json!({"views": ["GPUI scene graph"], "visible": true, "key": true}));
                         },
                         "quit" => cx.quit(),
                         // Shell command by name (`palette`, `layout:save`, `shellTest:drag`, …).

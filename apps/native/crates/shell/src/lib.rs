@@ -12,23 +12,20 @@ pub fn tabs_mode() -> bool {
 pub fn set_tabs_mode(tabs: bool) {
     TABS_MODE.store(tabs, std::sync::atomic::Ordering::Relaxed);
 }
-pub mod input;
-pub mod drag;
 pub mod agent_menu;
 pub mod area;
-#[cfg(target_os = "macos")]
 pub mod brand;
-#[cfg(target_os = "macos")]
+pub mod drag;
 pub mod ease;
-#[cfg(target_os = "macos")]
 pub mod grade;
-#[cfg(target_os = "macos")]
+pub mod input;
 pub mod integration;
 pub mod keyboard;
 pub mod keymap;
-#[cfg(target_os = "macos")]
 pub mod kit;
 pub mod layout;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 /// The tokens that do not change with the appearance (sizes, text steps,
@@ -37,71 +34,94 @@ pub fn scale() -> &'static pm_design::Tokens {
     static SCALE: std::sync::OnceLock<pm_design::Tokens> = std::sync::OnceLock::new();
     SCALE.get_or_init(|| pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()))
 }
+pub mod icons;
 pub mod menu;
 pub mod menu_input;
-#[cfg(target_os = "macos")]
 pub mod motion;
-pub mod pill;
 #[cfg(target_os = "macos")]
-pub mod slot_stage;
-#[cfg(target_os = "macos")]
+mod native;
+#[cfg(target_os = "linux")]
+#[path = "linux/native.rs"]
 mod native;
 #[cfg(target_os = "macos")]
 pub mod native_control;
+#[cfg(target_os = "linux")]
+#[path = "linux/native_control.rs"]
+pub mod native_control;
+pub mod pill;
 #[cfg(target_os = "macos")]
-#[cfg(target_os = "macos")]
+pub mod region_pick;
+#[cfg(target_os = "linux")]
+#[path = "linux/region_pick.rs"]
+pub mod region_pick;
 pub mod scopes;
 pub mod session;
 #[cfg(target_os = "macos")]
-pub mod region_pick;
+pub mod settings_window;
+#[cfg(target_os = "linux")]
+#[path = "linux/settings_window.rs"]
 pub mod settings_window;
 #[cfg(target_os = "macos")]
-pub mod icons;
+pub mod slot_stage;
+#[cfg(target_os = "linux")]
+#[path = "linux/slot_stage.rs"]
+pub mod slot_stage;
 pub mod symbol;
 pub mod telemetry;
 #[cfg(target_os = "macos")]
 pub mod text;
+#[cfg(target_os = "linux")]
+#[path = "linux/text.rs"]
+pub mod text;
 pub mod theme;
 pub mod transient;
 pub mod typing;
-#[cfg(target_os = "macos")]
 pub mod view;
 pub mod welcome;
-#[cfg(target_os = "macos")]
 pub mod welcome_view;
 pub mod workspace;
+#[cfg(target_os = "linux")]
+pub use linux::open_editor_tab;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::open_settings;
+#[cfg(target_os = "linux")]
+pub use linux::{
+    Finish, Gate, OpenUrls, left_button_held, open_editor, run, run_gated, run_integrated, smoke,
+    tokens,
+};
+#[cfg(all(debug_assertions, target_os = "macos"))]
+pub use macos::capture_app;
 #[cfg(target_os = "macos")]
 pub use macos::open_editor_tab;
-pub use native::{
-    composer_passes, front_restoring, restore_arranging, set_front_restoring, window_shown,
-};
 #[cfg(target_os = "macos")]
-pub use native::agent_chooser::Spec as ChooserSpec;
-#[cfg(target_os = "macos")]
-pub use native::{
-    ExtensionAddMenuItem, ExtensionMenuItem, ExtensionMenuSection, ExtensionToolbarItem,
-    ExtensionToolbarMod, bring_forward, install_menus,
-    quit_blocker_window, set_extension_menus, set_quit_hook, show_in_tab_group,
-};
 pub(crate) use macos::open_settings;
 #[cfg(target_os = "macos")]
 pub use macos::{
     Finish, Gate, OpenUrls, left_button_held, open_editor, run, run_gated, run_integrated,
     run_with_device, smoke, tokens,
 };
-#[cfg(debug_assertions)]
-pub use macos::capture_app;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use native::agent_chooser::Spec as ChooserSpec;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use native::{
+    ADD, ADD_3D, AgentStatus, Command, ExportActivity, FlowchartRow, Host, MenuEntry, SHAPES,
+    TaskStatus, accent_color, agent_menu_windows, apply_tabs_mode, capture_agent_picker,
+    check_palette_typing, check_view3d, document_subtitle, editor_window_tabbing, flush_typing,
+    front_window_id, history_titles, live_window_ids, native_color, opens_in_place, popover_frame,
+    project_menu_entries, request_close, resize_from_top, send_menu_command, set_viewer_preference,
+    system_accent, viewer_preference, viewer_slot, viewer_window, window_backdrop, zoom_limit,
+};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use native::{
+    ExtensionAddMenuItem, ExtensionMenuItem, ExtensionMenuSection, ExtensionToolbarItem,
+    ExtensionToolbarMod, bring_forward, install_menus, quit_blocker_window, set_extension_menus,
+    set_quit_hook, show_in_tab_group,
+};
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use native::{ToolsGeometry, tools_geometry};
-#[cfg(target_os = "macos")]
 pub use native::{
-    AgentStatus, viewer_preference, set_viewer_preference, apply_tabs_mode, editor_window_tabbing, front_window_id,
-    live_window_ids, opens_in_place, project_menu_entries,
-    ADD, Command, ExportActivity, FlowchartRow, TaskStatus, Host, MenuEntry, SHAPES, accent_color, agent_menu_windows,
-    capture_agent_picker, check_palette_typing, check_view3d, document_subtitle, flush_typing, history_titles, native_color, popover_frame, request_close, resize_from_top,
-    send_menu_command, system_accent, viewer_slot, viewer_window, window_backdrop,
-    zoom_limit,
+    composer_passes, front_restoring, restore_arranging, set_front_restoring, window_shown,
 };
 
 #[cfg(all(test, target_os = "macos"))]
@@ -111,28 +131,31 @@ mod utility_capture_tests;
 // The standalone native-window harnesses are intentionally separate.
 #[cfg(test)]
 extern crate self as pm_shell;
-#[cfg(test)]
-#[path = "../tests/models.rs"]
-mod regression_models;
-#[cfg(test)]
-#[path = "../tests/shell2.rs"]
-mod regression_shell2;
-#[cfg(test)]
-#[path = "../tests/shell3.rs"]
-mod regression_shell3;
-#[cfg(test)]
-#[path = "../tests/docking_electron.rs"]
-mod regression_docking_electron;
-#[cfg(test)]
-#[path = "../tests/docking_main.rs"]
-mod regression_docking_main;
-#[cfg(test)]
-#[path = "../tests/docking_feel.rs"]
-mod regression_docking_feel;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "../tests/dock_scroll.rs"]
 mod regression_dock_scroll;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "../tests/docking_electron.rs"]
+mod regression_docking_electron;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "../tests/docking_feel.rs"]
+mod regression_docking_feel;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "../tests/docking_main.rs"]
+mod regression_docking_main;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "../tests/models.rs"]
+mod regression_models;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "../tests/shell2.rs"]
+mod regression_shell2;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "../tests/shell3.rs"]
+mod regression_shell3;
 #[cfg(target_os = "macos")]
+pub mod stage;
+#[cfg(target_os = "linux")]
+#[path = "linux/stage.rs"]
 pub mod stage;
 #[cfg(target_os = "macos")]
 pub mod wave;

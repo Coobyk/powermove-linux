@@ -1079,6 +1079,7 @@ mod captures {
     /// A real Playback on a simulated device supplies output-mix meter taps.
     #[::core::prelude::v1::test]
     #[ignore = "writes headless audio playback review crops; set PM_AUDIO_CAPTURE and PM_AUDIO_CAPTURE_SOURCE"]
+    #[cfg(target_os = "macos")]
     fn capture_timeline_audio_light_dark() {
         let dir = std::env::var("PM_AUDIO_CAPTURE").unwrap();
         let source = PathBuf::from(std::env::var("PM_AUDIO_CAPTURE_SOURCE").unwrap());

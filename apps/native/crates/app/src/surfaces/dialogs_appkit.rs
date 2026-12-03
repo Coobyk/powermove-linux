@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 //! Main-thread NSAlert adapter with explicit Return/default and Cancel/Escape.
 //! The app attaches sheet forms using the resolved sheet_layout tokens.
 //! No runModal, JS or kernel wait here.
