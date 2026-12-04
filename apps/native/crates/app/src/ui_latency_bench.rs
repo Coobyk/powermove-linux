@@ -1987,6 +1987,8 @@ fn telemetry_for_the_bench() {
     pm_telemetry::main_thread::install();
     #[cfg(target_os = "macos")]
     gpui_macos::feel::observe(pm_telemetry::frame, pm_telemetry::note_input);
+    #[cfg(target_os = "linux")]
+    gpui_linux::feel::observe(pm_telemetry::frame, pm_telemetry::note_input);
     eprintln!("ui-latency: telemetry on (capturing, nothing leaves)");
 }
 

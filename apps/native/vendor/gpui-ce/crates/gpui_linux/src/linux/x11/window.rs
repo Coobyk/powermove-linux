@@ -1188,6 +1188,7 @@ impl X11WindowStatePtr {
     pub fn refresh(&self, request_frame_options: RequestFrameOptions) {
         let callback = self.callbacks.borrow_mut().request_frame.take();
         if let Some(mut fun) = callback {
+            crate::feel::set_frame_start();
             fun(request_frame_options);
             self.callbacks.borrow_mut().request_frame = Some(fun);
         }
@@ -1214,6 +1215,7 @@ impl X11WindowStatePtr {
             }
             return;
         }
+        crate::feel::note_platform_input(&input);
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
             let result = fun(input.clone());
@@ -1806,7 +1808,14 @@ impl PlatformWindow for X11Window {
             return;
         }
 
+        crate::feel::observed_frame();
+        let draw_started = if crate::feel::enabled() {
+            crate::feel::now()
+        } else {
+            0.
+        };
         inner.renderer.draw(scene);
+        crate::feel::finish_frame("x11", draw_started);
 
         if inner.renderer.needs_redraw() {
             inner.force_render_after_recovery = true;

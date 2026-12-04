@@ -1297,6 +1297,8 @@ impl Editor {
                 // The frame that shows it closed: its feel line (`PM_FEEL_TRACE`).
                 #[cfg(target_os = "macos")]
                 gpui_macos::feel::note_now("panel.close");
+                #[cfg(target_os = "linux")]
+                gpui_linux::feel::note_now("panel.close");
                 self.layout.close_panel(rest).map(|_| {
                     self.parked.remove(rest);
                     if !layout::PANELS.contains(&rest) {

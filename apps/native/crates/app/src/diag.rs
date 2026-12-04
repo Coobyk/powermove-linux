@@ -172,7 +172,9 @@ impl Drop for Span {
                 // `end`: host seconds, the clock of input events and frames.
                 #[cfg(target_os = "macos")]
                 let end = gpui_macos::feel::now();
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "linux")]
+                let end = gpui_linux::feel::now();
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 let end = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0., |d| d.as_secs_f64());
