@@ -37,7 +37,7 @@ if [ $skip_js = 0 ]; then
   (cd "$repo" && bun install --frozen-lockfile)
   # Some js lockfiles are newer than bun 1.3.14 writes; install without rewriting them.
   for d in v4 compat remote-dom; do
-    (cd "$repo/apps/native/js/$d" && { bun install --frozen-lockfile 2>/dev/null || bun install --no-save; })
+    (cd "$repo/apps/native/js/$d" && { bun install --frozen-lockfile >/dev/null 2>&1 || bun install --no-save; })
   done
 fi
 
