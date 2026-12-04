@@ -284,44 +284,189 @@ pub fn replay(cx: &mut gpui::App) {
 pub use macos_stage::*;
 
 #[cfg(not(target_os = "macos"))]
+pub use linux_stage::*;
+
+/// The first run on Linux's stage (`pm_shell::stage`): the same intro over a
+/// clear fullscreen window, the Welcome coming up out of the mark's light,
+/// then a real Welcome window on the same rectangle as the lights go down.
+/// `POWERMOVE_NO_STAGE=1` (a desktop without a compositor) opens the plain
+/// Welcome window instead.
+#[cfg(not(target_os = "macos"))]
+mod linux_stage {
+use gpui::{AnyWindowHandle, AppContext, Entity, WindowHandle};
+use pm_shell::{
+    stage::{CueSheet, Stage, StageEvent},
+    welcome::{Button, Frame},
+    welcome_view::{OnAction, WelcomeView},
+};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
 #[derive(Clone)]
-pub struct StageWindow;
-
-#[cfg(not(target_os = "macos"))]
+pub struct StageWindow {
+    pub window: WindowHandle<Stage>,
+    stage: Entity<Stage>,
+    card: Entity<WelcomeView>,
+    on_action: OnAction,
+    native: Rc<RefCell<Option<WindowHandle<WelcomeView>>>>,
+    handed_off: Rc<Cell<bool>>,
+    stage_gone: Rc<Cell<bool>>,
+    quits: bool,
+}
 impl StageWindow {
-    pub fn activate(&self, _cx: &mut gpui::App) {}
-    pub fn set_frame(&self, _frame: pm_shell::welcome::Frame, _cx: &mut gpui::App) {}
-    pub fn hand_off(&self, _cx: &mut gpui::App) {}
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn open<F>(
-    _frame: pm_shell::welcome::Frame,
-    _on_action: pm_shell::welcome_view::OnAction,
-    _intro: bool,
-    _quits: bool,
-    _on_sound: F,
-    _cx: &mut gpui::App,
-) -> anyhow::Result<StageWindow> {
-    Err(anyhow::anyhow!("first-run stage is only available on macOS"))
-}
-
-/// The intro again on Linux: Welcome's intro film and the chime in a window
-/// whose Done closes it. Nothing is set up again.
-#[cfg(not(target_os = "macos"))]
-pub fn replay(cx: &mut gpui::App) {
-    use pm_shell::welcome::{Button, Frame};
-    use std::{cell::RefCell, rc::Rc};
-    let handle = Rc::new(RefCell::new(None::<gpui::WindowHandle<pm_shell::welcome_view::WelcomeView>>));
-    let close = handle.clone();
-    let on_action: pm_shell::welcome_view::OnAction = Rc::new(move |id, cx| {
-        if id == "done"
-            && let Some(window) = *close.borrow()
-        {
-            let _ = window.update(cx, |_, window, _| window.remove_window());
+    /// The window the person works in: the real Welcome window once live.
+    pub fn activate(&self, cx: &mut gpui::App) {
+        let native = *self.native.borrow();
+        let _ = match native {
+            Some(native) => native.update(cx, |_, window, _| window.activate()),
+            None => self.window.update(cx, |_, window, _| window.activate()),
+        };
+    }
+    /// The drawn window stands complete: the Welcome moves into a real
+    /// window with the step it shows, and the stage's lights go down.
+    fn go_native(&self, cx: &mut gpui::App) {
+        if self.handed_off.get() || self.native.borrow().is_some() {
+            return;
         }
-    });
-    let frame = Frame {
+        let (tokens, frame) = {
+            let card = self.card.read(cx);
+            (card.tokens.clone(), card.frame.clone())
+        };
+        match pm_shell::welcome_view::open_welcome_window(
+            tokens,
+            frame,
+            self.on_action.clone(),
+            "Welcome to Powermove",
+            self.quits,
+            cx,
+        ) {
+            Ok(native) => {
+                *self.native.borrow_mut() = Some(native);
+                let _ = native.update(cx, |_, window, _| window.activate());
+                let any: AnyWindowHandle = native.into();
+                self.stage.update(cx, |stage, cx| stage.host_natively(any, cx));
+            }
+            // The drawn window stays on the stage and works there.
+            Err(e) => eprintln!("The Welcome window could not open: {e:#}"),
+        }
+    }
+    pub fn set_frame(&self, frame: Frame, cx: &mut gpui::App) {
+        let native = *self.native.borrow();
+        if let Some(native) = native {
+            let _ = native.update(cx, |view, _, cx| view.set_frame(frame, cx));
+        } else {
+            self.card.update(cx, |c, cx| c.set_frame(frame, cx));
+        }
+    }
+    /// The last step: the Welcome window goes once the app's first window
+    /// has drawn, and whatever is left of the stage fades with it.
+    pub fn hand_off(&self, cx: &mut gpui::App) {
+        if self.handed_off.replace(true) {
+            return;
+        }
+        let this = self.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            let deadline = cx.update(|cx| {
+                if let Some(native) = this.native.borrow_mut().take() {
+                    remove_window_reliably(native.into(), cx);
+                }
+                this.stage.update(cx, |stage, cx| stage.hand_off(cx));
+                this.stage.read(cx).sheet.dim_out.seconds + 0.45
+            });
+            // Safety net: a stage that stopped drawing never stays up.
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs_f64(deadline))
+                .await;
+            cx.update(|cx| this.remove_stage(cx));
+        })
+        .detach();
+    }
+    fn remove_stage(&self, cx: &mut gpui::App) {
+        if self.stage_gone.replace(true) {
+            return;
+        }
+        remove_window_reliably(self.window.into(), cx);
+        let native = *self.native.borrow();
+        if let Some(native) = native {
+            let _ = native.update(cx, |_, window, _| window.activate());
+        }
+    }
+}
+
+fn remove_window_reliably(handle: AnyWindowHandle, cx: &mut gpui::App) {
+    if handle.update(cx, |_, window, _| window.remove_window()).is_err() {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        });
+    }
+}
+
+/// Opens the stage over the display with `frame` in its window; `intro`
+/// plays the intro first.
+pub fn open(
+    frame: Frame,
+    on_action: OnAction,
+    intro: bool,
+    quits: bool,
+    on_sound: pm_shell::stage::OnSound,
+    cx: &mut gpui::App,
+) -> anyhow::Result<StageWindow> {
+    if std::env::var_os("POWERMOVE_NO_STAGE").is_some_and(|v| !v.is_empty() && v != "0") {
+        anyhow::bail!("the stage is turned off (POWERMOVE_NO_STAGE)");
+    }
+    let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, pm_shell::tokens().accessibility);
+    let card = Rc::new(RefCell::new(None::<Entity<WelcomeView>>));
+    let made = card.clone();
+    let action = on_action.clone();
+    let window = pm_shell::stage::open_stage(
+        move |_, cx| {
+            let mut stage = Stage::new(tokens.clone(), CueSheet::default(), intro, cx);
+            stage.on_sound(on_sound);
+            let c = cx.new(|cx| {
+                let mut c = WelcomeView::new(tokens, frame, action, cx);
+                c.stage = true;
+                c
+            });
+            stage.set_card(c.clone(), cx);
+            *made.borrow_mut() = Some(c);
+            stage
+        },
+        cx,
+    )?;
+    let card = card
+        .borrow_mut()
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("the stage opened without its card"))?;
+    let stage = window.root(cx)?;
+    let staged = StageWindow {
+        window,
+        stage: stage.clone(),
+        card,
+        on_action,
+        native: Rc::default(),
+        handed_off: Rc::new(Cell::new(false)),
+        stage_gone: Rc::new(Cell::new(false)),
+        quits,
+    };
+    let live = staged.clone();
+    cx.subscribe(&stage, move |_, event: &StageEvent, cx| {
+        let live = live.clone();
+        match event {
+            StageEvent::WindowLive => cx.defer(move |cx| live.go_native(cx)),
+            StageEvent::Dark => cx.defer(move |cx| live.remove_stage(cx)),
+        }
+    })
+    .detach();
+    Ok(staged)
+}
+
+fn replay_frame() -> Frame {
+    Frame {
         surface: "S107-replay".into(),
         animate: true,
         preview: Some("welcome".into()),
@@ -330,10 +475,51 @@ pub fn replay(cx: &mut gpui::App) {
         buttons: vec![Button::new("done", "Done")],
         default: Some("done".into()),
         ..Frame::default()
-    };
+    }
+}
+
+/// The intro again (Help › Replay Intro, `--replay-onboarding`): the stage,
+/// then a window whose Done hands off. Without the stage, Welcome's intro
+/// film and the chime in a window whose Done closes it.
+pub fn replay(cx: &mut gpui::App) {
+    let handle = Rc::new(RefCell::new(None::<StageWindow>));
+    let close = handle.clone();
+    let on_action: OnAction = Rc::new(move |id, cx| {
+        if id == "done"
+            && let Some(stage) = close.borrow().clone()
+        {
+            stage.hand_off(cx);
+        }
+    });
+    match open(
+        replay_frame(),
+        on_action,
+        true,
+        false,
+        Rc::new(crate::first_run::play_sound),
+        cx,
+    ) {
+        Ok(stage) => *handle.borrow_mut() = Some(stage),
+        Err(error) => {
+            eprintln!("The Welcome intro stage could not open: {error:#}");
+            replay_window(cx);
+        }
+    }
+}
+
+fn replay_window(cx: &mut gpui::App) {
+    let handle = Rc::new(RefCell::new(None::<WindowHandle<WelcomeView>>));
+    let close = handle.clone();
+    let on_action: OnAction = Rc::new(move |id, cx| {
+        if id == "done"
+            && let Some(window) = *close.borrow()
+        {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    });
     match pm_shell::welcome_view::open_welcome_window(
         pm_shell::tokens(),
-        frame,
+        replay_frame(),
         on_action,
         "Welcome to Powermove",
         false,
@@ -345,4 +531,5 @@ pub fn replay(cx: &mut gpui::App) {
         }
         Err(e) => eprintln!("Could not replay the intro: {e:#}"),
     }
+}
 }

@@ -2221,10 +2221,10 @@ impl Driver {
                         frame.animate || flow.plan.launch == Launch::Migrate,
                     )
                 };
-                // Linux has no native stage yet: Welcome plays the intro film
-                // and the chime itself (below).
+                // A stage that cannot open (Linux without a compositor, or
+                // `POWERMOVE_NO_STAGE`): Welcome plays the intro film and the
+                // chime itself (below).
                 let staged = staged
-                    && cfg!(target_os = "macos")
                     && crate::first_run_stage::open(
                         frame.clone(),
                         on_action.clone(),
