@@ -143,6 +143,8 @@ fn open(key: u64, sheet: Sheet, first: Option<String>, tx: async_channel::Sender
     });
     let cancel = tx.clone();
     let opened = cx.open_window(options, move |window, cx| {
+        // A sheet takes the keyboard as it appears, as it does on macOS.
+        window.activate();
         cx.new(|cx| SheetView::new(sheet, first, tx, tokens, layout, window, cx))
     });
     match opened {
