@@ -143,6 +143,8 @@ encoder	libsvtav1	present	gen.sh av1.mp4 and still.avif
 encoder	h264_videotoolbox	present-darwin	replacement for libx264 (plan section 17)
 encoder	hevc_videotoolbox	present-darwin	gen.sh hevc.mov, hevc.mp4, hevc-alpha.mov (plan section 17)
 encoder	prores_videotoolbox	present-darwin	replacement for prores_ks (plan section 17, decision 12)
+encoder	h264_nvenc	present-linux	pm-export Linux H.264 export on NVIDIA (libx264 is GPL; nv-codec-headers load the driver at run time)
+encoder	hevc_nvenc	present-linux	pm-export Linux HEVC export on NVIDIA (libx265 is GPL)
 
 # ── Filters ──────────────────────────────────────────────────────────────────
 filter	scale	present	render-encoder.ts; media-ffmpeg.ts frameArgs, triageScanArgs; media-proxy.ts previewConverter; e2e frame reads
