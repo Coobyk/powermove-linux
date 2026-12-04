@@ -377,6 +377,17 @@ fn open_editor_window(
                 0
             };
             register_window(window.window_handle(), &host);
+            if let Some(s) = restore.as_ref().filter(|_| visible) {
+                let mut h = host.borrow_mut();
+                h.restored_project = Some((s.project.clone(), keeps_windows()));
+                h.restored_front = native::front_restoring() == Some(s.id);
+                h.restored_pages = s.pages.clone();
+                h.restored_name = s.name.clone();
+                // Its title says which project it is from the first frame.
+                if let Some(name) = &s.name {
+                    window.set_window_title(name);
+                }
+            }
             if visible {
                 let h = host.borrow();
                 h.set_window_id(window_id);
