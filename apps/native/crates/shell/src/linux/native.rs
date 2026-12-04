@@ -655,6 +655,7 @@ pub struct Host {
     viewer_deferred: Cell<bool>,
     viewer_retired: RefCell<Vec<std::sync::Arc<gpui::RenderImage>>>,
     viewer_raster_size: Cell<Option<(u32, u32)>>,
+    viewer_overlay: crate::viewer_overlay::ViewerOverlay,
 }
 
 impl Host {
@@ -727,6 +728,7 @@ impl Host {
             viewer_deferred: Cell::new(false),
             viewer_retired: RefCell::new(Vec::new()),
             viewer_raster_size: Cell::new(None),
+            viewer_overlay: Default::default(),
         };
         (Rc::new(RefCell::new(host)), receiver)
     }
@@ -852,6 +854,10 @@ impl Host {
         if let Some(old) = self.viewer_staged.borrow_mut().take() {
             retired.push(old);
         }
+    }
+    /// The outline, handles and agent glow painted with the viewer.
+    pub fn viewer_overlay(&self) -> crate::viewer_overlay::ViewerOverlay {
+        self.viewer_overlay.clone()
     }
     pub fn viewer_raster(&self) -> Option<std::sync::Arc<gpui::RenderImage>> {
         self.viewer_raster.borrow().clone()
