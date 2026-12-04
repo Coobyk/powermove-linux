@@ -189,6 +189,16 @@ impl TestWindow {
         self.0.lock().active_status_change_callback = Some(callback);
     }
 
+    pub(crate) fn simulate_hover_status_change(&self, hovered: bool) {
+        let mut lock = self.0.lock();
+        let Some(mut callback) = lock.hover_status_change_callback.take() else {
+            return;
+        };
+        drop(lock);
+        callback(hovered);
+        self.0.lock().hover_status_change_callback = Some(callback);
+    }
+
     pub fn simulate_appearance_change(&self, appearance: WindowAppearance) {
         let mut lock = self.0.lock();
         lock.appearance = appearance;
@@ -229,6 +239,20 @@ impl TestWindow {
     }
 
     pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
+        match &event {
+            PlatformInput::MouseMove(event) => {
+                let inside = {
+                    let lock = self.0.lock();
+                    event.position.x >= Pixels::ZERO
+                        && event.position.y >= Pixels::ZERO
+                        && event.position.x < lock.bounds.size.width
+                        && event.position.y < lock.bounds.size.height
+                };
+                self.simulate_hover_status_change(inside);
+            }
+            PlatformInput::MouseExited(_) => self.simulate_hover_status_change(false),
+            _ => {}
+        }
         let mut lock = self.0.lock();
         let Some(mut callback) = lock.input_callback.take() else {
             return false;

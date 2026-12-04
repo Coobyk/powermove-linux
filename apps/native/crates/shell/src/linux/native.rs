@@ -262,21 +262,21 @@ pub const SHAPES: [(&str, &str, &str); 5] = [
     ("arrow", "Arrow", "arrow"),
 ];
 pub const ADD: [(&str, &str); 6] = [
-    ("null", "Null"),
-    ("solid", "Solid"),
-    ("text", "Text"),
-    ("shape", "Shape"),
-    ("adjustment", "Adjustment"),
-    ("camera", "Camera"),
+    ("import", "Import Media…"),
+    ("", ""),
+    ("newSolid", "New Solid"),
+    ("newCamera", "New Camera"),
+    ("newAdjustment", "New Adjustment Layer"),
+    ("newNull", "New Null Object"),
 ];
 pub const ADD_3D: [(&str, &str); 7] = [
-    ("null", "Null"),
-    ("solid", "Solid"),
-    ("text", "Text"),
-    ("shape", "Shape"),
-    ("adjustment", "Adjustment"),
-    ("camera", "Camera"),
-    ("model", "3D Model"),
+    ("", ""),
+    ("new3d:point", "Point Light"),
+    ("new3d:sun", "Sun Light"),
+    ("new3d:spot", "Spot Light"),
+    ("new3d:area", "Area Light"),
+    ("", ""),
+    ("studio.addMenu", "Add 3D Object… (⇧A)"),
 ];
 pub const PROJECT_MENU_RECENT: usize = 5;
 

@@ -7,7 +7,7 @@ use pm_compat_runner::{CompatRunner, manifest};
 use pm_mcp::{effect::compile_program, extensions::ExtensionHost};
 use pm_protocol::definitions::DefinitionSnapshot;
 use pm_runtime_v8::{Evaluation, Ticket};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -125,6 +125,41 @@ const PACK: &[(&str, &str)] = &[
 const HANDOFF_GUIDE: &str = include_str!("../../../js/compat/api-pack/HANDOFF.md");
 const ACTIVATION: Duration = Duration::from_secs(10);
 
+/// The effect reference extension authors compile against: the pinned main
+/// registry plus the native Fill and Noise effects. The grading effects are
+/// editor chrome rather than extension-authored effects, so they stay out.
+fn builtin_effects_reference() -> String {
+    let mut reference: Value = serde_json::from_str(include_str!(
+        "../../../../../engine/crates/pm-fx-defs/src/main-effects.json"
+    ))
+    .expect("pinned built-in effect reference");
+    let definitions = [
+        pm_fx_defs::native_effects::fill(),
+        pm_fx_defs::native_effects::noise(),
+    ];
+    let serialized: Vec<Value> = definitions
+        .iter()
+        .map(|definition| serde_json::to_value(definition).expect("native effect definition"))
+        .collect();
+    {
+        let shaders = reference["shaders"]
+            .as_array_mut()
+            .expect("built-in shader list");
+        for definition in &definitions {
+            shaders.push(json!({
+                "id": definition.id.clone(),
+                "version": 1,
+                "source": definition.frag.clone(),
+            }));
+        }
+    }
+    reference["effects"]
+        .as_array_mut()
+        .expect("built-in effect list")
+        .extend(serialized);
+    serde_json::to_string_pretty(&reference).expect("built-in effect reference")
+}
+
 pub struct AppExtensions {
     profile: PathBuf,
     roots: Vec<PathBuf>,
@@ -165,7 +200,13 @@ impl ExtensionHost for AppExtensions {
     }
     fn api_pack(&self) -> Vec<(String, String)> {
         PACK.iter()
-            .map(|(n, t)| ((*n).into(), (*t).into()))
+            .map(|(n, t)| {
+                if *n == "builtin-effects.json" {
+                    ((*n).into(), builtin_effects_reference())
+                } else {
+                    ((*n).into(), (*t).into())
+                }
+            })
             .collect()
     }
 }
