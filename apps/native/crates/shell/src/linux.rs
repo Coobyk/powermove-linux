@@ -152,14 +152,27 @@ fn open_editor_window(
     let t = tokens();
     let m = t.metrics;
     let focus = visible && restore.is_none();
+    let screens = cx
+        .displays()
+        .iter()
+        .map(|d| frame_of(d.visible_bounds()))
+        .collect::<Vec<_>>();
+    let default_frame = [
+        m.toolbar as f64,
+        m.toolbar as f64,
+        m.window_width as f64,
+        m.window_height as f64,
+    ];
+    let bounds = initial_bounds(
+        restore.as_ref().map(|s| (s.frame, s.fullscreen)),
+        default_frame,
+        &screens,
+    );
     let result = cx.open_window(
         WindowOptions::new()
             .show(visible)
             .focus(focus)
-            .window_bounds(Some(WindowBounds::Windowed(Bounds::new(
-                point(px(m.toolbar), px(m.toolbar)),
-                size(px(m.window_width), px(m.window_height)),
-            )))),
+            .window_bounds(Some(bounds)),
         move |window, cx| {
             window.set_window_title("Untitled");
             let (host, rx) = native::Host::install(window, t.clone());
@@ -179,6 +192,9 @@ fn open_editor_window(
                 }
             }
             window.bounds_changed(cx);
+            if visible {
+                sync_window_state(&host.borrow(), window);
+            }
             let integration = cx
                 .try_global::<integration::AppIntegration>()
                 .map(|g| g.0.clone())
@@ -200,9 +216,17 @@ fn open_editor_window(
             editor.update(cx, |v, cx| {
                 cx.observe_window_appearance(window, |v, w, cx| v.follow_appearance(w, cx))
                     .detach();
-                cx.observe_window_bounds(window, |v, _, cx| v.schedule_session(cx))
-                    .detach();
+                cx.observe_window_bounds(window, |v, w, cx| {
+                    if let Some(h) = &v.host {
+                        sync_window_state(&h.borrow(), w);
+                    }
+                    v.schedule_session(cx)
+                })
+                .detach();
                 cx.observe_window_activation(window, |v, w, cx| {
+                    if let Some(h) = &v.host {
+                        h.borrow().window.set_key(w.is_window_active());
+                    }
                     v.schedule_session(cx);
                     if !w.is_window_active() {
                         v.cancel_gesture(cx);
@@ -211,6 +235,23 @@ fn open_editor_window(
                 .detach();
                 v.persist_session();
             });
+            let shown_title = Rc::new(std::cell::RefCell::new(String::from("Untitled")));
+            window
+                .observe(&editor, cx, move |editor, window, cx| {
+                    let Some(title) = editor
+                        .read(cx)
+                        .host
+                        .as_ref()
+                        .map(|h| window_title(&h.borrow().document_title().0))
+                    else {
+                        return;
+                    };
+                    if *shown_title.borrow() != title {
+                        window.set_window_title(&title);
+                        *shown_title.borrow_mut() = title;
+                    }
+                })
+                .detach();
             if !integrated {
                 let closing = editor.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
@@ -236,6 +277,59 @@ fn open_editor_window(
     );
     if let Err(e) = result {
         eprintln!("Could not open editor: {e}");
+    }
+}
+fn frame_of(b: Bounds<Pixels>) -> [f64; 4] {
+    [
+        b.origin.x.into(),
+        b.origin.y.into(),
+        b.size.width.into(),
+        b.size.height.into(),
+    ]
+}
+fn bounds_of(f: [f64; 4]) -> Bounds<Pixels> {
+    Bounds::new(
+        point(px(f[0] as f32), px(f[1] as f32)),
+        size(px(f[2] as f32), px(f[3] as f32)),
+    )
+}
+/// The bounds a window opens with: a restored frame (top-left origin, GPUI
+/// global pixels on Linux) is enlarged if tiny and moved onto a screen, and a
+/// window saved full screen reopens full screen over that frame.
+fn initial_bounds(
+    restore: Option<([f64; 4], bool)>,
+    default: [f64; 4],
+    screens: &[[f64; 4]],
+) -> WindowBounds {
+    match restore {
+        Some((frame, fullscreen)) => {
+            let frame = session::constrain_to_screens(session::sane_frame(frame), screens);
+            if fullscreen {
+                WindowBounds::Fullscreen(bounds_of(frame))
+            } else {
+                WindowBounds::Windowed(bounds_of(frame))
+            }
+        }
+        None => WindowBounds::Windowed(bounds_of(session::constrain_to_screens(
+            default, screens,
+        ))),
+    }
+}
+/// Mirrors the platform window's frame and full-screen state into the host,
+/// which the session reads; the frame kept while full screen is the restore frame.
+fn sync_window_state(host: &native::Host, window: &Window) {
+    let (b, fullscreen) = match window.window_bounds() {
+        WindowBounds::Windowed(b) | WindowBounds::Maximized(b) => (b, false),
+        WindowBounds::Fullscreen(b) => (b, true),
+    };
+    host.apply_frame(frame_of(b), fullscreen || window.is_fullscreen());
+}
+fn window_title(document: &str) -> String {
+    let document = document.trim();
+    if document.is_empty() {
+        "Powermove".into()
+    } else {
+        document.into()
     }
 }
 fn restore_session(cx: &mut App) {
@@ -365,4 +459,48 @@ pub(crate) fn open_settings(cx: &mut App) {
             entity
         },
     );
+}
+
+#[cfg(test)]
+mod window_state_tests {
+    use super::{bounds_of, frame_of, initial_bounds, window_title};
+    use gpui::{px, WindowBounds};
+
+    const SCREEN: [f64; 4] = [0., 0., 1920., 1080.];
+
+    #[test]
+    fn restored_frames_land_on_a_screen_and_keep_full_screen() {
+        let WindowBounds::Windowed(b) =
+            initial_bounds(Some(([3000., 50., 800., 600.], false)), SCREEN, &[SCREEN])
+        else {
+            panic!("windowed frame reopened in another state")
+        };
+        assert_eq!(frame_of(b), [1120., 50., 800., 600.]);
+        let WindowBounds::Fullscreen(b) =
+            initial_bounds(Some(([10., 20., 1., 1.], true)), SCREEN, &[SCREEN])
+        else {
+            panic!("full-screen window reopened windowed")
+        };
+        assert_eq!(&frame_of(b)[..2], &[10., 20.]);
+        assert!(b.size.width > px(1.) && b.size.height > px(1.));
+    }
+
+    #[test]
+    fn a_first_window_uses_the_default_frame() {
+        let default = [40., 40., 1440., 900.];
+        assert_eq!(
+            initial_bounds(None, default, &[SCREEN]),
+            WindowBounds::Windowed(bounds_of(default))
+        );
+        assert_eq!(
+            initial_bounds(None, default, &[]),
+            WindowBounds::Windowed(bounds_of(default))
+        );
+    }
+
+    #[test]
+    fn titles_name_the_document() {
+        assert_eq!(window_title("Trip Edit"), "Trip Edit");
+        assert_eq!(window_title("  "), "Powermove");
+    }
 }
