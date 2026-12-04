@@ -9,7 +9,9 @@ use std::{
     rc::{Rc, Weak},
 };
 
+pub(crate) mod colour_sample;
 pub(crate) mod keys;
+pub(crate) mod quick_look;
 pub(crate) mod menu_overlay;
 
 /// The key context a text field holds while it edits: its keys are typing.

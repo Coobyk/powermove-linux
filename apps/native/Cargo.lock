@@ -7876,10 +7876,12 @@ name = "pm-shell"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ashpd",
  "async-channel",
  "block2 0.6.2",
  "core-graphics",
  "foreign-types",
+ "futures-lite",
  "gpui-ce",
  "gpui_ce_apple",
  "gpui_ce_linux",
