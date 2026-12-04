@@ -570,13 +570,39 @@ impl EntityInputHandler for TextField {
     }
     fn bounds_for_range(
         &mut self,
-        _: Range<usize>,
+        range: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        // The candidate window sits under the field.
-        Some(element_bounds)
+        // The composition's start, measured in the field's font, so the input
+        // method's candidate window follows the caret as on macOS.
+        let start = byte_of(&self.value, range.start).min(self.value.len());
+        let before = &self.value[..start];
+        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let line = &before[line_start..];
+        let shown = if self.secure { "•".repeat(line.chars().count()) } else { line.to_owned() };
+        let t = &self.tokens;
+        let font_size = px(t.typography.body);
+        let run = TextRun {
+            len: shown.len(),
+            font: font(pm_design::TEXT_FONT),
+            color: Hsla::default(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+            letter_spacing: None,
+        };
+        let width = window.text_system().layout_line(&shown, font_size, &[run]).width;
+        let line_height = font_size * 1.3;
+        let pad = px(if self.bare { 0. } else { t.metrics.gap });
+        let x = (element_bounds.origin.x + pad + width).min(element_bounds.right());
+        let y = if self.kind == TextKind::Composer {
+            element_bounds.origin.y + px(7.) + line_height * before.matches('\n').count() as f32
+        } else {
+            element_bounds.center().y - line_height / 2.
+        };
+        Some(Bounds::new(point(x, y), size(px(1.), line_height)))
     }
     fn character_index_for_point(
         &mut self,

@@ -301,3 +301,19 @@ fn announcements_are_polite_live_leaves_of_the_root(cx: &mut TestAppContext) {
     let again = tree(cx);
     assert_ne!(node(&again, "Moved “Trip” to the Trash").0, id, "a repeat is a new node, so it is spoken again");
 }
+
+#[gpui::test]
+fn input_method_candidates_follow_the_caret(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+    let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+    let (field, cx) = cx.add_window_view(|window, cx| TextField::new(TextKind::Primary, "Title", "Caf", tokens, window, cx));
+    cx.update(|window, cx| {
+        field.update(cx, |f, cx| {
+            let element = gpui::Bounds::new(gpui::point(gpui::px(100.), gpui::px(50.)), gpui::size(gpui::px(300.), gpui::px(28.)));
+            let start = f.bounds_for_range(0..0, element, window, cx).unwrap();
+            let after = f.bounds_for_range(3..3, element, window, cx).unwrap();
+            assert!(start.origin.x >= element.origin.x && start.origin.x < after.origin.x, "{start:?} {after:?}");
+            assert!(element.contains(&after.origin) && after.bottom() <= element.bottom());
+        })
+    });
+}
