@@ -23,6 +23,8 @@ use pm_protocol::color::{Range, SampleAlignment};
 use std::ffi::{CString, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 /// Planar layout of a pixel format the importer samples directly: every
 /// component on its own plane, LSB-aligned, little-endian, one depth.
@@ -178,6 +180,59 @@ struct Opaque {
     /// The hardware surface format to accept from the decoder, or
     /// `AV_PIX_FMT_NONE` for software decoding.
     hw_format: ff::AVPixelFormat,
+}
+
+/// Where the time of decoders given a hardware device goes, summed over the
+/// process, in microseconds. Software decoders do not touch it.
+#[derive(Default)]
+pub struct HwStats {
+    /// Decoders opened with a device, and the time opening them took.
+    pub opens: AtomicU64,
+    pub open_us: AtomicU64,
+    /// From the first packet of a decoder to its first frame: the
+    /// hardware decoder is created inside this.
+    pub first_frame_us: AtomicU64,
+    /// Inside FFmpeg's send-packet and receive-frame calls.
+    pub decode_us: AtomicU64,
+    /// Copying surfaces from the GPU, and the frames copied.
+    pub download_us: AtomicU64,
+    pub frames: AtomicU64,
+    /// Wrapping or converting the downloaded frames.
+    pub adopt_us: AtomicU64,
+    /// Seeks within a session.
+    pub flushes: AtomicU64,
+}
+
+impl HwStats {
+    /// The counters, in declaration order.
+    pub fn snapshot(&self) -> [u64; 8] {
+        [
+            &self.opens,
+            &self.open_us,
+            &self.first_frame_us,
+            &self.decode_us,
+            &self.download_us,
+            &self.frames,
+            &self.adopt_us,
+            &self.flushes,
+        ]
+        .map(|c| c.load(Ordering::Relaxed))
+    }
+}
+
+pub static HW_STATS: HwStats = HwStats {
+    opens: AtomicU64::new(0),
+    open_us: AtomicU64::new(0),
+    first_frame_us: AtomicU64::new(0),
+    decode_us: AtomicU64::new(0),
+    download_us: AtomicU64::new(0),
+    frames: AtomicU64::new(0),
+    adopt_us: AtomicU64::new(0),
+    flushes: AtomicU64::new(0),
+};
+
+fn add_us(to: &AtomicU64, since: Instant) {
+    to.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// Hardware decoding on Linux through FFmpeg's hwaccels (VAAPI, NVDEC).
@@ -399,6 +454,10 @@ pub struct FfDecoder {
     pub hardware_frames: usize,
     hw_format: ff::AVPixelFormat,
     hw_device: Option<String>,
+    /// When a decoder with a device got its first packet; cleared by its
+    /// first frame.
+    first_packet: Option<Instant>,
+    awaiting_first: bool,
     /// Interlacing of the last decoded frame.
     pub last_fields: FieldFlags,
 }
@@ -471,6 +530,7 @@ impl FfDecoder {
             {
                 (*ctx).thread_type = ff::FF_THREAD_SLICE as i32;
             }
+            let opening = Instant::now();
             #[cfg(target_os = "linux")]
             let (hw_format, hw_device) = hw::attach(ctx, codec);
             #[cfg(not(target_os = "linux"))]
@@ -490,6 +550,10 @@ impl FfDecoder {
                 drop(Box::from_raw(op));
                 return Err(e);
             }
+            if hw_format != ff::AV_PIX_FMT_NONE {
+                HW_STATS.opens.fetch_add(1, Ordering::Relaxed);
+                add_us(&HW_STATS.open_us, opening);
+            }
             let name = cstr((*codec).name).unwrap_or_default();
             let internal_copy = INTERNAL_COPY.contains(&name.as_str());
             let dr1 = (*codec).capabilities & ff::AV_CODEC_CAP_DR1 as c_int != 0 && !internal_copy;
@@ -507,6 +571,8 @@ impl FfDecoder {
                 hardware_frames: 0,
                 hw_format,
                 hw_device,
+                first_packet: None,
+                awaiting_first: hw_format != ff::AV_PIX_FMT_NONE,
                 last_fields: FieldFlags::default(),
             })
         }
@@ -536,6 +602,10 @@ impl FfDecoder {
 
     /// Sends one packet (`None` drains) and appends every frame now available.
     pub fn send(&mut self, p: Option<&Packet>, out: &mut Vec<DecodedFrame>) -> Result<()> {
+        let timed = self.hw_format != ff::AV_PIX_FMT_NONE;
+        if self.awaiting_first && self.first_packet.is_none() {
+            self.first_packet = Some(Instant::now());
+        }
         unsafe {
             match p {
                 Some(p) => {
@@ -566,7 +636,11 @@ impl FfDecoder {
                         ptr::copy_nonoverlapping(1u64.to_be_bytes().as_ptr(), sd, 8);
                         ptr::copy_nonoverlapping(a.as_ptr(), sd.add(8), a.len());
                     }
+                    let t = Instant::now();
                     let r = ff::avcodec_send_packet(self.ctx, self.pkt);
+                    if timed {
+                        add_us(&HW_STATS.decode_us, t);
+                    }
                     // Damaged packets are reported per frame; a decoder that
                     // rejects one keeps going with the next.
                     if r < 0 && r != ff::AVERROR_INVALIDDATA {
@@ -584,7 +658,11 @@ impl FfDecoder {
                 }
             }
             loop {
+                let t = Instant::now();
                 let r = ff::avcodec_receive_frame(self.ctx, self.frame);
+                if timed {
+                    add_us(&HW_STATS.decode_us, t);
+                }
                 if r == ff::averror(libc::EAGAIN) || r == ff::AVERROR_EOF {
                     break;
                 }
@@ -593,13 +671,20 @@ impl FfDecoder {
                     continue;
                 }
                 check(r, "receive frame")?;
+                if let Some(t) = self.first_packet.take() {
+                    add_us(&HW_STATS.first_frame_us, t);
+                    self.awaiting_first = false;
+                }
                 if self.hw_format != ff::AV_PIX_FMT_NONE && (*self.frame).format == self.hw_format {
                     // A GPU surface: copy it to system memory once.
                     let mut sw = ff::av_frame_alloc();
                     if sw.is_null() {
                         return Err(MediaError::OutOfMemory(0));
                     }
+                    let t = Instant::now();
                     let mut r = ff::av_hwframe_transfer_data(sw, self.frame, 0);
+                    add_us(&HW_STATS.download_us, t);
+                    HW_STATS.frames.fetch_add(1, Ordering::Relaxed);
                     if r >= 0 {
                         r = ff::av_frame_copy_props(sw, self.frame);
                     }
@@ -638,7 +723,12 @@ impl FfDecoder {
                 };
                 let f = ff::av_frame_alloc();
                 ff::av_frame_move_ref(f, self.frame);
-                out.push(self.adopt(pts, f)?);
+                let t = Instant::now();
+                let adopted = self.adopt(pts, f)?;
+                if timed {
+                    add_us(&HW_STATS.adopt_us, t);
+                }
+                out.push(adopted);
             }
         }
         Ok(())
@@ -731,6 +821,9 @@ impl FfDecoder {
     /// point (a seek within one session).
     pub fn flush(&mut self) {
         unsafe { ff::avcodec_flush_buffers(self.ctx) };
+        if self.hw_format != ff::AV_PIX_FMT_NONE {
+            HW_STATS.flushes.fetch_add(1, Ordering::Relaxed);
+        }
         self.draining = false;
     }
 }

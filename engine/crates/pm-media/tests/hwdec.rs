@@ -13,6 +13,7 @@ mod common;
 
 use common::*;
 use pm_media::decode::Backend;
+use pm_media::ff::decoder::HW_STATS;
 use pm_media::vt::DecodePurpose;
 
 /// Whether the pinned FFmpeg creates a hardware device of `kind` here.
@@ -77,8 +78,34 @@ fn hardware_decode_matches_the_reference_or_falls_back() {
     };
     let mut fell_back = vec![];
     for path in &files {
+        let before = HW_STATS.snapshot();
+        let started = std::time::Instant::now();
         let run = run_file(path, Some(&[Backend::Ffmpeg]), DecodePurpose::Export);
+        let wall_ms = started.elapsed().as_secs_f64() * 1e3;
         eprintln!("{}", summary(&run));
+        // Where the time of this file's hardware decoders went: one
+        // sequential pass, then a new decoder per probe, then one decoder
+        // seeking for every probe.
+        let after = HW_STATS.snapshot();
+        let [opens, open, first, decode, download, frames, adopt, flushes] =
+            std::array::from_fn(|i| after[i] - before[i]);
+        if opens > 0 {
+            let ms = |us: u64| us as f64 / 1e3;
+            eprintln!(
+                "HWDEC {} time: wall {wall_ms:.0} ms; {opens} decoders opened in {:.0} ms; \
+                 first packet to first frame {:.0} ms in all ({:.1} ms per decoder); \
+                 inside FFmpeg decode calls {:.0} ms; {frames} frames downloaded in {:.0} ms \
+                 ({:.2} ms each); wrapped/converted in {:.0} ms; {flushes} seeks in a session",
+                run.name,
+                ms(open),
+                ms(first),
+                ms(first) / opens as f64,
+                ms(decode),
+                ms(download),
+                ms(download) / frames.max(1) as f64,
+                ms(adopt),
+            );
+        }
         // Hardware frames are copied back from the GPU by design, so the
         // harness's zero-copy rule does not apply to a run that produced
         // them; every other rule (reference match, random access) does.
