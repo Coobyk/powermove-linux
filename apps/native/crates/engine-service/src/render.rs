@@ -839,7 +839,12 @@ impl NativeLayer {
         });
         if !damaged {
             drop(shown);
-            self.0.stats.lock().unwrap().undamaged += 1;
+            let stats = {
+                let mut stats = self.0.stats.lock().unwrap();
+                stats.undamaged += 1;
+                *stats
+            };
+            self.trace(present, &stats);
             return Ok(false);
         }
         let mut out = Vec::<u8>::with_capacity(row * height);
@@ -887,7 +892,14 @@ impl NativeLayer {
             stats.total_latency_us += latency_us;
             *stats
         };
-        if stats.published % 120 == 0 && present_trace_enabled() {
+        self.trace(present, &stats);
+        Ok(true)
+    }
+
+    /// The counters, every 120 readbacks landed: an unchanged picture (a
+    /// static composition playing) counts, though it publishes nothing.
+    fn trace(&self, present: &LinuxPresent, stats: &PresentStats) {
+        if (stats.published + stats.undamaged) % 120 == 0 && present_trace_enabled() {
             eprintln!(
                 "pm-engine-service: linux present {}x{} published={} dropped={} superseded={} undamaged={} failed={} copy_us(avg/max)={}/{} latency_us(avg/max)={}/{}",
                 present.width,
@@ -903,7 +915,6 @@ impl NativeLayer {
                 stats.max_latency_us,
             );
         }
-        Ok(true)
     }
 }
 
