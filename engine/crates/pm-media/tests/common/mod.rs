@@ -33,8 +33,11 @@ pub fn corpus_dir() -> PathBuf {
     let dir = std::env::var_os("PM_MEDIA_CORPUS")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
+            PathBuf::from(std::env::var("HOME").unwrap()).join(if cfg!(target_os = "macos") {
+                "Library/Caches/powermove-engine/media-corpus"
+            } else {
+                ".cache/powermove-engine/media-corpus"
+            })
         });
     assert!(
         dir.join("h264-bpyramid.mp4").is_file(),
@@ -48,8 +51,11 @@ pub fn ffmpeg_bin() -> PathBuf {
     let dir = std::env::var_os("PM_FFMPEG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
+            PathBuf::from(std::env::var("HOME").unwrap()).join(if cfg!(target_os = "macos") {
+                "Library/Caches/powermove-engine/ffmpeg/out"
+            } else {
+                ".cache/powermove-engine/ffmpeg/out"
+            })
         });
     dir.join("bin/ffmpeg")
 }

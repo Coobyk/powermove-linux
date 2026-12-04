@@ -796,7 +796,12 @@ fn avif_nclx_pq_and_hlg_read_as_hdr() {
         return;
     };
     let source = PathBuf::from(home)
-        .join("Library/Caches/powermove-engine/media-corpus/formats/image/avif-10bit.avif");
+        .join(if cfg!(target_os = "macos") {
+            "Library/Caches/powermove-engine/media-corpus"
+        } else {
+            ".cache/powermove-engine/media-corpus"
+        })
+        .join("formats/image/avif-10bit.avif");
     let Ok(bytes) = std::fs::read(&source) else {
         eprintln!("avif-10bit.avif missing: run the format corpus (skipped)");
         return;

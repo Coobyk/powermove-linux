@@ -41,8 +41,11 @@ fn formats(rel: &str) -> Option<PathBuf> {
     let base = std::env::var_os("PM_MEDIA_CORPUS")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
+            PathBuf::from(std::env::var_os("HOME").unwrap()).join(if cfg!(target_os = "macos") {
+                "Library/Caches/powermove-engine/media-corpus"
+            } else {
+                ".cache/powermove-engine/media-corpus"
+            })
         })
         .join("formats");
     let p = base.join(rel);
@@ -543,8 +546,12 @@ fn deinterlaces_like_bwdif(path: &Path, order: &str) {
     let input = tmp.join(format!("pm-render-bwdif-in-{id}.raw"));
     let raw = tmp.join(format!("pm-render-bwdif-{id}.raw"));
     std::fs::write(&input, &decoded).unwrap();
-    let ffmpeg = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join("Library/Caches/powermove-engine/ffmpeg/out/bin/ffmpeg");
+    let ffmpeg =
+        PathBuf::from(std::env::var_os("HOME").unwrap()).join(if cfg!(target_os = "macos") {
+            "Library/Caches/powermove-engine/ffmpeg/out/bin/ffmpeg"
+        } else {
+            ".cache/powermove-engine/ffmpeg/out/bin/ffmpeg"
+        });
     let parity = if order == "topFirst" { "tff" } else { "bff" };
     let ok = std::process::Command::new(ffmpeg)
         .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", pix_fmt])
@@ -638,8 +645,12 @@ fn rotations_and_clean_aperture_are_exact() {
     let plain = render(&mut r, &doc, (w as u32, h as u32), t, &res);
     // FFmpeg's autorotate defines the direction: the CLI's rotated luma
     // equals our mapping of the unrotated luma.
-    let ffmpeg = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join("Library/Caches/powermove-engine/ffmpeg/out/bin/ffmpeg");
+    let ffmpeg =
+        PathBuf::from(std::env::var_os("HOME").unwrap()).join(if cfg!(target_os = "macos") {
+            "Library/Caches/powermove-engine/ffmpeg/out/bin/ffmpeg"
+        } else {
+            ".cache/powermove-engine/ffmpeg/out/bin/ffmpeg"
+        });
     let gray = |path: &Path, autorotate: bool| {
         let mut c = std::process::Command::new(&ffmpeg);
         c.args(["-v", "error"]);

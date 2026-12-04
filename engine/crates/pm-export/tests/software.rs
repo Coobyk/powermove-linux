@@ -9,8 +9,14 @@ use std::sync::atomic::AtomicBool;
 
 // Optional external codec builds vary across developer machines. Missing
 // capabilities are explicit skips, never disguised verification successes.
+fn tools() -> software::SoftwareTools {
+    software::SoftwareTools::default()
+}
+fn ffmpeg() -> Command {
+    Command::new(tools().ffmpeg)
+}
 fn codecs_available(encoders: &[&str], decoders: &[&str]) -> bool {
-    if !Command::new("ffprobe")
+    if !Command::new(tools().ffprobe)
         .arg("-version")
         .output()
         .is_ok_and(|o| o.status.success())
@@ -19,7 +25,7 @@ fn codecs_available(encoders: &[&str], decoders: &[&str]) -> bool {
         return false;
     }
     for (flag, required) in [("-encoders", encoders), ("-decoders", decoders)] {
-        let Ok(output) = Command::new("ffmpeg").args(["-hide_banner", flag]).output() else {
+        let Ok(output) = ffmpeg().args(["-hide_banner", flag]).output() else {
             eprintln!("SKIP software delivery: ffmpeg is unavailable");
             return false;
         };
@@ -150,7 +156,7 @@ fn decode(path: &Path, pix: &str) -> Vec<u8> {
 }
 /// `flags`: swscale's, for the conversion to `pix`.
 fn decode_scaled(path: &Path, pix: &str, flags: &str) -> Vec<u8> {
-    let out = Command::new("ffmpeg")
+    let out = ffmpeg()
         .args(["-v", "error", "-i"])
         .arg(path)
         .args([
@@ -311,7 +317,7 @@ fn all_audio_codings_preserve_rate_channels_length_and_tone() {
             let r = d.report.audio.unwrap();
             assert_eq!(r.channels, u32::from(channels));
             assert!(r.samples.abs_diff(n as u64) <= 1);
-            let out = Command::new("ffmpeg")
+            let out = ffmpeg()
                 .args(["-v", "error", "-i"])
                 .arg(d.path)
                 .args(["-map", "0:a:0", "-f", "f32le", "pipe:1"])
@@ -467,7 +473,7 @@ fn cancellation_drop_and_spawn_failure_preserve_destination_and_clean_work() {
     drop(portable_export(s.clone()));
     let tools = software::SoftwareTools {
         ffmpeg: t.0.join("missing-ffmpeg"),
-        ffprobe: "ffprobe".into(),
+        ffprobe: tools().ffprobe,
     };
     assert!(software::SoftwareSink::with_tools(&s, tools).is_err());
     assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 1);
@@ -559,7 +565,7 @@ fn shipped_v120_mp4_and_prores_decode_comparison() {
         // Exact encoderArgs from v1.2.0 render-encoder.ts; synthetic RGBA8 is
         // supplied at its canvas boundary. Pixel comparison allows the engine's
         // higher precision and explicit chroma-siting conversion.
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = ffmpeg();
         cmd.args([
             "-v",
             "error",
@@ -771,7 +777,7 @@ fn probe_failure_never_publishes_or_replaces_user_output() {
     s.overwrite = Overwrite::Replace;
     std::fs::write(&s.destination, b"original").unwrap();
     let tools = software::SoftwareTools {
-        ffmpeg: "ffmpeg".into(),
+        ffmpeg: tools().ffmpeg,
         ffprobe: t.0.join("missing-probe"),
     };
     let mut job = Pipeline::new(

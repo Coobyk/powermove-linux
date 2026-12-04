@@ -31,8 +31,11 @@ fn source() -> Option<PathBuf> {
     let path = std::env::var_os("PM_MEDIA_CORPUS")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
+            PathBuf::from(std::env::var_os("HOME").unwrap()).join(if cfg!(target_os = "macos") {
+                "Library/Caches/powermove-engine/media-corpus"
+            } else {
+                ".cache/powermove-engine/media-corpus"
+            })
         })
         .join("formats/hdr/hdr10.mov");
     path.exists().then_some(path)

@@ -23,6 +23,7 @@ use crate::verify::{self, AudioReport, Evidence, TimecodeReport, VerifyReport};
 use crate::*;
 
 /// Tools are explicit so tests and headless hosts can select their own build.
+/// The default is [`SoftwareTools::discover`].
 #[derive(Clone, Debug)]
 pub struct SoftwareTools {
     pub ffmpeg: PathBuf,
@@ -30,11 +31,179 @@ pub struct SoftwareTools {
 }
 impl Default for SoftwareTools {
     fn default() -> Self {
-        Self {
+        Self::discover()
+    }
+}
+
+impl SoftwareTools {
+    /// Powermove's FFmpeg pair, so encoding and verification use the same
+    /// pinned build the engine links: the directory of `POWERMOVE_FFMPEG`,
+    /// `PM_FFMPEG_DIR/bin`, the running executable's directory, then the
+    /// default build output. Without a complete pair there, `ffmpeg` and
+    /// `ffprobe` from `PATH`.
+    pub fn discover() -> Self {
+        let pair = |dir: &Path| {
+            let (ffmpeg, ffprobe) = (dir.join("ffmpeg"), dir.join("ffprobe"));
+            (ffmpeg.is_file() && ffprobe.is_file()).then_some(Self { ffmpeg, ffprobe })
+        };
+        let mut dirs: Vec<PathBuf> = vec![];
+        if let Some(dir) = std::env::var_os("POWERMOVE_FFMPEG")
+            .map(PathBuf::from)
+            .and_then(|f| f.parent().map(Path::to_path_buf))
+        {
+            dirs.push(dir);
+        }
+        if let Some(dir) = std::env::var_os("PM_FFMPEG_DIR").filter(|d| !d.is_empty()) {
+            dirs.push(PathBuf::from(dir).join("bin"));
+        }
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        {
+            dirs.push(dir);
+        }
+        if let Some(dir) = default_ffmpeg_out() {
+            dirs.push(dir.join("bin"));
+        }
+        dirs.iter().find_map(|d| pair(d)).unwrap_or_else(|| Self {
             ffmpeg: "ffmpeg".into(),
             ffprobe: "ffprobe".into(),
+        })
+    }
+
+    /// The encoders `ffmpeg -encoders` lists, or `None` when it cannot be
+    /// asked. Cached per executable.
+    pub fn encoders(&self) -> Option<std::sync::Arc<Vec<String>>> {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, OnceLock};
+        type Cache = Mutex<HashMap<PathBuf, Option<Arc<Vec<String>>>>>;
+        static CACHE: OnceLock<Cache> = OnceLock::new();
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(found) = cache.lock().unwrap().get(&self.ffmpeg) {
+            return found.clone();
+        }
+        let listed = Command::new(&self.ffmpeg)
+            .args(["-hide_banner", "-nostdin", "-encoders"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| Arc::new(encoder_names(&String::from_utf8_lossy(&o.stdout))));
+        cache
+            .lock()
+            .unwrap()
+            .insert(self.ffmpeg.clone(), listed.clone());
+        listed
+    }
+}
+
+/// Where `engine/third_party/ffmpeg/build.sh` writes by default.
+fn default_ffmpeg_out() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let cache = if cfg!(target_os = "macos") {
+        home?.join("Library/Caches")
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.map(|h| h.join(".cache")))?
+    };
+    Some(cache.join("powermove-engine/ffmpeg/out"))
+}
+
+/// Encoder names from `ffmpeg -encoders`: rows after the `------` rule,
+/// flags then name.
+fn encoder_names(listing: &str) -> Vec<String> {
+    listing
+        .lines()
+        .skip_while(|l| !l.trim_start().starts_with("---"))
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+        .collect()
+}
+
+/// The FFmpeg video encoder an export runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoEncoder {
+    Software(&'static str),
+    /// A VAAPI encoder on a DRM render node (Linux GPUs), used for H.264 and
+    /// HEVC when the build has no software encoder for them.
+    Vaapi {
+        name: &'static str,
+        device: &'static str,
+    },
+}
+
+impl VideoEncoder {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Software(name) | Self::Vaapi { name, .. } => name,
         }
     }
+}
+
+/// The first DRM render node, unless `PM_EXPORT_VAAPI=0`.
+fn vaapi_device() -> Option<&'static str> {
+    if !cfg!(target_os = "linux") || std::env::var_os("PM_EXPORT_VAAPI").is_some_and(|v| v == "0") {
+        return None;
+    }
+    const NODES: [&str; 4] = [
+        "/dev/dri/renderD128",
+        "/dev/dri/renderD129",
+        "/dev/dri/renderD130",
+        "/dev/dri/renderD131",
+    ];
+    NODES.into_iter().find(|n| {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(n)
+            .is_ok()
+    })
+}
+
+/// Picks the encoder for `codec` from what `tools` provides, or says which
+/// encoder is missing before any work starts. When the encoder list cannot
+/// be read, the software encoder is tried and FFmpeg reports.
+fn choose_encoder(tools: &SoftwareTools, codec: Codec) -> Result<VideoEncoder, Error> {
+    let (software, vaapi, label) = match codec {
+        Codec::ProRes(_) => ("prores_ks", None, "ProRes"),
+        Codec::H264 { .. } => ("libx264", Some("h264_vaapi"), "H.264"),
+        Codec::Hevc { .. } => ("libx265", Some("hevc_vaapi"), "HEVC"),
+        Codec::Vp9 { .. } => ("libvpx-vp9", None, "VP9"),
+        Codec::Vp8 { .. } => ("libvpx", None, "VP8"),
+        Codec::Png { .. } => {
+            return Err(Error::InvalidSpec(
+                "software video sink cannot write PNG".into(),
+            ));
+        }
+    };
+    let Some(listed) = tools.encoders() else {
+        return Ok(VideoEncoder::Software(software));
+    };
+    let has = |name: &str| listed.iter().any(|l| l == name);
+    if has(software) {
+        return Ok(VideoEncoder::Software(software));
+    }
+    if let Some(name) = vaapi.filter(|n| has(n))
+        && let Some(device) = vaapi_device()
+    {
+        return Ok(VideoEncoder::Vaapi { name, device });
+    }
+    let alternatives = match vaapi {
+        Some(v) if has(v) => {
+            format!(" ({v} is built in but no usable GPU render node was found under /dev/dri)")
+        }
+        Some(v) => format!(" or {v}"),
+        None => String::new(),
+    };
+    Err(Error::Encode(format!(
+        "{label} export needs the {software}{alternatives} encoder, which {} does not provide",
+        tools.ffmpeg.display()
+    )))
 }
 
 struct Process(Child);
@@ -187,6 +356,7 @@ impl SoftwareSink {
                 "HEVC alpha requires the VideoToolbox sink".into(),
             ));
         }
+        let encoder = choose_encoder(&tools, spec.codec)?;
         let output = match spec.overwrite {
             Overwrite::InPlace => {
                 AtomicOutput::in_place(&spec.destination, spec.container.extension(), spec.mode)?
@@ -207,6 +377,14 @@ impl SoftwareSink {
             .map(|_| private_file(&scratch.0.join("audio.pcm")))
             .transpose()?;
         let mut cmd = command(&tools.ffmpeg);
+        if let VideoEncoder::Vaapi { device, .. } = encoder {
+            cmd.args([
+                "-init_hw_device",
+                &format!("vaapi=pm:{device}"),
+                "-filter_hw_device",
+                "pm",
+            ]);
+        }
         cmd.args([
             "-f",
             "rawvideo",
@@ -228,7 +406,7 @@ impl SoftwareSink {
             "pipe:0",
             "-an",
         ]);
-        video_options(&mut cmd, spec);
+        video_options(&mut cmd, spec, encoder);
         mux_options(&mut cmd, spec)?;
         let video_path = scratch
             .0
@@ -253,6 +431,32 @@ impl SoftwareSink {
             audio_frames: 0,
             evidence: Evidence::default(),
             checked: Default::default(),
+        })
+    }
+
+    /// The encoder stopped reading its input: what it logged, when it has
+    /// exited, instead of a bare broken pipe.
+    fn encoder_failure(&mut self, e: std::io::Error) -> Error {
+        let mut status = None;
+        for _ in 0..200 {
+            status = self.encoder.0.try_wait().ok().flatten();
+            if status.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let Some(status) = status else {
+            return io(e);
+        };
+        let log = fs::read_to_string(self.scratch.0.join("encoder.log")).unwrap_or_default();
+        let log = log.trim();
+        Error::Encode(if log.is_empty() {
+            format!("software codec exited with {status}")
+        } else {
+            format!(
+                "software codec exited with {status}: {}",
+                log.chars().take(4096).collect::<String>()
+            )
         })
     }
 
@@ -359,13 +563,16 @@ impl Sink for SoftwareSink {
             ));
         }
         let bytes = pack(input, self.spec.alpha);
-        self.encoder
+        let written = self
+            .encoder
             .0
             .stdin
             .as_mut()
             .ok_or_else(|| Error::Encode("encoder pipe closed".into()))?
-            .write_all(&bytes)
-            .map_err(io)?;
+            .write_all(&bytes);
+        if let Err(e) = written {
+            return Err(self.encoder_failure(e));
+        }
         self.evidence.add(index, self.spec.frames, input);
         self.next += 1;
         Ok(())
@@ -454,9 +661,21 @@ fn raw_format(format: InputFormat, alpha: AlphaOutput) -> &'static str {
         _ => unreachable!("software codec validated before opening"),
     }
 }
-fn video_options(cmd: &mut Command, s: &ExportSpec) {
+fn video_options(cmd: &mut Command, s: &ExportSpec, encoder: VideoEncoder) {
     cmd.args(["-threads", "2", "-filter_threads", "1"]);
+    if let VideoEncoder::Vaapi { name, .. } = encoder {
+        let (profile, upload) = match s.codec {
+            Codec::Hevc { ten_bit: true, .. } => ("main10", "format=p010le,hwupload"),
+            Codec::Hevc { .. } => ("main", "format=nv12,hwupload"),
+            _ => ("high", "format=nv12,hwupload"),
+        };
+        cmd.args(["-vf", upload, "-c:v", name, "-profile:v", profile]);
+        if matches!(s.codec, Codec::Hevc { .. }) {
+            cmd.args(["-tag:v", "hvc1"]);
+        }
+    }
     match s.codec {
+        _ if matches!(encoder, VideoEncoder::Vaapi { .. }) => {}
         Codec::ProRes(p) => {
             let profile = match p {
                 ProResProfile::Proxy => "0",
@@ -1021,6 +1240,50 @@ fn probe_and_verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_listing_is_parsed_after_the_rule() {
+        let listing = "Encoders:\n V..... = Video\n A..... = Audio\n ------\n \
+                       V....D libvpx-vp9           libvpx VP9\n A....D aac                  AAC\n";
+        assert_eq!(encoder_names(listing), ["libvpx-vp9", "aac"]);
+    }
+
+    #[test]
+    fn a_missing_encoder_is_named_before_any_work() {
+        let tools = SoftwareTools {
+            ffmpeg: "/nonexistent/pm-ffmpeg".into(),
+            ffprobe: "/nonexistent/pm-ffprobe".into(),
+        };
+        // Unknown encoder list: FFmpeg itself is left to report.
+        assert_eq!(
+            choose_encoder(&tools, Codec::H264 { bitrate_bps: 1 }).unwrap(),
+            VideoEncoder::Software("libx264")
+        );
+        let Some(listed) = SoftwareTools::discover().encoders() else {
+            return;
+        };
+        let tools = SoftwareTools::discover();
+        for (codec, software) in [
+            (Codec::H264 { bitrate_bps: 1 }, "libx264"),
+            (
+                Codec::Hevc {
+                    bitrate_bps: 1,
+                    ten_bit: false,
+                },
+                "libx265",
+            ),
+            (Codec::ProRes(ProResProfile::Hq), "prores_ks"),
+            (Codec::Vp9 { bitrate_bps: 1 }, "libvpx-vp9"),
+        ] {
+            match choose_encoder(&tools, codec) {
+                Ok(e) => assert!(listed.iter().any(|l| l == e.name()), "{e:?}"),
+                Err(e) => {
+                    assert!(!listed.iter().any(|l| l == software));
+                    assert!(e.to_string().contains(software), "{e}");
+                }
+            }
+        }
+    }
     #[test]
     fn pcm_dither_is_chunk_independent_and_24_bit_rounding_is_exact() {
         let spec = AudioSpec {

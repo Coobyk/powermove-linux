@@ -28,9 +28,10 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-BASE="${PM_MEDIA_CORPUS:-$HOME/Library/Caches/powermove-engine/media-corpus}"
+if [[ "$(uname -s)" == Linux ]]; then CACHE="${XDG_CACHE_HOME:-$HOME/.cache}"; else CACHE="$HOME/Library/Caches"; fi
+BASE="${PM_MEDIA_CORPUS:-$CACHE/powermove-engine/media-corpus}"
 OUT="${1:-$BASE/formats}"
-FFDIR="${PM_FFMPEG_DIR:-$HOME/Library/Caches/powermove-engine/ffmpeg/out}"
+FFDIR="${PM_FFMPEG_DIR:-$CACHE/powermove-engine/ffmpeg/out}"
 FFMPEG="$FFDIR/bin/ffmpeg"
 BREW_FFMPEG="${BREW_FFMPEG:-/opt/homebrew/bin/ffmpeg}"
 TOOLS=(python3 -I "$HERE/formats_tools.py")
