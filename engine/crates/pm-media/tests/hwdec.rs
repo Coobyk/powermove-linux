@@ -66,7 +66,11 @@ fn hardware_decode_matches_the_reference_or_falls_back() {
                 given => {
                     let why = match given {
                         Some((device, _)) => format!("{device} was attached but decoded nothing"),
-                        None => "no device opened for this codec".to_string(),
+                        None if !cuda && !vaapi => "no hardware device opens here".to_string(),
+                        None => "a device opens, but the linked FFmpeg decoder has no hwaccel \
+                                 for it (a build without NVDEC/VAAPI: rebuild \
+                                 engine/third_party/ffmpeg)"
+                            .to_string(),
                     };
                     eprintln!("HWDEC {}: software ({why})", run.name);
                     if require(plain) {
