@@ -48,9 +48,19 @@ fn hardware_decode_matches_the_reference_or_falls_back() {
     let mut fell_back = vec![];
     for path in files.iter().take(4) {
         let run = run_file(path, Some(&[Backend::Ffmpeg]), DecodePurpose::Export);
-        let problems = check(&run);
-        assert!(problems.is_empty(), "{}: {problems:?}", path.display());
         eprintln!("{}", summary(&run));
+        // Hardware frames are copied back from the GPU by design, so the
+        // harness's zero-copy rule does not apply to a run that produced
+        // them; every other rule (reference match, random access) does.
+        let copied_back = run
+            .runs
+            .iter()
+            .any(|r| r.hardware_device.as_ref().is_some_and(|(_, n)| *n > 0));
+        let problems: Vec<String> = check(&run)
+            .into_iter()
+            .filter(|p| !(copied_back && p.ends_with("GPU-shareable memory without a copy")))
+            .collect();
+        assert!(problems.is_empty(), "{}: {problems:?}", path.display());
         // NVDEC decodes plain 8-bit 4:2:0 on every GPU it runs on; alpha
         // layers and other samplings are the driver's to refuse.
         let plain = run.source.info.pix_fmt == "yuv420p" && !run.name.contains("alpha");
