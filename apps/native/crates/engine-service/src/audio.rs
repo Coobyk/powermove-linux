@@ -40,6 +40,9 @@ use crate::media::MediaMap;
 /// The shortest interval between two mixes of new revisions.
 pub const PROJECT_INTERVAL: Duration = Duration::from_millis(30);
 
+/// How often a playing output checks that it is on the default device.
+const FOLLOW_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Shorter render-ahead for interactive faders. The ring still grows with
 /// callback size to maintain its device-specific refill reserve.
 #[cfg(feature = "kernel")]
@@ -530,6 +533,7 @@ impl Control {
             pending.store(share, std::sync::atomic::Ordering::Release);
         });
         let mut had_playback = false;
+        let mut last_follow = Instant::now();
         loop {
             let share = requested.swap(u64::MAX, std::sync::atomic::Ordering::AcqRel);
             if share != u64::MAX || (!had_playback && self.playback.is_some()) {
@@ -594,6 +598,10 @@ impl Control {
                 }
             }
             self.drain_pending_commands();
+            if last_follow.elapsed() >= FOLLOW_INTERVAL {
+                last_follow = Instant::now();
+                self.follow_default_output();
+            }
             self.skim_grain();
             if self.playback.is_none() && self.warm {
                 if !rested || self.warm_due.is_none() {
@@ -1101,6 +1109,19 @@ impl Control {
         // report their individual failures before this command's failure.
         self.drain_pending_commands();
         self.record_transport_result(result);
+    }
+
+    /// Moves a playing output to the system's default device once it changed
+    /// or its sound server restarted (Linux; a no-op elsewhere).
+    fn follow_default_output(&mut self) {
+        let Some(playback) = self.playback.as_mut() else {
+            return;
+        };
+        if playback.follow_default_output() {
+            let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            status.device = playback.device().map(|d| d.name.clone());
+            status.latency_us = playback.device().map(|d| d.latency_us());
+        }
     }
 
     /// Opens the output device. False (and a reported error) when none opens.

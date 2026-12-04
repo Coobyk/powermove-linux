@@ -10,9 +10,12 @@
 //! (cpal's own `playback` estimate adds the I/O buffer as well, which would
 //! put the clock a buffer late, about 10 ms at 512 frames.)
 
+#[cfg(not(target_os = "linux"))]
 use std::sync::Arc;
+#[cfg(not(target_os = "linux"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg(not(target_os = "linux"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::error::{AudioError, Result};
@@ -149,51 +152,6 @@ pub mod coreaudio {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn requested_buffer_frames(supported: &cpal::SupportedStreamConfig, sample_rate: u32) -> u32 {
-    let frames = if sample_rate > 96_000 {
-        512
-    } else if sample_rate > 48_000 {
-        256
-    } else {
-        64
-    };
-    match *supported.buffer_size() {
-        cpal::SupportedBufferSize::Range { min, max } => frames.clamp(min, max),
-        cpal::SupportedBufferSize::Unknown => 512,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_output_id(device: &cpal::Device) -> Option<u32> {
-    use std::hash::{Hash, Hasher};
-    let description = device.description().ok()?;
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    description.name().hash(&mut hash);
-    description.manufacturer().hash(&mut hash);
-    description.driver().hash(&mut hash);
-    description.address().hash(&mut hash);
-    format!(
-        "{:?}/{:?}/{:?}",
-        description.device_type(),
-        description.interface_type(),
-        description.direction()
-    )
-    .hash(&mut hash);
-    Some((hash.finish() as u32).max(1))
-}
-
-/// Linux backends do not expose a portable pre-open device-latency property
-/// through cpal. Their playback timestamp does measure queued-device delay;
-/// after subtracting the callback buffer it is the closest portable analogue
-/// of CoreAudio's device+stream latency. Until a stream has produced that
-/// measurement, one callback period is a conservative transport estimate.
-#[cfg(target_os = "linux")]
-fn linux_latency_estimate(config: &cpal::SupportedStreamConfig) -> (u32, u32, u32) {
-    let buffer = requested_buffer_frames(config, config.sample_rate());
-    (buffer, 0, buffer)
-}
-
 /// The default output device's id and its presentation latency in µs
 /// (device + stream latency), for following device changes. The latency is
 /// counted in the device's own frames, so it converts at that device's
@@ -213,14 +171,7 @@ pub fn default_output_state(rate: u32) -> Option<(u32, u32)> {
     }
     #[cfg(target_os = "linux")]
     {
-        let host = cpal::default_host();
-        let device = host.default_output_device()?;
-        let id = linux_output_id(&device)?;
-        let config = device.default_output_config().ok()?;
-        let (latency, _, _) = linux_latency_estimate(&config);
-        let device_rate = config.sample_rate().max(1);
-        let _ = rate;
-        Some((id, (latency as u64 * 1_000_000 / device_rate as u64) as u32))
+        crate::device_linux::default_output_state(rate)
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
     {
@@ -231,6 +182,14 @@ pub fn default_output_state(rate: u32) -> Option<(u32, u32)> {
 
 /// The default output device's format and latency.
 pub fn default_output_info() -> Result<DeviceInfo> {
+    #[cfg(target_os = "linux")]
+    return crate::device_linux::default_output_info();
+    #[cfg(not(target_os = "linux"))]
+    default_output_info_cpal()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_output_info_cpal() -> Result<DeviceInfo> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -247,9 +206,7 @@ pub fn default_output_info() -> Result<DeviceInfo> {
         .and_then(coreaudio::latency)
         .map(|(l, s, b, _)| (l, s, b))
         .unwrap_or((0, 0, 0));
-    #[cfg(target_os = "linux")]
-    let (latency, safety, buffer) = linux_latency_estimate(&config);
-    #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+    #[cfg(not(target_os = "macos"))]
     let (latency, safety, buffer) = (0, 0, 0);
     Ok(DeviceInfo {
         name,
@@ -261,9 +218,13 @@ pub fn default_output_info() -> Result<DeviceInfo> {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub use crate::device_linux::OutputStream;
+
 /// A running output stream. The callback receives the interleaved buffer,
 /// its channel count, and the host time (µs) of its first frame at the
 /// device output.
+#[cfg(not(target_os = "linux"))]
 pub struct OutputStream {
     stream: cpal::Stream,
     pub info: DeviceInfo,
@@ -273,6 +234,7 @@ pub struct OutputStream {
     overloads: Arc<AtomicU64>,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl OutputStream {
     pub fn open(
         mut callback: impl FnMut(&mut [f32], usize, u64) + Send + 'static,
@@ -335,36 +297,9 @@ impl OutputStream {
             info.safety_offset_frames = opened.safety_offset_frames;
             info.buffer_frames = opened.buffer_frames;
         }
-        #[cfg(target_os = "linux")]
-        if let cpal::BufferSize::Fixed(frames) = config.buffer_size {
-            info.buffer_frames = frames;
-            info.latency_frames = frames;
-        }
         stream
             .play()
             .map_err(|e| AudioError::Device(e.to_string()))?;
-        #[cfg(target_os = "linux")]
-        {
-            // ALSA/PipeWire/PulseAudio expose their real queued playback
-            // delay in the callback timestamp. Wait briefly for one callback
-            // and subtract the stream's I/O buffer, matching the latency
-            // semantics used by the CoreAudio path. Failure remains a
-            // conservative estimate rather than a stream-open error.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
-            while callbacks.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            if callbacks.load(Ordering::Relaxed) != 0 {
-                let measured_us = cpal_delay_us.load(Ordering::Relaxed);
-                let buffer_us =
-                    info.buffer_frames as u64 * 1_000_000 / info.sample_rate.max(1) as u64;
-                let latency_us = measured_us
-                    .saturating_sub(buffer_us)
-                    .min(u64::from(u32::MAX));
-                info.latency_frames = ((latency_us * info.sample_rate.max(1) as u64) / 1_000_000)
-                    .min(u64::from(u32::MAX)) as u32;
-            }
-        }
         Ok(OutputStream {
             stream,
             info,
@@ -410,6 +345,7 @@ impl OutputStream {
 /// WebAudio graph, it can request 64 frames through 48 kHz without putting
 /// mixing on that tighter deadline. Higher rates keep 256/512 frames.
 /// Clamp to the device's advertised range; unknown ranges use its default.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn interactive_buffer(supported: &cpal::SupportedBufferSize, sample_rate: u32) -> cpal::BufferSize {
     let frames = if sample_rate > 96_000 {
         512
@@ -454,22 +390,14 @@ impl crate::device_policy::DeviceProbe for SystemDeviceProbe {
         }
         #[cfg(target_os = "linux")]
         {
-            let host = cpal::default_host();
-            let Some(device) = host.default_output_device() else {
-                return Ok(None);
-            };
-            let Some(id) = linux_output_id(&device) else {
+            use crate::device_linux::{default_device, output_id};
+            let Some(id) = default_device().and_then(|(_, d)| output_id(&d)) else {
                 return Ok(None);
             };
             let info = default_output_info()?;
             // Detect a device switch during the configuration query; retry
             // on the next poll rather than committing a mixed snapshot.
-            let host = cpal::default_host();
-            if host
-                .default_output_device()
-                .and_then(|device| linux_output_id(&device))
-                != Some(id)
-            {
+            if default_device().and_then(|(_, d)| output_id(&d)) != Some(id) {
                 return Ok(None);
             }
             Ok(Some(crate::device_policy::DeviceSnapshot {
