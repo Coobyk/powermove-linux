@@ -11,6 +11,7 @@ the bundle would not start, or would start differently on another machine:
   (unless --no-rpath) none that reaches usr/lib
 - a shared library does not resolve with LD_LIBRARY_PATH unset, or an FFmpeg
   library resolves outside the bundle
+- WebKitGTK, GTK or GLib is bundled instead of left to the system
 - the resources, licences, desktop entry, icons, project type or build-info
   are missing or inconsistent, or the --dev marker does not match
 
@@ -32,6 +33,11 @@ RESOURCES = ("little-victory-deep.wav", "Credits.rtf", "Distortion Waves License
              "Pierre Icons License.txt")
 MIME = "application/vnd.powermove.project"
 TOOLS = ("desktop-integration", "doctor")
+# The system's, never bundled: WebKitGTK starts its page processes by absolute
+# path and GTK loads modules and schemas from the host; a copy in usr/lib
+# would be mixed with the host's at run time.
+HOST_ONLY = ("libwebkit2gtk-", "libjavascriptcoregtk-", "libgtk-3", "libgdk-3", "libglib-2.0",
+             "libgobject-2.0", "libgio-2.0", "libsoup-")
 
 
 def is_elf(path):
@@ -142,6 +148,11 @@ def audit(appdir, dev=False, ffmpeg=True, rpath=True):
                     problems.append(f"{rel}: FFmpeg's {name} loads from {target}, not the bundle")
                 elif name not in bundled:
                     system.add(name)
+
+    if libdir.is_dir():
+        for lib in sorted(libdir.iterdir()):
+            if lib.name.startswith(HOST_ONLY):
+                problems.append(f"usr/lib/{lib.name} must come from the system, not the bundle")
 
     # Desktop integration.
     entries = [appdir / f"{APP_ID}.desktop", usr / "share/applications" / f"{APP_ID}.desktop"]

@@ -46,7 +46,15 @@ for exe in powermove-native pm-store-helper pm-glsl-compiler ffmpeg ffprobe pm-c
     continue
   fi
   missing=$(env -u LD_LIBRARY_PATH ldd "$path" 2>/dev/null | awk '/not found/ {print $1}' | sort -u | tr '\n' ' ')
-  if [ -n "$missing" ]; then fail "$exe: missing shared libraries: $missing"
+  if [ -n "$missing" ]; then
+    fail "$exe: missing shared libraries: $missing"
+    for lib in $missing; do
+      case "$lib" in
+        libwebkit2gtk-4.1.so.0|libjavascriptcoregtk-4.1.so.0) echo "        install WebKitGTK 4.1: libwebkit2gtk-4.1-0 (Debian/Ubuntu), webkit2gtk4.1 (Fedora), webkit2gtk-4.1 (Arch)" ;;
+        libgtk-3.so.0|libgdk-3.so.0) echo "        install GTK 3: libgtk-3-0" ;;
+        libsoup-3.0.so.0) echo "        install libsoup 3: libsoup-3.0-0" ;;
+      esac
+    done
   else ok "$exe: every shared library resolves"; fi
 done
 
@@ -92,6 +100,24 @@ if [ -x "$ffmpeg" ]; then
       fi
     fi
   fi
+fi
+
+# Extension panels and pages are WebKitGTK 4.1 documents. The library and its
+# page processes (WebKitWebProcess, WebKitNetworkProcess) are the system's:
+# they start each other by absolute path and cannot live in a bundle.
+if env -u LD_LIBRARY_PATH ldd "$bindir/powermove-native" 2>/dev/null | grep -q 'libwebkit2gtk-4\.1\.so\.0'; then
+  echo "Extension panels"
+  if have_lib libwebkit2gtk-4.1.so.0; then ok "WebKitGTK 4.1 (libwebkit2gtk-4.1.so.0)"
+  else fail "WebKitGTK 4.1 is not installed (libwebkit2gtk-4.1-0): Powermove cannot start"; fi
+  case "${PM_WEBKIT_SANDBOX:-}" in
+    0) warn "PM_WEBKIT_SANDBOX=0: extension pages run without WebKit's sandbox" ;;
+    1) ok "PM_WEBKIT_SANDBOX=1: WebKit's sandbox is forced on" ;;
+    *)
+      if ! have bwrap; then warn "no bwrap (bubblewrap): extension pages run without WebKit's sandbox"
+      elif ! have xdg-dbus-proxy; then warn "no xdg-dbus-proxy: extension pages run without WebKit's sandbox"
+      elif bwrap --unshare-all --ro-bind / / true >/dev/null 2>&1; then ok "page sandbox: bubblewrap and xdg-dbus-proxy work"
+      else warn "bubblewrap cannot create a user namespace here (containers, or kernel.apparmor_restrict_unprivileged_userns=1): extension pages run without WebKit's sandbox"; fi ;;
+  esac
 fi
 
 echo "Desktop helpers"

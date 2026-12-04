@@ -24,6 +24,8 @@ packages=(
   libvulkan-dev mesa-vulkan-drivers vulkan-tools
   # audio
   libasound2-dev
+  # extension pages (WebKitGTK 4.1 on GTK 3; sandboxed with bubblewrap)
+  libwebkit2gtk-4.1-dev bubblewrap xdg-dbus-proxy
   # dev bundle: point powermove-native's runpath at the bundled FFmpeg;
   # ffmpeg/ffprobe are a system fallback for software-encoded exports
   patchelf ffmpeg
