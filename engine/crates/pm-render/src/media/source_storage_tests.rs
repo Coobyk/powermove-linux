@@ -1559,6 +1559,9 @@ fn idle_video_capacity_admits_still_prefetch_and_keeps_its_texture() {
     assert_eq!(media.image_bytes(), 0);
 }
 
+/// The fused path reads imported planes directly; the portable Linux import
+/// uploads lazily and always normalizes ([`ImportedFrame::progressive_yuv_codes`]).
+#[cfg(target_os = "macos")]
 #[test]
 fn fused_progressive_yuv_matches_two_pass_conversion() {
     use pm_media::frame::{Layout, PixelFormat, PlaneDesc, PlaneFormat};
