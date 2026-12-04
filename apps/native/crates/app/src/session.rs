@@ -1632,6 +1632,8 @@ impl Controller {
         // The profile's Appearance and Download Updates Automatically, from launch on.
         crate::appearance::follow(&kernel.state());
         crate::updates::follow(&kernel.state(), cx);
+        #[cfg(not(target_os = "macos"))]
+        pm_shell::refresh_appearance(cx);
         let events = kernel.subscribe();
         let (tx, rx) = async_channel::unbounded();
         let drag_feed = DragFeed::default();
@@ -1689,6 +1691,8 @@ impl Controller {
                                         force_panels = true;
                                         crate::appearance::follow(&v.kernel.state());
                                         crate::updates::follow(&v.kernel.state(), cx);
+                                        #[cfg(not(target_os = "macos"))]
+                                        pm_shell::refresh_appearance(cx);
                                     }
                                 }
                                 _ => {}

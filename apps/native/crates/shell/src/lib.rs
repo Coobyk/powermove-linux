@@ -96,8 +96,8 @@ pub use linux::open_editor_tab;
 pub(crate) use linux::open_settings;
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Finish, Gate, OpenUrls, left_button_held, open_editor, run, run_gated, run_integrated, smoke,
-    tokens,
+    Finish, Gate, OpenUrls, left_button_held, open_editor, refresh_appearance, run, run_gated,
+    run_integrated, scheme_override, set_scheme_override, smoke, tokens,
 };
 #[cfg(all(debug_assertions, target_os = "macos"))]
 pub use macos::capture_app;

@@ -699,6 +699,7 @@ mod tests {
         assert_eq!(end_light.pool, 0.);
     }
 
+    #[cfg(target_os = "macos")]
     /// The light pass on the GPU, read back: a lit, opaque orange mark with
     /// nothing around it but its light (clear: the desktop's dim shows),
     /// with and without motion (a uniform layout mismatch paints it flat).

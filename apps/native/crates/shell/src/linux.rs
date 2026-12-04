@@ -238,12 +238,58 @@ pub fn left_button_held() -> bool {
     gpui::left_mouse_button_held()
 }
 pub fn tokens() -> Tokens {
-    let scheme = match system_dark_mode() {
+    let scheme = scheme_override().unwrap_or(match system_dark_mode() {
         true => Scheme::Dark,
         false => Scheme::Light,
-    };
+    });
     let accessibility = native::settings();
     theme::tokens(scheme, accessibility)
+}
+/// Settings › General › Appearance's Light or Dark (`None`: Match System),
+/// the app's own in place of macOS's NSApp appearance.
+static SCHEME_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// An override set and not yet taken by the open windows.
+static APPEARANCE_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_scheme_override(scheme: Option<Scheme>) {
+    use std::sync::atomic::Ordering;
+    let v = match scheme {
+        None => 0,
+        Some(Scheme::Light) => 1,
+        Some(_) => 2,
+    };
+    if SCHEME_OVERRIDE.swap(v, Ordering::Relaxed) != v {
+        APPEARANCE_PENDING.store(true, Ordering::Relaxed);
+    }
+}
+/// The forced scheme: `PM_NATIVE_APPEARANCE` (development), else the
+/// profile's Appearance.
+pub fn scheme_override() -> Option<Scheme> {
+    match std::env::var("PM_NATIVE_APPEARANCE").as_deref() {
+        Ok("light") => return Some(Scheme::Light),
+        Ok("dark") => return Some(Scheme::Dark),
+        _ => {}
+    }
+    match SCHEME_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(Scheme::Light),
+        2 => Some(Scheme::Dark),
+        _ => None,
+    }
+}
+/// Every window takes a newly set Appearance, as each does when the
+/// desktop's colour scheme changes: editors rebuild their tokens, the rest
+/// redraw.
+pub fn refresh_appearance(cx: &mut App) {
+    if !APPEARANCE_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    for handle in cx.windows() {
+        if let Some(editor) = handle.downcast::<view::Editor>() {
+            let _ = editor.update(cx, |v, window, cx| v.follow_appearance(window, cx));
+        }
+        let _ = handle.update(cx, |_, window, _| window.refresh());
+    }
 }
 /// XDG/GTK dark-mode detection; Powermove defaults to dark when the portal is unavailable.
 pub fn system_dark_mode() -> bool {

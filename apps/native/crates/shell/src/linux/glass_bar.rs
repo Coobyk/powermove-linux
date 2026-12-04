@@ -1,9 +1,10 @@
 //! A floating pill of quiet actions over a panel (the timeline's change bar
 //! and the card under an opened cut). Linux has no system glass: GPUI draws
-//! the capsule on the floating surface with the menu elevation, a label (and
-//! a quieter second line), and the toolbar's quiet buttons, the capsule's
-//! rim a hairline as the glass edge. Text longer than its room fades out
-//! over its last [`FADE`] points, as AppKit's masked label does.
+//! the capsule on the floating surface with the menu elevation (nearly solid
+//! when transparency is available, opaque under Reduce Transparency), a label
+//! (and a quieter second line), and the toolbar's quiet buttons, the capsule's
+//! rim a hairline as the glass edge. Text longer than its room fades out over
+//! its last [`FADE`] points, as AppKit's masked label does.
 use crate::{kit::Recipes as _, symbol::Weight};
 use gpui::{prelude::*, *};
 use pm_design::{Elevation, Text, Tokens};
@@ -21,6 +22,9 @@ const SYMBOL_SEGMENT: f64 = 34.;
 /// A cut line's fade out at its end; the narrowest a cut line stands is
 /// three of these.
 const FADE: f64 = 20.;
+/// The floating fill's alpha over the panel when translucent: nearly solid,
+/// since nothing blurs what shows through.
+const GLASS_ALPHA: u32 = 0xf0;
 /// A two-line card's text block inset, top and bottom.
 const BLOCK_INSET: f64 = 7.;
 
@@ -188,7 +192,10 @@ impl Render for GlassBar {
         let (w, h) = self.size();
         let (label_h, detail_h) = self.line_heights();
         let (label, detail, color) = self.text.clone();
-        let floating = c.floating;
+        // Floating glass without a blur: the floating fill a little
+        // see-through (solid under Reduce Transparency).
+        let alpha = if t.translucent() { GLASS_ALPHA } else { 0xff };
+        let fill = rgba((c.floating << 8) | alpha);
         let line = |text: String, height: f64, cut: bool| {
             div()
                 .relative()
@@ -205,12 +212,13 @@ impl Render for GlassBar {
                             .right_0()
                             .h_full()
                             .w(px(FADE as f32))
-                            .bg(fade_out(floating)),
+                            .bg(fade_out(fill)),
                     )
                 })
         };
         let (label_cut, detail_cut) = self.cut;
         let text = div()
+            .relative()
             .flex()
             .flex_col()
             .flex_none()
@@ -275,7 +283,7 @@ impl Render for GlassBar {
                     .pl(px(LEAD as f32))
                     .pr(px(INSET as f32))
                     .gap(px((LEAD / 2.) as f32))
-                    .bg(rgb(c.floating))
+                    .bg(fill)
                     .rounded(px(self.size.1 as f32 / 2.))
                     .border_1()
                     .border_color(rgb(c.hairline))
@@ -290,20 +298,21 @@ impl Render for GlassBar {
 fn cut(width: f64, room: f64) -> bool {
     width > room + 0.5
 }
-/// The fade over a cut line's end: clear to the capsule's (opaque) fill,
-/// left to right.
-fn fade_out(fill: u32) -> Background {
+/// The fade over a cut line's end: clear to the capsule's fill, left to right.
+fn fade_out(fill: Rgba) -> Background {
+    let mut clear = fill;
+    clear.alpha = 0.;
     linear_gradient(
         90.,
-        linear_color_stop(crate::kit::ink(fill, 0.), 0.),
-        linear_color_stop(crate::kit::ink(fill, 1.), 1.),
+        linear_color_stop(clear, 0.),
+        linear_color_stop(fill, 1.),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{cut, fade_out};
-    use gpui::{Background, linear_color_stop, linear_gradient, rgb};
+    use gpui::{Background, linear_color_stop, linear_gradient, rgb, rgba};
     #[test]
     fn only_a_line_wider_than_its_room_is_cut() {
         assert!(!cut(0., 60.));
@@ -313,11 +322,12 @@ mod tests {
     }
     #[test]
     fn a_cut_line_fades_into_the_capsule_fill() {
-        let fade = fade_out(0x202020);
+        let fill = rgba(0x202020ff);
+        let fade = fade_out(fill);
         let expected = linear_gradient(
             90.,
-            linear_color_stop(crate::kit::ink(0x202020, 0.), 0.),
-            linear_color_stop(crate::kit::ink(0x202020, 1.), 1.),
+            linear_color_stop(rgba(0x20202000), 0.),
+            linear_color_stop(fill, 1.),
         );
         assert!(fade == expected);
         assert!(fade != Background::from(rgb(0x202020)));
