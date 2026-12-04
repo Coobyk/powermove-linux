@@ -74,27 +74,47 @@ impl SoftwareTools {
     /// The encoders `ffmpeg -encoders` lists, or `None` when it cannot be
     /// asked. Cached per executable.
     pub fn encoders(&self) -> Option<std::sync::Arc<Vec<String>>> {
+        self.cached_lines(&["-hide_banner", "-nostdin", "-encoders"])
+            .map(|listing| std::sync::Arc::new(encoder_names(&listing)))
+    }
+
+    /// Cached command output used for feature detection. FFmpeg builds differ
+    /// by distro version even when their executable path is the same.
+    fn cached_lines(&self, args: &[&str]) -> Option<std::sync::Arc<String>> {
         use std::collections::HashMap;
         use std::sync::{Arc, Mutex, OnceLock};
-        type Cache = Mutex<HashMap<PathBuf, Option<Arc<Vec<String>>>>>;
+        type Cache = Mutex<HashMap<(PathBuf, Vec<String>), Option<Arc<String>>>>;
         static CACHE: OnceLock<Cache> = OnceLock::new();
+        let key = (
+            self.ffmpeg.clone(),
+            args.iter().map(|a| (*a).to_string()).collect::<Vec<_>>(),
+        );
         let cache = CACHE.get_or_init(Default::default);
-        if let Some(found) = cache.lock().unwrap().get(&self.ffmpeg) {
+        if let Some(found) = cache.lock().unwrap().get(&key) {
             return found.clone();
         }
-        let listed = Command::new(&self.ffmpeg)
-            .args(["-hide_banner", "-nostdin", "-encoders"])
+        let output = Command::new(&self.ffmpeg)
+            .args(args)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| Arc::new(encoder_names(&String::from_utf8_lossy(&o.stdout))));
-        cache
-            .lock()
-            .unwrap()
-            .insert(self.ffmpeg.clone(), listed.clone());
-        listed
+            .and_then(|o| {
+                let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+                if text.trim().is_empty() {
+                    text = String::from_utf8_lossy(&o.stderr).into_owned();
+                }
+                (!text.trim().is_empty()).then_some(Arc::new(text))
+            });
+        cache.lock().unwrap().insert(key, output.clone());
+        output
+    }
+
+    /// Whether this FFmpeg's MOV/MP4 muxer accepts `-movie_timescale`. The
+    /// pinned FFmpeg does; older distro FFmpeg builds do not.
+    pub fn movie_timescale(&self) -> bool {
+        self.cached_lines(&["-hide_banner", "-h", "muxer=mp4"])
+            .is_some_and(|help| help.contains("-movie_timescale"))
     }
 }
 
@@ -407,7 +427,7 @@ impl SoftwareSink {
             "-an",
         ]);
         video_options(&mut cmd, spec, encoder);
-        mux_options(&mut cmd, spec)?;
+        mux_options(&tools, &mut cmd, spec)?;
         let video_path = scratch
             .0
             .join(format!("video.{}", spec.container.extension()));
@@ -521,7 +541,7 @@ impl SoftwareSink {
             if audio.codec == AudioCodec::Opus {
                 cmd.args(["-b:a", "160000"]);
             }
-            mux_options(&mut cmd, &self.spec)?;
+            mux_options(&self.tools, &mut cmd, &self.spec)?;
             private_file(self.output.temp_path())?;
             cmd.arg("-y").arg(self.output.temp_path());
             run(cmd, cancel, &self.scratch.0)?;
@@ -768,17 +788,14 @@ fn video_options(cmd: &mut Command, s: &ExportSpec, encoder: VideoEncoder) {
         cmd.args(["-chroma_sample_location", "topleft"]);
     }
 }
-fn mux_options(cmd: &mut Command, s: &ExportSpec) -> Result<(), Error> {
+fn mux_options(tools: &SoftwareTools, cmd: &mut Command, s: &ExportSpec) -> Result<(), Error> {
     if s.container.is_quicktime_family() {
         let timing = video_timing(s.rate)?;
-        cmd.args([
-            "-video_track_timescale",
-            &timing.timescale.to_string(),
-            "-movie_timescale",
-            &timing.timescale.to_string(),
-            "-movflags",
-            "+faststart+write_colr",
-        ]);
+        cmd.args(["-video_track_timescale", &timing.timescale.to_string()]);
+        if tools.movie_timescale() {
+            cmd.args(["-movie_timescale", &timing.timescale.to_string()]);
+        }
+        cmd.args(["-movflags", "+faststart+write_colr"]);
         if let Some(tc) = &s.timecode {
             cmd.args(["-timecode", &tc.format.format(tc.start_frame)]);
             if let Some(reel) = &tc.reel {
