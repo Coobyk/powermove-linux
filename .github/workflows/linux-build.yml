@@ -1,5 +1,5 @@
 name: Linux build
-# Compile check only: this workflow never publishes, tags or dispatches
+# Compile and bundle-layout checks only: this workflow never publishes, tags or dispatches
 # releases (see AGENTS.md — releases stay on release-v2.yml).
 on:
   push:
@@ -27,6 +27,12 @@ jobs:
             libavcodec-dev libavformat-dev libavutil-dev \
             libswscale-dev libswresample-dev \
             clang cmake ninja-build nasm libclang-dev
+      - name: Linux bundle layout (stand-in binaries, nothing is published)
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends patchelf python3-pil
+          cd apps/native
+          python3 -m unittest scripts/tests/test_linux_bundle.py
       - name: Rust toolchain
         run: rustup toolchain install 1.96.1 --profile minimal
       - name: Engine workspace cargo check

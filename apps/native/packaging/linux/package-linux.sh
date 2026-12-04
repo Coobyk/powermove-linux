@@ -360,9 +360,15 @@ mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 ARTIFACTS=("$BUNDLE.tar.gz")
 # Reproducible ordering and ownership: the archive depends on its contents only.
-tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$OUT_DIR/$BUNDLE.tar.gz" -C "$WORK" "$BUNDLE"
+# Same inputs and SOURCE_DATE_EPOCH give the same bytes.
+pack() {
+  local mtime=()
+  [ -n "${SOURCE_DATE_EPOCH:-}" ] && mtime=(--mtime="@$SOURCE_DATE_EPOCH")
+  tar --sort=name --owner=0 --group=0 --numeric-owner "${mtime[@]}" -cf - -C "$WORK" "$1" | gzip -n > "$OUT_DIR/$1.tar.gz"
+}
+pack "$BUNDLE"
 if [ -n "$SYMBOLS" ]; then
-  tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$OUT_DIR/$BUNDLE-symbols.tar.gz" -C "$WORK" "$BUNDLE-symbols"
+    pack "$BUNDLE-symbols"
   ARTIFACTS+=("$BUNDLE-symbols.tar.gz")
 fi
 if [ "$APPIMAGE_OUT" = 1 ]; then

@@ -88,38 +88,105 @@ Powermove's FFmpeg build lives in `$PM_FFMPEG_DIR`
   (`linux-run.sh` sets it).
 - The app runs the `ffmpeg`/`ffprobe` executables from `POWERMOVE_FFMPEG`'s
   directory, then `$PM_FFMPEG_DIR/bin`, then beside its own executable.
-- In the AppDir, `ffmpeg`, `ffprobe` and the libraries sit in `usr/bin` and
+- In a bundle, `ffmpeg`, `ffprobe` and the libraries sit in `usr/bin` and
   `usr/lib`, and `powermove-native`'s runpath is set to `$ORIGIN/../lib`, so it
   needs neither variable.
+- NVENC is compiled into this FFmpeg, but `libnvidia-encode.so.1` comes from the
+  installed NVIDIA driver and is loaded at encode time; it is never bundled.
+- The bundled FFmpeg is LGPL and has no libx264/libx265. Software H.264/HEVC
+  export uses a system `ffmpeg` from `PATH` when it has them.
 
-## Development AppDir
+## Bundles
+
+`apps/native/packaging/linux/package-linux.sh` assembles an AppDir from a built
+`powermove-native`. Nothing in it signs, uploads, tags or publishes.
 
 ```sh
+# development AppDir (runs only with --profile)
 apps/native/scripts/bundle-dev.sh "$CARGO_TARGET_DIR/debug/powermove-native" build/dev
 build/dev/Powermove/AppRun --profile "$HOME/Powermove Dev"
+
+# local release artifacts in dist/
+apps/native/packaging/linux/package-linux.sh \
+  --native "$CARGO_TARGET_DIR/release/powermove-native" --strip --smoke [--appimage]
 ```
 
+| Output | Written when |
+|---|---|
+| `powermove-<version>-linux-<arch>.tar.gz` | always (without `--dir`) |
+| `Powermove-<version>-<arch>.AppImage` | `--appimage`; needs `appimagetool` on `PATH` or in `$APPIMAGETOOL` |
+| `powermove-<version>-linux-<arch>-symbols.tar.gz` | `--strip`; the debug symbols of the stripped executables |
+| `SHA256SUMS` | always; check with `sha256sum -c SHA256SUMS` |
+
+The artifacts are unsigned local builds (`signed=no` in `build-info`). The
+tarball is reproducible for the same inputs when `SOURCE_DATE_EPOCH` is set.
+
 ```
-build/dev/Powermove/
-  AppRun                     sets LD_LIBRARY_PATH and PATH, runs usr/bin/powermove-native
+Powermove/
+  AppRun                     runs usr/bin/powermove-native; --pm-* commands below
+  com.trypowermove.Powermove.{desktop,png}, .DirIcon
   usr/bin/                   powermove-native, pm-store-helper, pm-glsl-compiler, ffmpeg, ffprobe
-  usr/lib/                   Powermove's FFmpeg shared libraries
-  usr/Info.plist             development marker (PMRequireProfile): runs only with --profile
-  usr/Resources/             notification sound, Credits.rtf, icon licences, transcribe/
+  usr/lib/                   Powermove's FFmpeg shared libraries, other bundled libraries
+  usr/Info.plist             --dev only: development marker (PMRequireProfile)
+  usr/Resources/             notification sound, Credits.rtf, icon licences, transcribe/,
+                             claude/bin/claude and codex/ when given
+  usr/libexec/powermove/     desktop-integration, doctor
   usr/share/licenses/ffmpeg/ NOTICE.txt, manifest.json, component licences
-  usr/share/{applications,metainfo,icons}/, powermove.desktop, powermove.png
+  usr/share/                 applications, metainfo, mime/packages, icons/hicolor,
+                             powermove/build-info
 ```
 
-`usr/Resources` and `usr/Info.plist` mirror `Powermove.app/Contents/` because the
-app looks for them relative to its executable (`<exe>/../Resources`,
-`<exe>/../Info.plist`). FFmpeg is staged through
-`engine/third_party/ffmpeg/package.sh`, which verifies the build (licence,
-linkage, checksums) first. The speech-to-text runtime is copied into
-`usr/Resources/transcribe` when `PM_TRANSCRIBE_RUNTIME` points at one.
+- `usr/Resources` and `usr/Info.plist` mirror `Powermove.app/Contents/` because
+  the app looks for them relative to its executable (`<exe>/../Resources`,
+  `<exe>/../Info.plist`).
+- `AppRun` sets neither `LD_LIBRARY_PATH` nor `PATH`. Executables carry the
+  runpath `$ORIGIN/../lib` and libraries `$ORIGIN`, so the tree runs from any
+  directory and the programs it starts (file dialogs, agents) see an unchanged
+  environment. Packaging fails without `patchelf`.
+- FFmpeg is staged through `engine/third_party/ffmpeg/package.sh`, which
+  verifies the build (licence, linkage, checksums) first.
+- The speech-to-text runtime is copied into `usr/Resources/transcribe` when
+  `PM_TRANSCRIBE_RUNTIME` points at one. `--claude-runtime FILE` and
+  `--codex-vendor DIR` pre-bundle agent runtimes; otherwise they download on
+  first sign-in, as on macOS.
+- App and document icons come from the macOS `icon.icns` and `document.icns`.
+  The 16, 24 and 48 px sizes need Python's Pillow at packaging time.
+- Every bundle is checked by `apps/native/scripts/audit-linux-bundle.py`
+  (helpers, runpaths, library resolution with no `LD_LIBRARY_PATH`, desktop
+  files, icons, development marker). `--smoke` also runs `AppRun --smoke` from
+  the staged tree.
 
-Without `--dir`, `package-linux.sh --native <binary>` writes
-`dist/powermove-<version>-linux-<arch>.tar.gz` with the same tree and no
-development marker. It is not signed or published.
+### Commands of a bundle
+
+| Command | Effect |
+|---|---|
+| `AppRun [project.pmv]` | starts Powermove |
+| `AppRun --pm-doctor` | checks this machine: libraries, glibc, Vulkan, display, encoders (NVENC, VAAPI, software), dialogs, keyring. Exits non-zero only when the app cannot start |
+| `AppRun --pm-desktop-install` | adds the menu entry, the `.pmv` file type, icons and a `powermove` command for the current user (`~/.local/share`, `~/.local/bin`) |
+| `AppRun --pm-desktop-uninstall` | removes them |
+| `AppRun --pm-cli ...` | runs the bundled `pm-cli`, when the bundle has one |
+
+The AppImage takes the same arguments. Run the install command again after
+moving the bundle: the menu entry holds its absolute path. An AppImage needs
+FUSE 2 (`libfuse2`), or `--appimage-extract-and-run`.
+
+### What a bundle needs from the machine
+
+A bundle carries Powermove's FFmpeg and nothing else from the build machine.
+The host supplies (Ubuntu package names):
+
+- glibc at least as new as the build machine's (`glibc_min` in
+  `usr/share/powermove/build-info`). Build on the oldest distribution you support.
+- a Vulkan driver: NVIDIA's proprietary driver, or `mesa-vulkan-drivers`
+- `libxcb1`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libwayland-client0`,
+  `libasound2`, `libfontconfig1`, `libfreetype6`, `libssl3`, `libzstd1`
+- `libva2`, `libva-drm2` when the FFmpeg build had VAAPI enabled
+- file dialogs: `xdg-desktop-portal` with a backend, or `zenity`/`kdialog`
+- secrets: a Secret Service keyring (`gnome-keyring`, KWallet)
+- optional: NVIDIA's `libnvidia-encode1` for NVENC export, system `ffmpeg` with
+  libx264/libx265 for software H.264/HEVC export
+
+`AppRun --pm-doctor` reports which of these are missing.
 
 ## GPU acceleration
 

@@ -115,11 +115,16 @@ class LinuxBundle(unittest.TestCase):
 
     def test_archive_and_checksums(self):
         out = self.root / "dist"
-        result = subprocess.run(
-            [PACKAGE, "--native", self.build / "powermove-native", "--no-ffmpeg", "--version", "9.8.7",
-             "--arch", "x86_64", "--out", out], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
         name = "powermove-9.8.7-linux-x86_64.tar.gz"
+        env = dict(os.environ, SOURCE_DATE_EPOCH="1700000000")
+        digests = []
+        for _ in range(2):  # reproducible for a fixed SOURCE_DATE_EPOCH
+            result = subprocess.run(
+                [PACKAGE, "--native", self.build / "powermove-native", "--no-ffmpeg", "--version", "9.8.7",
+                 "--arch", "x86_64", "--out", out], capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            digests.append((out / name).read_bytes())
+        self.assertEqual(digests[0], digests[1])
         sums = (out / "SHA256SUMS").read_text().splitlines()
         self.assertEqual(len(sums), 1)
         self.assertTrue(sums[0].endswith("  " + name))
