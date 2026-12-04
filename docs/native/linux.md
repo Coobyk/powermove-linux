@@ -105,7 +105,7 @@ build/dev/Powermove/
   usr/bin/                   powermove-native, pm-store-helper, pm-glsl-compiler, ffmpeg, ffprobe
   usr/lib/                   Powermove's FFmpeg shared libraries
   usr/Info.plist             development marker (PMRequireProfile): runs only with --profile
-  usr/Resources/             notification sound, Credits.rtf, icon licences, transcribe/
+  usr/Resources/             notification sound, Credits.rtf, icon licences, transcribe/, vision/
   usr/share/licenses/ffmpeg/ NOTICE.txt, manifest.json, component licences
   usr/share/{applications,metainfo,icons}/, powermove.desktop, powermove.png
 ```
@@ -120,6 +120,23 @@ linkage, checksums) first. The speech-to-text runtime is copied into
 Without `--dir`, `package-linux.sh --native <binary>` writes
 `dist/powermove-<version>-linux-<arch>.tar.gz` with the same tree and no
 development marker. It is not signed or published.
+
+## Face and body detection
+
+macOS uses Vision. Off macOS, `pm-vision` runs two ONNX models in process
+through tract: YuNet for faces (MIT) and NanoDet-Plus people, cut to head and
+shoulders, for upper bodies (Apache-2.0). Boxes are the same `[x0, y0, x1, y1]`
+top-left fractions and go through the same merge in `faces.rs`; text boxes still
+come from Tesseract. Provenance and hashes are in `apps/native/crates/vision/MODELS.md`.
+
+Models are looked up in `PM_VISION_MODELS`, `<exe>/../Resources/vision`,
+`<exe>/../share/powermove/vision` and `$XDG_CACHE_HOME/powermove/vision`
+(default `~/.cache/powermove/vision`). A missing one is fetched once with curl
+into the cache and checked against its SHA-256; `PM_VISION_DOWNLOAD=0` stops
+that. `apps/native/scripts/linux-vision-models.sh [dir]` prefetches both, and
+`package-linux.sh` stages verified cached copies into `usr/Resources/vision`.
+Without a model a detector finds nothing and says why once on stderr, as
+macOS does when Vision fails.
 
 ## GPU acceleration
 
