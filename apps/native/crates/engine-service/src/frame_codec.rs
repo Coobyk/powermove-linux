@@ -6,7 +6,8 @@
 //! A frame is cut into stripes of [`STRIPE_ROWS`] rows, each coded on its
 //! own so reads decode them in parallel: every channel's 16-bit values
 //! become the wrapping difference from the pixel to their left, split into
-//! two byte planes (low first), then LZFSE (Apple's Compression framework).
+//! two byte planes (low first), then LZFSE (Apple's Compression framework;
+//! DEFLATE on Linux, whose caches are never shared with a Mac).
 //! Flat and smoothly varying areas (most of a motion graphics frame, and
 //! every transparent pixel) shrink to a few bytes; the decoded bytes are
 //! exactly the stored ones.
@@ -19,6 +20,7 @@ const LZFSE: i32 = 0x801;
 /// Stripes coded or decoded at once.
 const THREADS: usize = 4;
 
+#[cfg(target_os = "macos")]
 #[link(name = "compression")]
 unsafe extern "C" {
     fn compression_encode_buffer(
@@ -37,6 +39,56 @@ unsafe extern "C" {
         scratch: *mut std::ffi::c_void,
         algorithm: i32,
     ) -> usize;
+}
+
+/// Linux codes stripes with DEFLATE behind the Compression framework's
+/// buffer contract: the coded length, or 0 when it fails or does not fit.
+#[cfg(not(target_os = "macos"))]
+unsafe fn compression_encode_buffer(
+    dst: *mut u8,
+    dst_size: usize,
+    src: *const u8,
+    src_size: usize,
+    _scratch: *mut std::ffi::c_void,
+    _algorithm: i32,
+) -> usize {
+    // SAFETY: the caller passes buffers valid for the sizes given.
+    let (dst, src) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(dst, dst_size),
+            std::slice::from_raw_parts(src, src_size),
+        )
+    };
+    let coded = miniz_oxide::deflate::compress_to_vec(src, 1);
+    if coded.len() >= dst.len() {
+        return 0;
+    }
+    dst[..coded.len()].copy_from_slice(&coded);
+    coded.len()
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn compression_decode_buffer(
+    dst: *mut u8,
+    dst_size: usize,
+    src: *const u8,
+    src_size: usize,
+    _scratch: *mut std::ffi::c_void,
+    _algorithm: i32,
+) -> usize {
+    // SAFETY: the caller passes buffers valid for the sizes given.
+    let (dst, src) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(dst, dst_size),
+            std::slice::from_raw_parts(src, src_size),
+        )
+    };
+    match miniz_oxide::inflate::decompress_to_vec_with_limit(src, dst.len()) {
+        Ok(planes) => {
+            dst[..planes.len()].copy_from_slice(&planes);
+            planes.len()
+        }
+        Err(_) => 0,
+    }
 }
 
 /// Bytes of one value (a half float).

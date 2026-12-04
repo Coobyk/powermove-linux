@@ -57,6 +57,7 @@ core-graphics-types = "0.2"
 block = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+miniz_oxide = "0.9"
 wgpu = { version = "30", default-features = false, features = ["vulkan"] }
 wgpu-hal = { version = "30", features = ["vulkan"] }
 
