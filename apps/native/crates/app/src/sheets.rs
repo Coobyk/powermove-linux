@@ -7,23 +7,26 @@ pub use sheets_macos::*;
 
 #[cfg(not(target_os = "macos"))]
 mod linux {
+    use super::presenter;
     use crate::dialogs::{Surface, sheet_layout::native::Sheet};
     use std::collections::BTreeMap;
 
     pub type SheetParts = (Sheet, BTreeMap<String, crate::surfaces::sheet_layout::native::Retained<crate::surfaces::sheet_layout::native::NSTextField>>);
 
-    /// A presented Linux sheet. Until the GPUI sheet chrome lands it is a
-    /// synchronous value store with the exact OpenSheet API used by callers.
+    /// A presented Linux sheet: a GPUI dialog window over the active window
+    /// (see `presenter`), sending the same control ids as the AppKit sheet.
     pub struct OpenSheet {
         pub sheet: Sheet,
         seeded: BTreeMap<String, String>,
         pub actions: async_channel::Receiver<String>,
+        key: u64,
     }
     impl OpenSheet {
-        pub fn present((sheet, _descriptions): SheetParts, _owner: &crate::platform::NSWindow, _first: Option<&str>) -> Self {
-            let (_tx, actions) = async_channel::unbounded();
+        pub fn present((sheet, _descriptions): SheetParts, _owner: &crate::platform::NSWindow, first: Option<&str>) -> Self {
+            let (tx, actions) = async_channel::unbounded();
             let seeded = sheet.values.lock().unwrap().clone();
-            Self { sheet, seeded, actions }
+            let key = presenter::present(sheet.clone(), first, tx);
+            Self { sheet, seeded, actions, key }
         }
         pub fn use_sheet_keys(&self) {}
         pub fn describe(&self, _id: &str, _text: &str, _rgb: u32) {}
@@ -36,9 +39,11 @@ mod linux {
         }
         pub fn select(&self, id: &str, index: usize) {
             if let Some(control) = self.sheet.controls.get(id) { control.select(index); }
+            refresh();
         }
         pub fn set_text(&self, id: &str, value: &str) {
             self.sheet.values.lock().unwrap().insert(id.to_owned(), value.to_owned());
+            refresh();
         }
         pub fn enable(&self, id: &str, enabled: bool) {
             if let Some(button) = self.sheet.buttons.get(id) { button.setEnabled(enabled); }
@@ -47,8 +52,12 @@ mod linux {
             let now = self.text(id);
             (self.seeded.get(id) != Some(&now)).then_some(now)
         }
-        pub fn close(&self) {}
+        pub fn close(&self) {
+            presenter::close(self.key);
+        }
     }
+
+    pub use presenter::{install, refresh};
 
     /// `#RGB` or `#RRGGBB`. Anything else leaves a well unseeded.
     pub fn hex_colour(hex: &str) -> Option<u32> {
@@ -93,3 +102,6 @@ mod linux {
 }
 #[cfg(not(target_os = "macos"))]
 pub use linux::*;
+#[cfg(not(target_os = "macos"))]
+#[path = "sheets_linux.rs"]
+mod presenter;

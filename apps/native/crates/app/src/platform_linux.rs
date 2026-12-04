@@ -135,11 +135,7 @@ fn zenity_open(
     if !output.status.success() {
         return vec![];
     }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(PathBuf::from)
-        .collect()
+    chooser_paths(&String::from_utf8_lossy(&output.stdout))
 }
 
 fn kdialog_open(
@@ -167,7 +163,11 @@ fn kdialog_open(
     if folders && !files {
         command.arg("--getexistingdirectory").arg(&start);
     } else if multiple {
-        command.arg("--getopenfilenames").arg(&start).arg(&filter);
+        command
+            .arg("--getopenfilenames")
+            .arg(&start)
+            .arg(&filter)
+            .arg("--separate-output");
     } else {
         command.arg("--getopenfilename").arg(&start).arg(&filter);
     }
@@ -178,9 +178,15 @@ fn kdialog_open(
     if !output.status.success() {
         return vec![];
     }
-    String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .filter(|part| !part.is_empty())
+    chooser_paths(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// One chosen path per line; spaces inside a path belong to the path.
+fn chooser_paths(stdout: &str) -> Vec<PathBuf> {
+    stdout
+        .lines()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .filter(|line| !line.trim().is_empty())
         .map(PathBuf::from)
         .collect()
 }
@@ -872,5 +878,22 @@ mod open_url_tests {
         assert!(!super::opens_urls(true, true));
         assert!(super::opens_urls(false, false));
         assert!(super::open_url("https://example.com/never-opened"));
+    }
+}
+
+#[cfg(test)]
+mod chooser_tests {
+    use std::path::PathBuf;
+
+    #[test]
+    fn chosen_paths_keep_their_spaces() {
+        assert_eq!(
+            super::chooser_paths("/home/a/My Clips/one take.mov\n/tmp/b.mp4\n\n"),
+            [
+                PathBuf::from("/home/a/My Clips/one take.mov"),
+                PathBuf::from("/tmp/b.mp4")
+            ]
+        );
+        assert!(super::chooser_paths("\n").is_empty());
     }
 }
