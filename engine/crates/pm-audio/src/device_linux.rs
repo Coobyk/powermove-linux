@@ -302,7 +302,7 @@ where
     // Sized for the requested period; a larger backend buffer grows it once.
     let frames = match config.buffer_size {
         cpal::BufferSize::Fixed(f) => f as usize,
-        cpal::BufferSize::Default => 4096,
+        cpal::BufferSize::Default => 8192,
     };
     let mut scratch = vec![0f32; frames * 2 * channels];
     let data = shared.clone();
@@ -315,13 +315,20 @@ where
             }
             let mix = &mut scratch[..out.len()];
             data.render(&mut filter, mix, channels, info);
-            for (o, s) in out.iter_mut().zip(mix.iter()) {
-                *o = T::from_sample(s.clamp(-1.0, 1.0));
-            }
+            convert(mix, out);
         },
         move |e| errors.error(e),
         None,
     )
+}
+
+/// Converts the f32 mix to a device format, clipping to full scale (an
+/// integer device has no headroom; NaN becomes silence).
+pub fn convert<T: cpal::FromSample<f32>>(mix: &[f32], out: &mut [T]) {
+    for (o, &s) in out.iter_mut().zip(mix) {
+        let s = if s.is_nan() { 0.0 } else { s.clamp(-1.0, 1.0) };
+        *o = <T as cpal::FromSample<f32>>::from_sample_(s);
+    }
 }
 
 fn build_format(
@@ -685,6 +692,26 @@ mod tests {
             requested_buffer(Alsa, &Unknown, 48_000),
             cpal::BufferSize::Default
         );
+    }
+
+    #[test]
+    fn integer_devices_get_full_scale_clipped_samples() {
+        let mix = [0.0f32, 1.0, -1.0, 0.5, 2.0, -3.0, f32::NAN];
+        let mut i16s = [0i16; 7];
+        convert(&mix, &mut i16s);
+        assert_eq!(i16s, [0, i16::MAX, i16::MIN, 16384, i16::MAX, i16::MIN, 0]);
+        let mut u8s = [0u8; 7];
+        convert(&mix, &mut u8s);
+        assert_eq!(u8s, [128, 255, 0, 192, 255, 0, 128]);
+        let mut u16s = [0u16; 7];
+        convert(&mix, &mut u16s);
+        assert_eq!(u16s[..3], [32768, u16::MAX, 0]);
+        let mut i32s = [0i32; 7];
+        convert(&mix, &mut i32s);
+        assert_eq!(i32s[..3], [0, i32::MAX, i32::MIN]);
+        let mut f64s = [1f64; 7];
+        convert(&mix, &mut f64s);
+        assert_eq!(f64s, [0.0, 1.0, -1.0, 0.5, 1.0, -1.0, 0.0]);
     }
 
     #[test]
