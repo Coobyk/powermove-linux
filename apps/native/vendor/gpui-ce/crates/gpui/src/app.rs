@@ -3196,6 +3196,9 @@ pub struct KeystrokeEvent {
 
     /// The context stack at the time
     pub context_stack: Vec<KeyContext>,
+
+    /// Whether the key was already down (an auto-repeat of a held key).
+    pub is_held: bool,
 }
 
 /// A mutable reference to an entity owned by GPUI

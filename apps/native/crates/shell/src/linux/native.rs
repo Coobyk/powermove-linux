@@ -594,6 +594,27 @@ impl Popup {
     }
 }
 
+/// The command that asks a window's loop to deliver the keys let go.
+pub const REPLAY_KEYS: &str = "shellLinuxReplayKeys";
+/// The command that asks a window's loop to run its queued [`WindowOp`]s.
+pub const WINDOW_OPS: &str = "shellLinuxWindowOps";
+const CONTRIBUTED: &str = "contributed\u{1f}";
+
+/// What a window is asked to do by code that has no GPUI window at hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowOp {
+    Activate,
+    Close,
+}
+
+/// The keymap in use plus the menu bar's own keys, which Linux has no menu
+/// bar to match.
+fn linux_keymap(mut table: Vec<crate::keyboard::Binding>) -> Vec<crate::keyboard::Binding> {
+    let fallbacks = crate::linux::keys::menu_fallbacks(&table);
+    table.extend(fallbacks);
+    table
+}
+
 pub struct Host {
     pub window: std::sync::Arc<NativeWindow>,
     pub gpui: NativeView,
@@ -634,7 +655,13 @@ pub struct Host {
     sender: async_channel::Sender<Command>,
     menu_state: RefCell<Option<MenuState>>,
     resolver: RefCell<Resolver>,
-    releases: Rc<RefCell<HashMap<u16, Command>>>,
+    releases: Rc<RefCell<HashMap<String, Command>>>,
+    next_token: Cell<u64>,
+    /// Presses the resolver still decides on, by token.
+    key_events: RefCell<HashMap<u64, gpui::KeyDownEvent>>,
+    /// Presses the resolver let go, waiting to reach the focused view.
+    replays: RefCell<std::collections::VecDeque<(u64, gpui::KeyDownEvent)>>,
+    window_ops: RefCell<Vec<WindowOp>>,
     staged_native_panels: RefCell<Option<NativePanelGeometry>>,
     export_activity: Cell<Option<ExportActivity>>,
     agent_status: RefCell<AgentStatus>,
@@ -667,7 +694,7 @@ impl Host {
         let mut gpui = NativeView::default();
         gpui.set_layer(layer.clone());
         let host = Self {
-            window: std::sync::Arc::new(NativeWindow::new("editor")),
+            window: std::sync::Arc::new(NativeWindow::new(format!("editor-{}", layer.id()))),
             gpui,
             viewer_rect: Default::default(),
             viewer_split: Cell::new(1),
@@ -705,8 +732,12 @@ impl Host {
             document: RefCell::new(("Untitled".into(), String::new())),
             sender,
             menu_state: RefCell::new(None),
-            resolver: RefCell::new(Resolver::default()),
+            resolver: RefCell::new(Resolver::with(linux_keymap(crate::keymap::current()))),
             releases: Default::default(),
+            next_token: Cell::new(0),
+            key_events: Default::default(),
+            replays: Default::default(),
+            window_ops: Default::default(),
             staged_native_panels: RefCell::new(None),
             export_activity: Cell::new(None),
             agent_status: RefCell::new(AgentStatus::default()),
@@ -787,15 +818,130 @@ impl Host {
         }
         self.tokens = tokens;
     }
-    pub fn replayed(&mut self, _token: u64) {}
+    pub fn replayed(&mut self, token: u64) {
+        let effects = self.resolver.borrow_mut().replayed(token);
+        self.effects(effects);
+    }
+    /// A key press in this window. True: the shell keeps it (a command is
+    /// deciding on it, or it waits its turn behind one); false: no shortcut
+    /// takes it and it goes on to the focused view now.
+    pub fn key_down(&mut self, event: &gpui::KeyDownEvent, field: bool) -> bool {
+        let k = &event.keystroke;
+        let mods = crate::linux::keys::Mods {
+            control: k.modifiers.control,
+            platform: k.modifiers.platform,
+            alt: k.modifiers.alt,
+            shift: k.modifiers.shift,
+        };
+        let chord = crate::linux::keys::chord(&k.key, mods, &self.resolver.borrow().bindings);
+        let token = self.next_token.get() + 1;
+        self.next_token.set(token);
+        self.key_events.borrow_mut().insert(token, event.clone());
+        let effects = self.resolver.borrow_mut().submit(crate::keyboard::Key {
+            token,
+            chord,
+            field,
+            repeat: event.is_held,
+            up: false,
+            compat: false,
+        });
+        self.effects(effects);
+        let passes = self
+            .replays
+            .borrow()
+            .front()
+            .is_some_and(|(t, _)| *t == token);
+        if passes {
+            self.replays.borrow_mut().pop_front();
+            self.replayed(token);
+        }
+        !passes
+    }
+    /// The key came up: the command waiting on its release goes now.
+    pub fn key_up(&self, key: &str) {
+        if let Some(command) = self.releases.borrow_mut().remove(key) {
+            let _ = self.sender.try_send(command);
+        }
+    }
+    /// The window stopped being key: a held key never comes up here.
+    pub fn release_held_keys(&self) {
+        for (_, command) in self.releases.borrow_mut().drain() {
+            let _ = self.sender.try_send(command);
+        }
+    }
+    /// The next press the resolver let go, for the window to deliver;
+    /// [`Self::replayed`] follows its delivery.
+    pub fn take_replay(&self) -> Option<(u64, gpui::KeyDownEvent)> {
+        self.replays.borrow_mut().pop_front()
+    }
+    fn effects(&self, effects: Vec<crate::keyboard::Effect>) {
+        use crate::keyboard::{Class, Effect};
+        for effect in effects {
+            match effect {
+                Effect::Dispatch {
+                    token,
+                    command,
+                    args,
+                    class,
+                } => {
+                    crate::telemetry::command(&command, pm_telemetry::Via::Shortcut);
+                    let _ = self.sender.try_send(Command {
+                        name: command,
+                        args,
+                        token: Some(token),
+                    });
+                    if class == Class::NeverDeclines {
+                        self.key_events.borrow_mut().remove(&token);
+                    }
+                }
+                Effect::Replay(token) => match self.key_events.borrow_mut().remove(&token) {
+                    Some(event) => {
+                        self.replays.borrow_mut().push_back((token, event));
+                        // The window's command loop delivers it.
+                        let _ = self.sender.try_send(Command {
+                            name: REPLAY_KEYS.into(),
+                            args: vec![],
+                            token: None,
+                        });
+                    }
+                    None => {
+                        let next = self.resolver.borrow_mut().replayed(token);
+                        self.effects(next);
+                    }
+                },
+                Effect::Consumed(token) => {
+                    self.key_events.borrow_mut().remove(&token);
+                }
+            }
+        }
+    }
+    /// An open menu's turn at a key press. True: the menu took it.
+    pub fn menu_key(&mut self, _keystroke: &gpui::Keystroke) -> bool {
+        false
+    }
+    pub fn close_menu(&self) {}
+    /// Asks the window's command loop to run `op` (it has the GPUI window).
+    pub fn window_op(&self, op: WindowOp) {
+        self.window_ops.borrow_mut().push(op);
+        let _ = self.sender.try_send(Command {
+            name: WINDOW_OPS.into(),
+            args: vec![],
+            token: None,
+        });
+    }
+    pub fn take_window_ops(&self) -> Vec<WindowOp> {
+        std::mem::take(&mut *self.window_ops.borrow_mut())
+    }
+    pub fn window_id(&self) -> u64 {
+        self.window_id.get()
+    }
     pub fn flush_typing(_host: &Rc<RefCell<Self>>) {}
     pub(crate) fn shell_owns_history(&self) -> bool {
         false
     }
     pub fn resolve(&mut self, token: u64, handled: bool) {
-        if handled {
-            self.replayed(token);
-        }
+        let effects = self.resolver.borrow_mut().resolve(token, handled);
+        self.effects(effects);
     }
     pub fn viewer_transform(&mut self, dimensions: [f64; 2], zoom: Option<f64>, pan: [f64; 2]) {
         *self.viewer_transform.borrow_mut() = Some((dimensions, zoom, pan));
@@ -864,9 +1010,8 @@ impl Host {
             && dims[0] > 0.
             && dims[1] > 0.
         {
-            let scale = zoom.unwrap_or_else(|| {
-                (f64::from(slot.w) / dims[0]).min(f64::from(slot.h) / dims[1])
-            });
+            let scale = zoom
+                .unwrap_or_else(|| (f64::from(slot.w) / dims[0]).min(f64::from(slot.h) / dims[1]));
             let w = (dims[0] * scale) as f32;
             let h = (dims[1] * scale) as f32;
             return crate::layout::Rect {
@@ -898,10 +1043,21 @@ impl Host {
         zoom_limit(dimensions, 2.)
     }
     pub fn add_bindings(&mut self, bindings: impl IntoIterator<Item = crate::keyboard::Binding>) {
-        let _ = bindings.into_iter().count();
+        self.resolver.borrow_mut().bindings.extend(bindings);
     }
+    /// Replaces the table in place: keys already waiting keep their turn.
     pub fn set_keymap(&mut self, table: Vec<crate::keyboard::Binding>) {
-        *self.resolver.borrow_mut() = Resolver::with(table);
+        let contributed: Vec<_> = self
+            .resolver
+            .borrow()
+            .bindings
+            .iter()
+            .filter(|b| b.id.starts_with(CONTRIBUTED))
+            .cloned()
+            .collect();
+        let mut table = linux_keymap(table);
+        table.extend(contributed);
+        self.resolver.borrow_mut().bindings = table;
     }
     pub fn record_next_key(&mut self, _on: bool) {}
     pub fn set_contributed_bindings(
@@ -909,13 +1065,13 @@ impl Host {
         owner: &str,
         bindings: impl IntoIterator<Item = crate::keyboard::Binding>,
     ) {
-        let owned: Vec<_> = bindings.into_iter().collect();
-        if owned.is_empty() && owner.is_empty() {
-            return;
-        }
-        // Linux menus are portable GPUI menus; extension bindings are retained
-        // by the app and re-published through `set_keymap`.
-        let _ = (owner, owned);
+        let prefix = format!("{CONTRIBUTED}{owner}\u{1f}");
+        let mut resolver = self.resolver.borrow_mut();
+        resolver.bindings.retain(|b| !b.id.starts_with(&prefix));
+        resolver.bindings.extend(bindings.into_iter().map(|mut b| {
+            b.id = format!("{prefix}{}", b.id);
+            b
+        }));
     }
     pub fn viewer_layer(&self) -> ViewerLayer {
         self.layer.clone()
@@ -1010,12 +1166,25 @@ impl Host {
     }
     pub fn prompt_workspace_name(&self, _workspace: &str) {}
     pub fn edit_workspace_definition(&self, _json: &str) {}
+    /// Sends `name` once when the key that sent the pending `token` comes up
+    /// (or the window stops being key). False: the token has no key event.
     pub fn on_release(&self, token: u64, name: &str, args: Vec<Value>) -> bool {
-        let _ = self.sender.try_send(Command {
-            name: name.into(),
-            args,
-            token: Some(token),
-        });
+        let Some(key) = self
+            .key_events
+            .borrow()
+            .get(&token)
+            .map(|e| e.keystroke.key.clone())
+        else {
+            return false;
+        };
+        self.releases.borrow_mut().insert(
+            key,
+            Command {
+                name: name.into(),
+                args,
+                token: None,
+            },
+        );
         true
     }
     pub fn send_command(&self, name: &str, args: Vec<Value>) {
@@ -1186,7 +1355,16 @@ pub fn composer_passes<R>(_responder: &R, _name: &str) -> bool {
     false
 }
 pub fn flush_typing() {}
-pub fn send_menu_command(_name: &str) {}
+/// Sends `name` to the current editor exactly as its menu item would.
+/// `name`, or `name/arg/arg…` for a command with string arguments.
+pub fn send_menu_command(name: &str) {
+    let mut parts = name.split('/');
+    let name = parts.next().unwrap_or_default();
+    if let Some(host) = crate::linux::hosts().last() {
+        host.borrow()
+            .send_command(name, parts.map(Value::from).collect());
+    }
+}
 pub fn check_view3d(_on: &dyn Fn(&str, &str) -> bool) {}
 pub fn editor_window_tabbing<W>(_window: &W) {}
 pub fn apply_tabs_mode(tabs: bool) {
@@ -1194,12 +1372,32 @@ pub fn apply_tabs_mode(tabs: bool) {
 }
 pub fn merge_all_windows<W>(_into: Option<&W>) {}
 pub fn show_in_tab_group<W>(_window: &W) {}
-pub fn request_close<W>(_window: &W) {}
-pub fn front_window_id() -> Option<u64> {
-    None
+fn host_of_window(window: &NativeWindow) -> Option<Rc<RefCell<Host>>> {
+    crate::linux::hosts()
+        .into_iter()
+        .find(|h| h.try_borrow().is_ok_and(|h| *h.window == *window))
 }
+/// Asks `window` to close on the next turn of its command loop.
+pub fn request_close(window: &NativeWindow) {
+    if let Some(host) = host_of_window(window) {
+        host.borrow().window_op(WindowOp::Close);
+    }
+}
+/// The session id of the editor window used last.
+pub fn front_window_id() -> Option<u64> {
+    crate::linux::hosts()
+        .iter()
+        .rev()
+        .filter_map(|h| h.try_borrow().ok().map(|h| h.window_id()))
+        .find(|id| *id != 0)
+}
+/// The session ids of the open editor windows.
 pub fn live_window_ids() -> Vec<u64> {
-    vec![]
+    crate::linux::hosts()
+        .iter()
+        .filter_map(|h| h.try_borrow().ok().map(|h| h.window_id()))
+        .filter(|id| *id != 0)
+        .collect()
 }
 pub fn window_shown<W>(_window: &W) -> bool {
     true
@@ -1214,13 +1412,31 @@ pub fn front_restoring() -> Option<u64> {
 }
 pub fn restore_tab_index<W>(_window: &W, _index: usize) {}
 pub(crate) fn join_restored_tab(_leader: u64, _member: u64) {}
-pub fn bring_session_window(_id: u64) {}
-pub fn bring_forward<W>(_window: &W) {}
-pub fn quit_blocker_window() -> Option<(std::sync::Arc<NativeWindow>, std::sync::Arc<NativeWindow>)> {
+/// Brings the editor window with session id `id` to the front.
+pub fn bring_session_window(id: u64) {
+    for host in crate::linux::hosts() {
+        if let Ok(h) = host.try_borrow()
+            && h.window_id() == id
+        {
+            h.window_op(WindowOp::Activate);
+        }
+    }
+}
+/// Brings `window` to the front and gives it the keyboard.
+pub fn bring_forward(window: &NativeWindow) {
+    if let Some(host) = host_of_window(window) {
+        host.borrow().window_op(WindowOp::Activate);
+    }
+}
+pub fn quit_blocker_window() -> Option<(std::sync::Arc<NativeWindow>, std::sync::Arc<NativeWindow>)>
+{
     None
 }
 pub fn set_extension_menus(_sections: &[ExtensionMenuSection]) {}
-pub fn set_quit_hook(_hook: impl Fn() + 'static) {}
+/// From now on Quit calls `hook` (the app's quit coordinator).
+pub fn set_quit_hook(hook: impl Fn() + 'static) {
+    crate::linux::set_quit_hook(hook)
+}
 pub fn accent_color() -> u32 {
     0x0a84ff
 }
