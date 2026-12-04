@@ -1092,12 +1092,13 @@ pub mod native {
         Pair { label: String, ids: [(String, String); 2], unit: String, enabled: bool },
         Swatch { id: String, label: String, enabled: bool },
         Toggle { id: String, label: String, enabled: bool },
+        Radio { id: String, label: String, enabled: bool },
         Popup { id: String, label: String },
     }
     impl Row {
         pub fn id(&self) -> Option<&str> {
             match self {
-                Row::Text { id, .. } | Row::Swatch { id, .. } | Row::Toggle { id, .. } | Row::Popup { id, .. } => Some(id),
+                Row::Text { id, .. } | Row::Swatch { id, .. } | Row::Toggle { id, .. } | Row::Radio { id, .. } | Row::Popup { id, .. } => Some(id),
                 Row::Pair { ids, .. } => Some(&ids[0].0),
                 _ => None,
             }
@@ -1178,7 +1179,8 @@ pub mod native {
             self.rows.iter().any(|row| match row {
                 Row::Text { id: row, enabled, .. }
                 | Row::Swatch { id: row, enabled, .. }
-                | Row::Toggle { id: row, enabled, .. } => row == id && *enabled,
+                | Row::Toggle { id: row, enabled, .. }
+                | Row::Radio { id: row, enabled, .. } => row == id && *enabled,
                 Row::Pair { ids, enabled, .. } => *enabled && ids.iter().any(|(row, _)| row == id),
                 Row::Popup { id: row, .. } => row == id && self.controls.get(id).is_some_and(|c| c.enabled()),
                 _ => false,
@@ -1319,6 +1321,12 @@ pub mod native {
                 .insert(id.to_owned(), Arc::new(NSControl::default()));
             self.set(id, if on { "true" } else { "false" });
             self.rows.push(Row::Toggle { id: id.to_owned(), label: label.to_owned(), enabled });
+        }
+        pub fn radio(&mut self, id: &str, label: &str, on: bool, enabled: bool) {
+            self.controls
+                .insert(id.to_owned(), Arc::new(NSControl::default()));
+            self.set(id, if on { "true" } else { "false" });
+            self.rows.push(Row::Radio { id: id.to_owned(), label: label.to_owned(), enabled });
         }
         pub fn control(&mut self, id: &str, label: &str, control: Retained<NSControl>) {
             self.controls.insert(id.to_owned(), control);

@@ -157,13 +157,14 @@ pub(crate) enum Stop {
     Field(String),
     Swatch(String),
     Toggle(String),
+    Radio(String),
     Popup(String),
     Button(String),
 }
 impl Stop {
     fn id(&self) -> &str {
         match self {
-            Stop::Field(id) | Stop::Swatch(id) | Stop::Toggle(id) | Stop::Popup(id) | Stop::Button(id) => id,
+            Stop::Field(id) | Stop::Swatch(id) | Stop::Toggle(id) | Stop::Radio(id) | Stop::Popup(id) | Stop::Button(id) => id,
         }
     }
     /// The focus-handle key: a swatch and its hex field share an id.
@@ -172,6 +173,7 @@ impl Stop {
             Stop::Field(_) => "field",
             Stop::Swatch(_) => "swatch",
             Stop::Toggle(_) => "toggle",
+            Stop::Radio(_) => "radio",
             Stop::Popup(_) => "popup",
             Stop::Button(_) => "button",
         };
@@ -193,6 +195,7 @@ fn controls(sheet: &Sheet) -> Vec<(Stop, bool)> {
                 all.push((Stop::Field(id.clone()), shown));
             }
             Row::Toggle { id, .. } => all.push((Stop::Toggle(id.clone()), shown)),
+            Row::Radio { id, .. } => all.push((Stop::Radio(id.clone()), shown)),
             Row::Popup { id, .. } => all.push((Stop::Popup(id.clone()), shown)),
             Row::Line { .. } | Row::Heading(_) => {}
         }
@@ -639,6 +642,23 @@ impl SheetView {
         cx.notify();
     }
 
+    fn choose_radio(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.sheet.enabled(id) || self.value(id) == "true" {
+            return;
+        }
+        // Radio buttons in one AppKit sheet are mutually exclusive. Surface
+        // models do not name smaller radio groups, so the sheet is the group.
+        let ids: Vec<String> = self.sheet.rows.iter().filter_map(|row| match row {
+            Row::Radio { id, .. } => Some(id.clone()),
+            _ => None,
+        }).collect();
+        for row in ids {
+            self.set_value(&row, if row == id { "true" } else { "false" });
+        }
+        self.send(id);
+        cx.notify();
+    }
+
     fn toggle_popup(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(control) = self.sheet.controls.get(id).filter(|c| c.enabled()) else {
             return;
@@ -711,6 +731,7 @@ impl SheetView {
     fn activate(&mut self, stop: &Stop, cx: &mut Context<Self>) {
         match stop {
             Stop::Toggle(id) => self.toggle(id, cx),
+            Stop::Radio(id) => self.choose_radio(id, cx),
             Stop::Popup(id) => self.toggle_popup(id, cx),
             Stop::Swatch(id) => self.toggle_picker(id, cx),
             Stop::Button(id) => {
@@ -1235,6 +1256,43 @@ impl SheetView {
                             .bg(if on { rgb(t.colors.accent).into() } else { pm_shell::kit::ink(t.colors.text, t.translucency.hover * 2.) })
                             .when(!enabled, |d| d.opacity(0.45))
                             .child(div().size(px(height - 6.)).rounded_full().bg(rgb(0xFFFFFF)))
+                            .when(enabled, |d| {
+                                d.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.focus_stop(&stop, window, cx);
+                                    this.activate(&stop, cx);
+                                }))
+                            }),
+                    ),
+                )
+                .into_any_element()
+            }
+            Row::Radio { id, label, .. } => {
+                let on = self.value(id) == "true";
+                let enabled = self.sheet.enabled(id);
+                let stop = Stop::Radio(id.clone());
+                let (handle, ring) = self.ring(&stop, window);
+                let diameter = self.layout.field as f32 * 0.62;
+                self.labelled(
+                    label,
+                    div().flex().justify_end().child(
+                        div()
+                            .id(SharedString::from(format!("radio-{id}")))
+                            .track_focus(&handle)
+                            .role(Role::RadioButton)
+                            .aria_label(SharedString::from(label.clone()))
+                            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                            .aria_disabled(!enabled)
+                            .size(px(diameter))
+                            .p(px(2.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(ring)
+                            .bg(if on { rgb(t.colors.accent).into() } else { pm_shell::kit::ink(t.colors.text, t.translucency.hover * 2.) })
+                            .when(!enabled, |d| d.opacity(0.45))
+                            .when(on, |d| d.child(div().size(px((diameter - 8.).max(2.))).rounded_full().bg(rgb(0xFFFFFF))))
                             .when(enabled, |d| {
                                 d.on_click(cx.listener(move |this, _, window, cx| {
                                     this.focus_stop(&stop, window, cx);

@@ -127,6 +127,7 @@ mod linux {
                     Arc::new(NSControl::popup_with(field.values.iter().cloned(), field.selected, field.enabled)),
                 ),
                 NativePiece::Checkbox => sheet.toggle(&field.id, &field.label, value == "true", field.enabled),
+                NativePiece::Radio => sheet.radio(&field.id, &field.label, value == "true", field.enabled),
                 _ if surface.expression_editor => sheet.editor(&field.id, &field.label, value, EXPRESSION_LINES),
                 _ => sheet.text(&field.id, &field.label, value, field.secure, field.enabled),
             }
