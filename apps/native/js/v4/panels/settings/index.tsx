@@ -858,7 +858,6 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
         <UI.SegmentedControl
           label="Extension status"
           value={model.extensionFilter}
-          fitContent
           options={extensionFilters.map((filter) => ({
             id: filter,
             label: `${extensionFilterLabels[filter]} ${counts[filter]}`,
