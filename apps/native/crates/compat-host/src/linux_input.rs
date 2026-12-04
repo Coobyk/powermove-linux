@@ -143,8 +143,10 @@ fn hardware_keycode(display: *mut gdk_sys::GdkDisplay, keyval: u32) -> u16 {
 }
 
 /// Gives the page's toplevel keyboard focus, or takes it away.
+/// Sent to the web view itself (`gtk_widget_send_focus_change`): an offscreen
+/// toplevel's own focus-in handling queries an X pointer it does not have.
 pub(crate) fn focus(toplevel: &gtk::Window, web: &WebView, on: bool) {
-    let Some(window) = toplevel.window() else {
+    let Some(window) = web.window() else {
         return;
     };
     let Some(devices) = devices(&window) else {
@@ -156,7 +158,8 @@ pub(crate) fn focus(toplevel: &gtk::Window, web: &WebView, on: bool) {
     unsafe {
         let event = new_event(gdk_sys::GDK_FOCUS_CHANGE, &window, devices.keyboard);
         (*(event as *mut gdk_sys::GdkEventFocus)).in_ = i16::from(on);
-        deliver(event);
+        gtk::ffi::gtk_widget_send_focus_change(web.upcast_ref::<gtk::Widget>().to_glib_none().0, event);
+        gdk_sys::gdk_event_free(event);
     }
 }
 

@@ -41,3 +41,10 @@ required-features = ["macos-probes"]
 [[example]]
 name = "remote-dom-smoke"
 required-features = ["macos-probes"]
+
+# Real WebKitGTK pages (needs a display, e.g. under xvfb-run, and the page
+# bundle from js/compat/scripts/build-app.ts in PM_COMPAT_PAGE_JS); GTK lives
+# on one thread, so this runs without the test harness.
+[[test]]
+name = "linux_webkit"
+harness = false
