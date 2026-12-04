@@ -713,6 +713,8 @@ fn main() -> Result<()> {
                         cx.defer(first_run_stage::replay);
                     }
                     diag::install_probe(cx);
+                    #[cfg(not(target_os = "macos"))]
+                    sheets::install(cx);
                     telemetry::install(window, cx);
                     error_log::persist(&profile, cx);
                     storage::install_cleanup(profile.clone(), cx);
