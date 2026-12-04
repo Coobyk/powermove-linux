@@ -499,7 +499,14 @@ test("AX contract has labelled groups, native sidebar, search/list first focus a
   // The sections and the search field are AppKit's, beside the page.
   expect(nodes.some((n) => n.props.label === "Settings sections")).toBe(false);
   expect(find(root, "General").props.role).toBe("group");
-  expect(row.focusOrder.length).toBeGreaterThan(0);
+  // General's one keyboard stop is the host-leased Reopen switch, disabled
+  // until the host binds it; Extensions has a page-owned stop.
+  expect(row.focusOrder).toEqual([]);
+  f.model.select("extensions");
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  expect(replay(commits).focusOrder.length).toBeGreaterThan(0);
+  f.model.select("general");
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
   expect(
     nodes
       .filter((n) => n.props["data-pm-component"] === "text-field")
@@ -618,7 +625,12 @@ test("actual AccessKit projection contains every node, group labels, selection a
   expect(
     ax.find((n) => n.label === "Appearance" && n.role === "Group"),
   ).toBeDefined();
-  expect(focusOrder.length).toBeGreaterThan(0);
+  expect(focusOrder).toEqual([]);
+  f.model.select("extensions");
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  const extensions = accessibility(commits);
+  expect(extensions.ax).toHaveLength(root.inspect().nodes.length);
+  expect(extensions.focusOrder.length).toBeGreaterThan(0);
   root.dispose();
   f.model.dispose();
 });
