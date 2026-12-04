@@ -51,6 +51,11 @@ pub fn receive_from_desktop(
     listener: Option<std::os::unix::net::UnixListener>,
     cx: &mut App,
 ) {
+    // Release builds and AppImages register a per-user handler at launch so
+    // sign-in links work during onboarding; installed desktop files win.
+    let shipped = std::env::var_os("APPIMAGE").is_some() || !cfg!(debug_assertions);
+    let dev = std::env::var_os("PM_NATIVE_REGISTER_SCHEME").is_some_and(|v| v == "1");
+    let _ = EntryQueue::register(shipped, dev, &mut Hook { cx });
     if !links.is_empty() {
         receive(links, cx);
     }

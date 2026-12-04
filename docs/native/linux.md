@@ -146,8 +146,9 @@ Keychain, NSSound and UNUserNotificationCenter.
   `powermove://auth?state=…&token=…`). The packaged `powermove.desktop` runs
   `powermove-native %U` and lists `x-scheme-handler/powermove` in `MimeType`.
   Any other package (Flatpak, deb, AppImage integration) needs the same two
-  lines in its desktop entry. If no handler is registered, an unpackaged build
-  registers itself at launch. It writes a hidden
+  lines in its desktop entry. If no handler is registered, a release build or
+  AppImage registers itself at launch, before onboarding, so sign-in can
+  return. Debug builds do this only with `PM_NATIVE_REGISTER_SCHEME=1`. It writes a hidden
   `~/.local/share/applications/com.trypowermove.Powermove-url-handler.desktop`
   and runs `xdg-mime default`. The entry starts `$APPIMAGE`, the AppDir's
   `AppRun`, or the executable, and passes `PM_NATIVE_PROFILE` when the app runs
