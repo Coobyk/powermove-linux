@@ -239,6 +239,10 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     });
                     let status = v.viewer.as_ref().map(|v| v.status());
                     let frame = status.as_ref().and_then(|s| s.frame.as_ref());
+                    #[cfg(target_os = "macos")]
+                    let metal_allocated_bytes = Some(v.engine.metal_device().current_allocated_size());
+                    #[cfg(not(target_os = "macos"))]
+                    let metal_allocated_bytes: Option<u64> = None;
                     let mut out = json!({
                         "accepted_host_s":now, "window_key":v.host.borrow().window.isKeyWindow(), "window_visible":v.host.borrow().window.isVisible(), "opening":v.opening,
                         "opened":v.session.is_some(), "message":v.message,
@@ -252,7 +256,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         "skipped_targets":status.as_ref().map(|s| s.skipped_targets),
                         "no_drawable":status.as_ref().map(|s| s.no_drawable),
                         "held_frames":status.as_ref().map(|s| s.held_frames),
-                        "metal_allocated_bytes":v.engine.metal_device().current_allocated_size(),
+                        "metal_allocated_bytes":metal_allocated_bytes,
                         "duration":v.duration(),
                     });
                     // Viewer-2 / lifecycle fields (a second object keeps json! shallow).

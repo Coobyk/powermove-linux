@@ -75,7 +75,7 @@ mod linux_impl {
     const EMPTY_BOUNDS: [Vec3; 2] = [[-1.; 3], [1.; 3]];
     fn ortho(axis: Axis, bounds: [Vec3; 2]) -> ViewCamera {
         let center = std::array::from_fn(|a| (bounds[0][a] + bounds[1][a]) / 2.);
-        let size = |a| (bounds[1][a] - bounds[0][a]).abs().max(0.1);
+        let size = |a: usize| (bounds[1][a] - bounds[0][a]).abs().max(0.1);
         let (across, up) = match axis {
             Axis::Top | Axis::Bottom => (size(2), size(0)),
             Axis::Front | Axis::Back => (size(1), size(0)),
@@ -137,7 +137,7 @@ mod linux_impl {
         pub(crate) fn publish_studio_panes(&self, _p: &pm_kernel::Published) {}
         pub(crate) fn sync_studio_pane_clock(&mut self, _clock: &pm_protocol::clock::ClockSample) {
             for pane in &mut self.studio_panes {
-                pane.applied = pane.applied.map(|(camera, tier)| (camera, tier));
+                pane.applied = pane.applied.take().map(|(camera, tier)| (camera, tier));
             }
         }
         pub(crate) fn close_studio_panes(&mut self) {

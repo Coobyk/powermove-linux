@@ -298,10 +298,10 @@ pub(crate) mod keychain {
         fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
             read(service, account)
         }
-        fn write(&self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+        fn write(&mut self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
             write(service, account, bytes)
         }
-        fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        fn delete(&mut self, service: &str, account: &str) -> Result<(), String> {
             delete(service, account)
         }
     }

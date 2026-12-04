@@ -101,7 +101,7 @@ pub struct NativeControl {
     disabled: bool,
     width: f32,
     height: f32,
-    fill: bool,
+    pub fill: bool,
     stretch: bool,
     build: Option<BuildSnapshot>,
     focus: FocusHandle,

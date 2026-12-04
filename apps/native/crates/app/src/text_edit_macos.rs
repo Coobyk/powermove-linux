@@ -861,7 +861,7 @@ impl GizmoSurface {
                     s.selection = (start, end);
                     cx.notify();
                 }
-                TextEvent::Key(key) => self.text_key(key, cx),
+                TextEvent::Key(key) => self.text_key(&key, cx),
                 TextEvent::Blurred => {
                     if std::mem::take(&mut s.refocus) {
                         continue;

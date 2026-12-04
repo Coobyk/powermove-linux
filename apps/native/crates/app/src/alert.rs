@@ -392,7 +392,7 @@ mod linux_impl {
         pub fn background_sheet(self, _: &NSWindow, _: &gpui::App) -> async_channel::Receiver<Option<A>> { self.ask() }
         /// Linux's transitional dialog bridge has no native accessory-view hook.
         /// The caller's platform-specific customizer is compiled out at its call sites.
-        pub fn sheet_with(&self, _: &NSWindow, _: impl FnOnce(&())) -> async_channel::Receiver<Option<A>> { self.ask() }
+        pub fn sheet_with(&self, _: &NSWindow, _: impl FnOnce(&SheetAlert)) -> async_channel::Receiver<Option<A>> { self.ask() }
         fn ask(&self) -> async_channel::Receiver<Option<A>> {
             let (tx, rx) = async_channel::bounded(1);
             let message = self.message.clone();
@@ -420,7 +420,17 @@ mod linux_impl {
             let _ = std::process::Command::new("zenity").args(["--info", "--title", message, "--text", &text]).spawn();
         } else { eprintln!("{text}"); }
     }
-    pub fn dismiss_notice(_: &NSWindow) {}
+    /// Linux alerts are asynchronous dialogs, never window-attached sheets.
+    pub fn dismiss_notice(_: &NSWindow) -> bool {
+        true
+    }
+    /// The accessory hook's alert; Linux never invokes `sheet_with`'s customizer.
+    pub struct SheetAlert;
+    impl SheetAlert {
+        pub fn window(&self) -> crate::platform::Retained<NSWindow> {
+            std::sync::Arc::new(NSWindow::new("alert"))
+        }
+    }
 }
 #[cfg(not(target_os = "macos"))]
 pub use linux_impl::*;

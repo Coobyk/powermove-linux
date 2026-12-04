@@ -3786,7 +3786,7 @@ impl Controller {
                             }
                             #[cfg(not(target_os = "macos"))]
                             {
-                                native.id == editor.id
+                                native.id() == editor.id()
                             }
                         })
                         .map(|_| current)

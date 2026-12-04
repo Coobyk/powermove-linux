@@ -81,6 +81,8 @@ pub mod welcome;
 pub mod welcome_view;
 pub mod workspace;
 #[cfg(target_os = "linux")]
+pub use native::{NativeFrame, NativeSize, NativeView, NativeWindow};
+#[cfg(target_os = "linux")]
 pub use linux::open_editor_tab;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::open_settings;

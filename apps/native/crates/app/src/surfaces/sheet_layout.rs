@@ -985,7 +985,7 @@ pub mod native {
     pub struct NSView;
     #[derive(Clone, Debug, Default)]
     pub struct NSTextField {
-        value: std::sync::Mutex<String>,
+        value: std::sync::Arc<std::sync::Mutex<String>>,
     }
     impl NSTextField {
         pub fn stringValue(&self) -> String {
@@ -998,7 +998,7 @@ pub mod native {
     pub type NSTextView = NSTextField;
     #[derive(Clone, Debug, Default)]
     pub struct NSButton {
-        enabled: std::sync::Mutex<bool>,
+        enabled: std::sync::Arc<std::sync::Mutex<bool>>,
     }
     impl NSButton {
         pub fn setEnabled(&self, enabled: bool) {
@@ -1007,9 +1007,9 @@ pub mod native {
     }
     #[derive(Clone, Debug, Default)]
     pub struct NSControl {
-        text: std::sync::Mutex<String>,
-        selected: std::sync::Mutex<usize>,
-        enabled: std::sync::Mutex<bool>,
+        text: std::sync::Arc<std::sync::Mutex<String>>,
+        selected: std::sync::Arc<std::sync::Mutex<usize>>,
+        enabled: std::sync::Arc<std::sync::Mutex<bool>>,
     }
     impl NSControl {
         pub fn popup(selected: usize) -> Self {

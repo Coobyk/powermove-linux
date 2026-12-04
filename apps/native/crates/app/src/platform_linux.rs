@@ -834,9 +834,7 @@ pub fn ns_window(
 ) -> Option<crate::platform::Retained<crate::platform::NSWindow>> {
     use raw_window_handle::HasWindowHandle;
     let raw = HasWindowHandle::window_handle(window).ok()?.as_raw();
-    Some(std::sync::Arc::new(crate::platform::NSWindow::new(
-        format!("{raw:?}"),
-    )))
+    Some(std::sync::Arc::new(crate::platform::NSWindow::new(format!("{raw:?}"))))
 }
 
 /// There is no Dock on Linux; desktop attention requests are compositor

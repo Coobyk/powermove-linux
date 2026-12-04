@@ -33,7 +33,7 @@ pub mod fly;
 pub mod studio3d;
 #[path = "viewer_rulers.rs"]
 pub mod viewer_rulers;
-#[path = "text_edit.rs"]
+#[path = "text_edit_macos.rs"]
 pub mod text;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

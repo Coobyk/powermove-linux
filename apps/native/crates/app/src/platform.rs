@@ -25,39 +25,10 @@ pub use objc2_app_kit::{NSView, NSWindow};
 #[cfg(not(target_os = "macos"))]
 pub type Retained<T> = std::sync::Arc<T>;
 
-/// A cross-platform stand-in for the owning native window. Linux native
-/// windows are owned by GPUI rather than an Objective-C object graph, so the
-/// token carries identity only; window operations are GPUI or no-ops.
+/// Linux native windows are owned by GPUI; the shell's portable window token
+/// carries identity only and window operations are GPUI or no-ops.
 #[cfg(not(target_os = "macos"))]
-#[derive(Clone, Debug, Default)]
-pub struct NSWindow {
-    pub(crate) id: String,
-}
-
-#[cfg(not(target_os = "macos"))]
-impl NSWindow {
-    pub(crate) fn new(id: String) -> Self {
-        Self { id }
-    }
-    #[allow(non_snake_case)]
-    pub fn isKeyWindow(&self) -> bool {
-        true
-    }
-    #[allow(non_snake_case)]
-    pub fn attachedSheet(&self) -> Option<Retained<NSWindow>> {
-        None
-    }
-    pub fn title(&self) -> String {
-        "Powermove".to_owned()
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-impl From<&NSWindow> for Retained<NSWindow> {
-    fn from(window: &NSWindow) -> Self {
-        std::sync::Arc::new(window.clone())
-    }
-}
+pub use pm_shell::NativeWindow as NSWindow;
 
 /// Linux native views are GPUI scene nodes rather than Objective-C objects.
 #[cfg(not(target_os = "macos"))]
