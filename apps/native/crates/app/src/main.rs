@@ -776,6 +776,8 @@ fn main() -> Result<()> {
                     error_log::persist(&profile, cx);
                     storage::install_cleanup(profile.clone(), cx);
                     notifications::install(cx);
+                    #[cfg(target_os = "linux")]
+                    quick_look::install(&profile, cx);
                     // Background work (the background render) waits while the
                     // person works: every press in an editor and every key.
                     pm_shell::input::on_input(pm_engine_service::jobs::note_input);
