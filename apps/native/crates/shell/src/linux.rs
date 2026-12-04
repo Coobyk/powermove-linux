@@ -228,8 +228,10 @@ fn launch(
     });
     Ok(())
 }
+/// Whether the left mouse button is down: a drag whose release went
+/// elsewhere ends when it is not.
 pub fn left_button_held() -> bool {
-    false
+    gpui::left_mouse_button_held()
 }
 pub fn tokens() -> Tokens {
     let scheme = match system_dark_mode() {
@@ -427,7 +429,7 @@ fn open_editor_window(
                                 for op in ops {
                                     match op {
                                         native::WindowOp::Activate => window.activate(),
-                                        native::WindowOp::Close => window.remove_window(),
+                                        native::WindowOp::Close => window.perform_close(cx),
                                         native::WindowOp::Refresh => window.refresh(),
                                         native::WindowOp::Minimize => window.minimize_window(),
                                         native::WindowOp::Zoom => window.zoom_window(),

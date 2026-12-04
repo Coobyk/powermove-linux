@@ -1352,8 +1352,15 @@ impl Host {
         self.open_menu(None, choices, anchor, vec![], None, None, "Search", None);
     }
     pub fn set_model_picker_profile(&mut self, _profile: &Path) {}
-    pub fn system(&self, _name: &str) -> bool {
-        false
+    /// Commands the window system answers on macOS.
+    pub fn system(&self, name: &str) -> bool {
+        match name {
+            "quit" => self.send_command("quit", vec![]),
+            // Linux windows have no tab group: a tab is its window.
+            "closeWindow" | "closeTab" => self.window_op(WindowOp::Close),
+            _ => return false,
+        }
+        true
     }
 
     pub fn composition_canvas_focused(&self) -> bool {
