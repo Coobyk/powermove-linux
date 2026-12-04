@@ -6733,6 +6733,7 @@ dependencies = [
  "tempfile",
  "wgpu 30.0.1",
  "wgpu-hal 30.0.1",
+ "zstd",
 ]
 
 [[package]]

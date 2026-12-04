@@ -51,7 +51,10 @@ use crate::render::Scene;
 /// Frames on disk: RGBA16F rows, top-down, the export's premultiplied
 /// working values rounded to the half floats the viewer's surface holds,
 /// coded losslessly (`crate::frame_codec`).
+#[cfg(target_os = "macos")]
 pub const FORMAT: &str = "rgba16f-export-lzfse-v4";
+#[cfg(not(target_os = "macos"))]
+pub const FORMAT: &str = "rgba16f-export-zstd-v4";
 /// Media stamps are looked at again at most this often.
 pub(crate) const MEDIA_RECHECK: Duration = Duration::from_secs(2);
 /// The same storage is indexed again at most this often.
