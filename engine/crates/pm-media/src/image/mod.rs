@@ -77,8 +77,82 @@ pub mod imageio {
         Ok(false)
     }
 
-    pub fn animation(_path: &Path) -> Result<Option<Animation>> {
-        Ok(None)
+    /// Composited frames of an animated GIF, APNG or WebP (the image
+    /// crate's decoders); None for stills and other formats.
+    fn frames(path: &Path) -> Result<Option<image::Frames<'static>>> {
+        use image::AnimationDecoder;
+        use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
+        let err = |e: image::ImageError| MediaError::Image(format!("{}: {e}", path.display()));
+        let file = || -> Result<std::io::BufReader<std::fs::File>> {
+            Ok(std::io::BufReader::new(std::fs::File::open(path)?))
+        };
+        let format = image::ImageReader::open(path)?
+            .with_guessed_format()?
+            .format();
+        Ok(match format {
+            Some(image::ImageFormat::Gif) => {
+                Some(GifDecoder::new(file()?).map_err(err)?.into_frames())
+            }
+            Some(image::ImageFormat::Png) => {
+                let d = PngDecoder::new(file()?).map_err(err)?;
+                if d.is_apng().map_err(err)? {
+                    Some(d.apng().map_err(err)?.into_frames())
+                } else {
+                    None
+                }
+            }
+            Some(image::ImageFormat::WebP) => {
+                let d = WebPDecoder::new(file()?).map_err(err)?;
+                d.has_animation().then(|| d.into_frames())
+            }
+            _ => None,
+        })
+    }
+
+    pub fn animation(path: &Path) -> Result<Option<Animation>> {
+        let Some(frames) = frames(path)? else {
+            return Ok(None);
+        };
+        let mut delays = Vec::new();
+        for frame in frames {
+            let frame = frame.map_err(|e| MediaError::Image(format!("{}: {e}", path.display())))?;
+            let (n, d) = frame.delay().numer_denom_ms();
+            delays.push(f64::from(n) / f64::from(d.max(1)) / 1000.0);
+        }
+        Ok((delays.len() > 1).then_some(Animation {
+            frames: delays.len(),
+            delays,
+            loop_count: None,
+        }))
+    }
+
+    /// Frame `index` of an animation, as ImageIO gives it: 8-bit straight
+    /// RGBA, fully composited.
+    fn animation_frame(
+        path: &Path,
+        mut frames: image::Frames<'static>,
+        index: usize,
+        pool: &FramePool,
+        format: ImageFormat,
+    ) -> Result<StillImage> {
+        let frame = frames
+            .nth(index)
+            .ok_or_else(|| MediaError::Image(format!("{} has no frame {index}", path.display())))?
+            .map_err(|e| MediaError::Image(format!("{}: {e}", path.display())))?;
+        let buffer = frame.into_buffer();
+        let (w, h) = (buffer.width() as usize, buffer.height() as usize);
+        let label = format!("{format:?} frame {index}").to_lowercase();
+        let frame = pool_rgba(pool, w, h, Rgba::U8(buffer.as_raw()), false, 8, label)?;
+        Ok(StillImage {
+            frame,
+            format,
+            backend: ImageBackend::ImageCrate,
+            bit_depth: 8,
+            float: false,
+            color: super::ImageColor::plain(Transfer::DisplayE, AlphaMode::Straight),
+            orientation: 1,
+            oriented: true,
+        })
     }
 
     pub fn read_still(
@@ -96,13 +170,152 @@ pub mod imageio {
         pool: &FramePool,
         format: ImageFormat,
     ) -> Result<StillImage> {
+        if let Some(frames) = frames(path)? {
+            return animation_frame(path, frames, index, pool, format);
+        }
         if index > 0 {
             return Err(MediaError::Image(format!(
                 "animated frame {index} requires macOS ImageIO for {}",
                 path.display()
             )));
         }
+        match format {
+            ImageFormat::Psd => return psd(path, pool),
+            ImageFormat::Heif => {
+                return Err(MediaError::Unsupported(format!(
+                    "HEIF/HEIC stills are read by macOS ImageIO; {} cannot be read on this platform",
+                    path.display()
+                )));
+            }
+            _ => {}
+        }
         raster::read(path, pool, format).or_else(|_| ffmpeg_still(path, pool))
+    }
+
+    /// A Photoshop document's flattened composite (RGB or gray, 8 or 16
+    /// bits, raw or PackBits), with its alpha when it has a fourth channel.
+    fn psd(path: &Path, pool: &FramePool) -> Result<StillImage> {
+        let bytes = std::fs::read(path)?;
+        let bad = |why: &str| MediaError::Image(format!("{}: {why}", path.display()));
+        let be16 = |at: usize| -> Result<usize> {
+            bytes
+                .get(at..at + 2)
+                .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+                .ok_or_else(|| bad("truncated Photoshop document"))
+        };
+        let be32 = |at: usize| -> Result<usize> {
+            bytes
+                .get(at..at + 4)
+                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+                .ok_or_else(|| bad("truncated Photoshop document"))
+        };
+        if bytes.get(..4) != Some(b"8BPS") || be16(4)? != 1 {
+            return Err(bad("not a Photoshop document"));
+        }
+        let (channels, h, w, depth, mode) = (be16(12)?, be32(14)?, be32(18)?, be16(22)?, be16(24)?);
+        let gray = match mode {
+            1 => true,
+            3 => false,
+            _ => {
+                return Err(bad(
+                    "only RGB and grayscale Photoshop documents are read here",
+                ));
+            }
+        };
+        if !matches!(depth, 8 | 16) || w == 0 || h == 0 {
+            return Err(bad("unsupported Photoshop sample depth or size"));
+        }
+        let color = if gray { 1 } else { 3 };
+        let alpha = channels > color;
+        let planes = color + usize::from(alpha);
+        let mut at: usize = 26;
+        for _ in 0..3 {
+            at = at
+                .checked_add(4 + be32(at)?)
+                .ok_or_else(|| bad("corrupt Photoshop sections"))?;
+        }
+        let row = w * depth / 8;
+        let compression = be16(at)?;
+        at += 2;
+        let mut data = Vec::with_capacity(planes * h * row);
+        match compression {
+            0 => data.extend_from_slice(
+                bytes
+                    .get(at..at + planes * h * row)
+                    .ok_or_else(|| bad("truncated Photoshop image data"))?,
+            ),
+            1 => {
+                let mut src = at + channels * h * 2;
+                for line in 0..planes * h {
+                    let end = src + be16(at + line * 2)?;
+                    let packed = bytes
+                        .get(src..end)
+                        .ok_or_else(|| bad("truncated PackBits row"))?;
+                    let start = data.len();
+                    let mut i = 0;
+                    while i < packed.len() && data.len() - start < row {
+                        let n = packed[i] as i8;
+                        i += 1;
+                        if n >= 0 {
+                            let lit = packed
+                                .get(i..i + n as usize + 1)
+                                .ok_or_else(|| bad("corrupt PackBits row"))?;
+                            data.extend_from_slice(lit);
+                            i += lit.len();
+                        } else if n != -128 {
+                            let v = *packed.get(i).ok_or_else(|| bad("corrupt PackBits row"))?;
+                            data.extend(std::iter::repeat_n(v, (1 - n as isize) as usize));
+                            i += 1;
+                        }
+                    }
+                    if data.len() - start != row {
+                        return Err(bad("corrupt PackBits row"));
+                    }
+                    src = end;
+                }
+            }
+            _ => return Err(bad("unsupported Photoshop compression")),
+        }
+        let plane = h * row;
+        let sample = |c: usize, i: usize| -> u16 {
+            if depth == 16 {
+                u16::from_be_bytes([data[c * plane + i * 2], data[c * plane + i * 2 + 1]])
+            } else {
+                u16::from(data[c * plane + i])
+            }
+        };
+        let max = if depth == 16 { u16::MAX } else { 255 };
+        let px: Vec<u16> = (0..w * h)
+            .flat_map(|i| {
+                let rgb = if gray { [0, 0, 0] } else { [0, 1, 2] };
+                let a = if alpha { sample(color, i) } else { max };
+                [sample(rgb[0], i), sample(rgb[1], i), sample(rgb[2], i), a]
+            })
+            .collect();
+        let label = format!("psd {depth}-bit");
+        let frame = if depth == 16 {
+            pool_rgba(pool, w, h, Rgba::U16(&px), false, 16, label)?
+        } else {
+            let px: Vec<u8> = px.iter().map(|&v| v as u8).collect();
+            pool_rgba(pool, w, h, Rgba::U8(&px), false, 8, label)?
+        };
+        Ok(StillImage {
+            frame,
+            format: ImageFormat::Psd,
+            backend: ImageBackend::ImageCrate,
+            bit_depth: depth as u8,
+            float: false,
+            color: super::ImageColor::plain(
+                Transfer::DisplayE,
+                if alpha {
+                    AlphaMode::Straight
+                } else {
+                    AlphaMode::Opaque
+                },
+            ),
+            orientation: 1,
+            oriented: true,
+        })
     }
 
     pub fn read_preview(path: &Path, pool: &FramePool, max_edge: u32) -> Result<StillImage> {

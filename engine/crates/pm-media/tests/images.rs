@@ -61,6 +61,7 @@ fn e2e_still_fixtures() {
     for (name, backend) in [
         ("still.tiff", ImageBackend::ImageCrate),
         ("still.webp", ImageBackend::ImageCrate),
+        #[cfg(target_os = "macos")]
         ("still.heic", ImageBackend::ImageIo),
         ("still.avif", ImageBackend::Dav1d),
     ] {
@@ -349,6 +350,10 @@ fn exif_orientation_is_applied() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "HEIF/HEIC and gain maps are read by ImageIO"
+)]
 fn heic_profiles_are_classified() {
     let pool = FramePool::new(0);
     let s = image::read(&fixtures_dir().join("still.heic"), &pool).unwrap();
@@ -678,6 +683,10 @@ fn px16(f: &DecodedFrame, x: usize) -> [u16; 4] {
 /// with their BT.2100 transfer: the PQ or HLG codes as stored, at 16 bits,
 /// with their H.273 description, not flattened to SDR light.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "HEIF/HEIC and gain maps are read by ImageIO"
+)]
 fn hdr_heic_stills_are_read_with_their_transfer() {
     let pool = FramePool::new(0);
     let dir = fixtures_dir().join("hdr-stills");
@@ -715,6 +724,10 @@ fn hdr_heic_stills_are_read_with_their_transfer() {
 /// content peak the headroom. Read for their SDR base only, they are the
 /// base image their own decoder gives.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "HEIF/HEIC and gain maps are read by ImageIO"
+)]
 fn gain_map_stills_read_as_hdr_or_as_their_sdr_base() {
     let pool = FramePool::new(0);
     let dir = fixtures_dir().join("hdr-stills");

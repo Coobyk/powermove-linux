@@ -153,6 +153,7 @@ fn prores_in_mxf_and_matroska() {
     for f in &files {
         let r = run_file(f, None, DecodePurpose::Display);
         eprintln!("{}", summary(&r));
+        #[cfg(target_os = "macos")]
         assert_eq!(r.runs[0].backend, pm_media::decode::Backend::VideoToolbox);
         let failures = check(&r);
         assert!(failures.is_empty(), "{failures:#?}");
@@ -169,6 +170,7 @@ fn prores_422_export_bound() {
     for f in &files {
         let r = run_file(f, None, DecodePurpose::Export);
         eprintln!("{}", summary(&r));
+        #[cfg(target_os = "macos")]
         assert_eq!(r.runs[0].output, "v216", "{}", r.name);
         let failures = check(&r);
         assert!(failures.is_empty(), "{failures:#?}");

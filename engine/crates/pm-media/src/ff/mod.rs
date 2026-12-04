@@ -752,6 +752,7 @@ impl PacketReader {
             return Ok(vec![]);
         };
         let strip = idx.config.strip_prefix.as_deref().unwrap_or(&[]);
+        let prores_mkv = idx.config.codec_id.as_deref() == Some("V_PRORES");
         match idx.samples[first].loc {
             Loc::File { .. } => which
                 .iter()
@@ -769,6 +770,12 @@ impl PacketReader {
                     data[..strip.len()].copy_from_slice(strip);
                     self.file.read_exact_at(&mut data[strip.len()..], offset)?;
                     self.bytes_read += size as u64;
+                    // Matroska stores ProRes frames without the 8-byte `icpf`
+                    // header FFmpeg's decoder needs (its demuxer restores it too).
+                    if prores_mkv && data.get(4..8) != Some(b"icpf") {
+                        let len = (data.len() + 8) as u32;
+                        data.splice(0..0, len.to_be_bytes().into_iter().chain(*b"icpf"));
+                    }
                     let additional = match additional {
                         Some((o, n)) => {
                             let mut b = vec![0u8; n as usize];
