@@ -1,5 +1,5 @@
 # Source this file to use the pinned toolchain: `source engine/env.sh`
-export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
+export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$PATH"
 # Shared compile cache across worktrees (https://github.com/kunobi-ninja/kache).
 command -v kache >/dev/null 2>&1 && export RUSTC_WRAPPER=kache
 # Keep the machine responsive and target/ small: several worktrees build at once on one machine.
