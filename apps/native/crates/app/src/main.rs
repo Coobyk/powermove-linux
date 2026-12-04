@@ -80,6 +80,8 @@ mod captions_seen;
 mod verified;
 mod intent;
 mod faces;
+#[cfg(not(target_os = "macos"))]
+mod text_reader_linux;
 mod insets;
 mod overlays;
 mod captions_panel;

@@ -7,17 +7,22 @@
 //! - Graphics: across frames where the picture changes, the pixels that hold
 //!   still and carry edges (a logo, a channel bug, a tag's icon). A shot that
 //!   never changes tells nothing apart, so it finds none there.
+#[cfg(target_os = "macos")]
 use objc2::{
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject, Bool},
 };
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
     CGImageByteOrderInfo,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSDictionary, NSRect};
 
+#[cfg(target_os = "macos")]
 #[link(name = "Vision", kind = "framework")]
+#[cfg(target_os = "macos")]
 unsafe extern "C" {}
 
 /// Text boxes in one RGBA8 frame, joined into lines: `[x0, y0, x1, y1]`
@@ -28,7 +33,14 @@ pub fn text_lines(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
         .unwrap_or_default();
     join_lines(boxes)
 }
-
+#[cfg(not(target_os = "macos"))]
+fn detect_text(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
+    crate::text_reader_linux::lines(pixels, w, h)
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect()
+}
+#[cfg(target_os = "macos")]
 fn detect_text(pixels: &[u8], w: u32, h: u32) -> Vec<[f64; 4]> {
     let (w, h) = (w as usize, h as usize);
     if w < 16 || h < 16 || pixels.len() < w * h * 4 {

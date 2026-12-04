@@ -3,18 +3,23 @@
 //! none). A few frames where a cue should show are decoded from the file and
 //! their text recognized on this Mac (Vision); a cue whose words are not
 //! there, or that runs off the frame, is a blocking finding.
+#[cfg(target_os = "macos")]
 use objc2::{
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject, Bool},
 };
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
     CGImageByteOrderInfo,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSDictionary, NSRect, NSString};
 use serde_json::{Value, json};
 
+#[cfg(target_os = "macos")]
 #[link(name = "Vision", kind = "framework")]
+#[cfg(target_os = "macos")]
 unsafe extern "C" {}
 
 /// At most this many cues are read back, spread across the export.
@@ -147,10 +152,14 @@ pub(crate) fn same_word(a: &str, b: &str) -> bool {
     }
     row[b.len()] <= 1
 }
-
+#[cfg(not(target_os = "macos"))]
+fn read(pixels: &[u8], w: u32, h: u32) -> Vec<(String, [f64; 4])> {
+    crate::text_reader_linux::lines(pixels, w, h)
+}
 /// The lines of text in one RGBA8 frame: each line's text and its box
 /// (fractions of the frame from the top left). Empty when the recognizer
 /// isn't there or fails.
+#[cfg(target_os = "macos")]
 fn read(pixels: &[u8], w: u32, h: u32) -> Vec<(String, [f64; 4])> {
     let (w, h) = (w as usize, h as usize);
     if w < 16 || h < 16 || pixels.len() < w * h * 4 {

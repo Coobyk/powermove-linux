@@ -1,22 +1,38 @@
 //! Faces in sampled frames, by the system's face detector (Vision's face
 //! rectangles): captions keep clear of them as they do of insets (w230: a
 //! band moved clear of an inset landed on the guest's mouth).
+#[cfg(target_os = "macos")]
 use objc2::{
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject, Bool},
 };
+#[cfg(target_os = "macos")]
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
     CGImageByteOrderInfo,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSDictionary, NSRect};
 
+#[cfg(target_os = "macos")]
 #[link(name = "Vision", kind = "framework")]
+#[cfg(target_os = "macos")]
 unsafe extern "C" {}
-
+/// Off macOS: text boxes from the text reader; no face or body detector.
+#[cfg(not(target_os = "macos"))]
+fn in_frame(pixels: &[u8], w: u32, h: u32, request: &std::ffi::CStr) -> Vec<[f64; 4]> {
+    if request != c"VNDetectTextRectanglesRequest" {
+        return vec![];
+    }
+    crate::text_reader_linux::lines(pixels, w, h)
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect()
+}
 /// What a Vision rectangle request (faces, text) finds in one RGBA8 frame:
 /// `[x0, y0, x1, y1]` as fractions of the frame from the top left. Empty
 /// when the detector isn't there or fails.
+#[cfg(target_os = "macos")]
 fn in_frame(pixels: &[u8], w: u32, h: u32, request: &std::ffi::CStr) -> Vec<[f64; 4]> {
     let (w, h) = (w as usize, h as usize);
     if w < 16 || h < 16 || pixels.len() < w * h * 4 {
