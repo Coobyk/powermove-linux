@@ -37,7 +37,31 @@ fn hardware_decode_matches_the_reference_or_falls_back() {
         eprintln!("SKIP hardware decode: no H.264/HEVC fixtures");
         return;
     }
+    let mut files = files;
+    files.truncate(4);
     let (cuda, vaapi) = (device_opens("cuda"), device_opens("vaapi"));
+    // The fixtures are 160x90, under NVDEC's smallest HEVC frame (144x144),
+    // so where NVENC can make one, a 1280x720 clip of each codec is decoded
+    // too. `nvenc-` in the name marks them.
+    let made = std::env::temp_dir().join(format!("pm-media-hwdec-{}", std::process::id()));
+    if cuda {
+        std::fs::create_dir_all(&made).unwrap();
+        for encoder in ["h264_nvenc", "hevc_nvenc"] {
+            let out = made.join(format!("nvenc-{encoder}.mp4"));
+            let ok = std::process::Command::new(ffmpeg_bin())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("testsrc2=s=1280x720:r=30:d=2")
+                .args(["-c:v", encoder, "-pix_fmt", "nv12", "-g", "30", "-bf", "0"])
+                .arg(&out)
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                files.push(out);
+            } else {
+                eprintln!("HWDEC: {encoder} could not make a 1280x720 clip here");
+            }
+        }
+    }
     eprintln!("HWDEC devices the pinned FFmpeg opens: cuda={cuda} vaapi={vaapi}");
     let require = match std::env::var("PM_MEDIA_HWDEC_REQUIRE").as_deref() {
         Ok("0") => |_plain: bool| false,
@@ -46,7 +70,7 @@ fn hardware_decode_matches_the_reference_or_falls_back() {
         _ => |_plain: bool| false,
     };
     let mut fell_back = vec![];
-    for path in files.iter().take(4) {
+    for path in &files {
         let run = run_file(path, Some(&[Backend::Ffmpeg]), DecodePurpose::Export);
         eprintln!("{}", summary(&run));
         // Hardware frames are copied back from the GPU by design, so the
@@ -63,7 +87,11 @@ fn hardware_decode_matches_the_reference_or_falls_back() {
         assert!(problems.is_empty(), "{}: {problems:?}", path.display());
         // NVDEC decodes plain 8-bit 4:2:0 on every GPU it runs on; alpha
         // layers and other samplings are the driver's to refuse.
-        let plain = run.source.info.pix_fmt == "yuv420p" && !run.name.contains("alpha");
+        // A fixture NVDEC refuses for its size (HEVC under 144x144) is
+        // reported, not required.
+        let small_hevc = run.source.info.codec == "hevc" && !run.name.starts_with("nvenc-");
+        let plain =
+            run.source.info.pix_fmt == "yuv420p" && !run.name.contains("alpha") && !small_hevc;
         for r in &run.runs {
             match &r.hardware_device {
                 Some((device, frames)) if *frames > 0 => {
@@ -90,6 +118,7 @@ fn hardware_decode_matches_the_reference_or_falls_back() {
             }
         }
     }
+    let _ = std::fs::remove_dir_all(&made);
     assert!(
         fell_back.is_empty(),
         "PM_MEDIA_HWDEC=auto fell back to software although a device opens \
