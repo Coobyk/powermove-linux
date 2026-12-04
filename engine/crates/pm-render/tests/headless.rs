@@ -1123,8 +1123,13 @@ fn solid_clip(path: &std::path::Path, color: &str) {
     let bin = std::env::var_os("PM_FFMPEG_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
+            std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(
+                if cfg!(target_os = "macos") {
+                    "Library/Caches/powermove-engine/ffmpeg/out"
+                } else {
+                    ".cache/powermove-engine/ffmpeg/out"
+                },
+            )
         })
         .join("bin/ffmpeg");
     let source = format!("color=c={color}:size=160x90:rate=30:duration=2");

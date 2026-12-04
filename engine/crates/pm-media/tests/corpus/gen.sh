@@ -18,7 +18,8 @@
 # -threads 4.
 set -euo pipefail
 
-OUT="${1:-${PM_MEDIA_CORPUS:-$HOME/Library/Caches/powermove-engine/media-corpus}}"
+if [[ "$(uname -s)" == Linux ]]; then CACHE="${XDG_CACHE_HOME:-$HOME/.cache}"; else CACHE="$HOME/Library/Caches"; fi
+OUT="${1:-${PM_MEDIA_CORPUS:-$CACHE/powermove-engine/media-corpus}}"
 FFMPEG="${FFMPEG:-/opt/homebrew/bin/ffmpeg}"
 [[ -x "$FFMPEG" ]] || { echo "error: needs Homebrew FFmpeg at $FFMPEG (brew install ffmpeg)" >&2; exit 1; }
 mkdir -p "$OUT.partial"

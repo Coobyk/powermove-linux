@@ -40,8 +40,13 @@ fn ffmpeg_tool(name: &str) -> PathBuf {
     let root = std::env::var_os("PM_FFMPEG_DIR")
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join("Library/Caches/powermove-engine/ffmpeg/out"))
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home).join(if cfg!(target_os = "macos") {
+                    "Library/Caches/powermove-engine/ffmpeg/out"
+                } else {
+                    ".cache/powermove-engine/ffmpeg/out"
+                })
+            })
         })
         .expect("PM_FFMPEG_DIR or HOME");
     let tool = root.join("bin").join(name);
