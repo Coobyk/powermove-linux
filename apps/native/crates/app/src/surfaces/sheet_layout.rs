@@ -1224,9 +1224,9 @@ pub mod native {
             &mut self,
             id: &str,
             label: &str,
-            default: bool,
-            destructive: bool,
             enabled: bool,
+            default: bool,
+            _cancel: bool,
         ) {
             let button = NSButton::default();
             *button.enabled.lock().unwrap() = enabled;
@@ -1235,8 +1235,14 @@ pub mod native {
                 id: id.to_owned(),
                 label: label.to_owned(),
                 default,
-                destructive,
+                destructive: false,
             });
+        }
+        /// Draws an added button as one that discards or deletes.
+        pub fn mark_destructive(&mut self, id: &str) {
+            if let Some(spec) = self.button_specs.iter_mut().find(|b| b.id == id) {
+                spec.destructive = true;
+            }
         }
         pub fn footer(&self, order: &[&str], _leading: Option<&str>) {
             *self.footer_order.lock().unwrap() = order.iter().map(|id| (*id).to_owned()).collect();

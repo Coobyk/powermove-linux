@@ -269,7 +269,12 @@ impl SheetView {
 
     fn field_event(&mut self, id: &str, event: &TextEvent, cx: &mut Context<Self>) {
         match event {
-            TextEvent::Changed(value) => self.set_value(id, value),
+            // Each edit is reported, as AppKit's text-did-change is: a
+            // controller keeps its buttons in step with what is typed.
+            TextEvent::Changed(value) => {
+                self.set_value(id, value);
+                self.send(&format!("changed:{id}"));
+            }
             TextEvent::Committed(value) => {
                 self.set_value(id, value);
                 self.send(id);
@@ -596,8 +601,12 @@ mod tests {
         let mut sheet = Sheet::new("New Project", &tokens, false, ());
         sheet.text("name", "Name", "Untitled", false, true);
         sheet.number("fps", "Frame Rate", "30", "fps", true);
-        sheet.button("cancel", "Cancel", false, false, true);
-        sheet.button("create", "Create", true, false, false);
+        // The arguments are AppKit's: enabled, default, cancel.
+        sheet.button("cancel", "Cancel", true, false, true);
+        sheet.button("create", "Create", false, true, false);
+        assert!(sheet.buttons["cancel"].isEnabled());
+        let default: Vec<_> = sheet.button_specs.iter().filter(|b| b.default).map(|b| b.id.as_str()).collect();
+        assert_eq!(default, ["create"]);
         assert_eq!(sheet.rows.len(), 2);
         assert_eq!(sheet.values.lock().unwrap()["fps"], "30");
         assert!(!sheet.buttons["create"].isEnabled());

@@ -94,7 +94,10 @@ mod linux {
             }
         }
         for button in &surface.buttons {
-            sheet.button(button.id, button.label, button.default, button.destructive, button.enabled);
+            sheet.button(button.id, button.label, button.enabled, button.default, button.id == "cancel");
+            if button.destructive {
+                sheet.mark_destructive(button.id);
+            }
         }
         sheet.footer(&[], None);
         (sheet, BTreeMap::new())
