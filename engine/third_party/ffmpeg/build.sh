@@ -411,6 +411,11 @@ else
     --target-os=linux
     "$LINUX_EXE_RPATH"
     "$LINUX_SO_RPATH"
+    # SVT-AV1's CMake build hands nasm absolute source paths, which become local
+    # STT_FILE symbols. strip removes them, but the GNU build ID is hashed before
+    # that, so the build ID would follow $WORK. Dropping local symbols at link
+    # time keeps libavcodec byte-identical across work directories.
+    --extra-ldsoflags=-Wl,--discard-all
     # libstdc++ for harfbuzz and zimg (C++). iconv is in glibc on GNU/Linux.
     --extra-libs="-lstdc++ -lm"
   )
