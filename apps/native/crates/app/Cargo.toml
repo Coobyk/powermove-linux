@@ -147,6 +147,10 @@ gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default
 gpui_parley = { package = "gpui_ce_parley", path = "../../vendor/gpui-ce/crates/gpui_ce_parley", features = ["system-fonts"] }
 gpui_wgpu = { package = "gpui_ce_wgpu", path = "../../vendor/gpui-ce/crates/gpui_wgpu" }
 
+# Vision's face and upper-body requests off macOS.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+pm-vision = { path = "../vision" }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 pm-compat-runner = { path = "../compat-runner", features = ["macos-sandbox"] }
 pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }

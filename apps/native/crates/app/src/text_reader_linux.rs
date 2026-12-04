@@ -1,7 +1,7 @@
 //! Reading text in frames off macOS. macOS asks the system's detector
 //! (Vision); Linux asks Tesseract when it is installed (`tesseract` on PATH)
 //! and finds nothing when it is not, as macOS does when its detector fails.
-//! There is no face or body detector here: those find nothing.
+//! Faces and bodies are `pm-vision`'s (see `faces.rs`).
 use std::io::Write;
 use std::process::{Command, Stdio};
 

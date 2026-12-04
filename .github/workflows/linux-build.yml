@@ -53,7 +53,13 @@ jobs:
             -p pm-store-host \
             -p pm-transcribe \
             -p pm-aero-core \
-            -p pm-aero-eval
+            -p pm-aero-eval \
+            -p pm-vision
+      - name: pm-vision unit tests (no model download)
+        working-directory: apps/native
+        env:
+          PM_VISION_DOWNLOAD: "0"
+        run: cargo test --locked -p pm-vision
       - name: macos-haptics is a no-op off macOS
         run: |
           node -e '

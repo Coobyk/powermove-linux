@@ -16,6 +16,27 @@ incremental = false
 debug = 0
 incremental = false
 
+# Face and person detection off macOS (pm-vision) runs its models through
+# tract; unoptimised, a frame takes seconds instead of tens of milliseconds.
+[profile.dev.package.pm-vision]
+opt-level = 3
+[profile.dev.package.tract-core]
+opt-level = 3
+[profile.dev.package.tract-data]
+opt-level = 3
+[profile.dev.package.tract-extra]
+opt-level = 3
+[profile.dev.package.tract-hir]
+opt-level = 3
+[profile.dev.package.tract-linalg]
+opt-level = 3
+[profile.dev.package.tract-nnef]
+opt-level = 3
+[profile.dev.package.tract-onnx]
+opt-level = 3
+[profile.dev.package.tract-onnx-opl]
+opt-level = 3
+
 # Shipped app bundle binaries: thin-LTO, single codegen unit, line-table .dSYM
 # packed alongside, symbols stripped from the shipped Mach-O so crashes still
 # symbolicate via `atos -l`.

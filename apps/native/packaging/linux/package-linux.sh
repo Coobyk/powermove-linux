@@ -34,7 +34,7 @@
 #   usr/bin/      powermove-native, pm-store-helper, pm-glsl-compiler, ffmpeg, ffprobe
 #   usr/lib/      FFmpeg (libav*, libsw*) and other bundled shared libraries
 #   usr/Resources/  notification sound, Credits.rtf, licences, transcribe/,
-#                   claude/, codex/ (optional)
+#                   vision/, claude/, codex/ (optional)
 #   usr/libexec/powermove/  desktop-integration, doctor (AppRun --pm-*)
 #   usr/share/    applications, metainfo, mime/packages, icons/hicolor,
 #                 licenses/ffmpeg, powermove/build-info
@@ -203,6 +203,18 @@ fi
 if [ -n "$CODEX_VENDOR" ]; then
   [ -x "$CODEX_VENDOR/bin/codex" ] || { echo "error: --codex-vendor needs $CODEX_VENDOR/bin/codex" >&2; exit 1; }
   cp -a "$CODEX_VENDOR" "$STAGE/usr/Resources/codex"
+fi
+# Face and person models (pm-vision): from PM_VISION_MODELS or the user's
+# cache (scripts/linux-vision-models.sh); without them the app fetches them
+# on first use.
+VISION_SRC="${PM_VISION_MODELS:-${XDG_CACHE_HOME:-$HOME/.cache}/powermove/vision}"
+if [ -f "$VISION_SRC/face_detection_yunet_2023mar.onnx" ] && [ -f "$VISION_SRC/object_detection_nanodet_2022nov.onnx" ]; then
+  mkdir -p "$STAGE/usr/Resources/vision"
+  cp "$VISION_SRC/face_detection_yunet_2023mar.onnx" "$VISION_SRC/object_detection_nanodet_2022nov.onnx" \
+    "$STAGE/usr/Resources/vision/"
+  cp "$ROOT/apps/native/crates/vision/MODELS.md" "$STAGE/usr/Resources/vision/"
+else
+  echo "note: no vision models in $VISION_SRC; the app fetches them on first use (scripts/linux-vision-models.sh)." >&2
 fi
 # A development bundle runs only on a profile it is given (main.rs
 # `profile_refusal` reads <exe>/../Info.plist, as on macOS).
