@@ -250,7 +250,12 @@ impl RenderCache {
         }
         let (mut entries, mut bytes) = (0u64, 0u64);
         for entry in fs::read_dir(&self.root)? {
-            let path = entry?.path();
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let path = entry.path();
             let frame = path.extension().is_some_and(|s| s == "frame");
             if !frame && path.extension().is_none_or(|s| s != "keep") {
                 continue;
