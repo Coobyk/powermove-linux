@@ -59,7 +59,6 @@ test("all tagged public controls and new compositional controls export native se
     "font",
     "point",
     "ramp",
-    "segmented",
     "select",
     "angle",
     "text",
@@ -69,6 +68,12 @@ test("all tagged public controls and new compositional controls export native se
     "toolbar-item",
   ])
     expect(kinds).toContain(kind);
+  // Segmented is the kit's one segmented control (PM-409), tagged as a kit
+  // component rather than a `control` kind.
+  const segmented = [...root.host.nodes.values()].find(
+    (n) => n.props["data-pm-component"] === "segmented-control",
+  );
+  expect(segmented?.props.role).toBe("radiogroup");
 });
 test("menu navigation skips disabled entries and activates typed callback", async () => {
   const { root } = recorder();
