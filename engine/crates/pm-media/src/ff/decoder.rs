@@ -849,6 +849,19 @@ unsafe fn convert_to_planar(
     range: Range,
     label: String,
 ) -> Result<DecodedFrame> {
+    unsafe { convert_to_planar_with(pool, f, range, label, true) }
+}
+
+/// `direct` lets NV12 and P010 rows, which hardware decoders return for
+/// every frame, be split without the per-sample reader. The result is the
+/// same either way.
+unsafe fn convert_to_planar_with(
+    pool: &FramePool,
+    f: *const ff::AVFrame,
+    range: Range,
+    label: String,
+    direct: bool,
+) -> Result<DecodedFrame> {
     unsafe {
         let fmt = (*f).format;
         let d = ff::av_pix_fmt_desc_get(fmt);
@@ -934,8 +947,39 @@ unsafe fn convert_to_planar(
             }
         };
         let neutral = if depth > 8 { 1u16 << (depth - 1) } else { 128 };
+        let semi = direct && (fmt == ff::AV_PIX_FMT_NV12 || fmt == ff::AV_PIX_FMT_P010LE);
         for (op, plane) in layout.planes.iter().enumerate() {
             for y in 0..plane.height {
+                if semi {
+                    // Plane 0 is luma; plane 1 interleaves Cb and Cr.
+                    let (sp, step, first) = match op {
+                        0 => (0, 1, 0),
+                        1 => (1, 2, 0),
+                        _ => (1, 2, 1),
+                    };
+                    let src = (*f).data[sp].offset(y as isize * (*f).linesize[sp] as isize);
+                    let dst = slot.ptr().add(plane.offset + y * plane.stride);
+                    if bps == 1 {
+                        if step == 1 {
+                            ptr::copy_nonoverlapping(src, dst, plane.width);
+                        } else {
+                            let src = std::slice::from_raw_parts(src, plane.width * 2);
+                            let dst = std::slice::from_raw_parts_mut(dst, plane.width);
+                            for (o, pair) in dst.iter_mut().zip(src.chunks_exact(2)) {
+                                *o = pair[first];
+                            }
+                        }
+                    } else {
+                        // P010 keeps its 10 bits at the top of each word.
+                        let src = src as *const u16;
+                        let dst = dst as *mut u16;
+                        for x in 0..plane.width {
+                            let v = src.add(x * step + first).read_unaligned();
+                            dst.add(x).write_unaligned(u16::from_le(v) >> 6);
+                        }
+                    }
+                    continue;
+                }
                 if pal {
                     // Palette entries are native-endian 0xAARRGGBB.
                     let palette = (*f).data[1] as *const u32;
@@ -1004,5 +1048,47 @@ unsafe fn convert_to_planar(
             })),
             color: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The direct NV12/P010 split writes what the per-sample reader writes.
+    #[test]
+    fn direct_semi_planar_conversion_matches_the_per_sample_one() {
+        let pool = FramePool::new(64 << 20);
+        for fmt in [ff::AV_PIX_FMT_NV12, ff::AV_PIX_FMT_P010LE] {
+            for (w, h) in [(64, 36), (37, 21), (2, 2), (1, 1)] {
+                unsafe {
+                    let mut f = ff::av_frame_alloc();
+                    (*f).format = fmt;
+                    (*f).width = w;
+                    (*f).height = h;
+                    assert!(ff::av_frame_get_buffer(f, 0) >= 0);
+                    let mut seed = 0x9e37_79b9u32 ^ (w * 131 + h) as u32;
+                    for (p, rows) in [(0, h), (1, (h + 1) / 2)] {
+                        let len = ((*f).linesize[p] * rows) as usize;
+                        for i in 0..len {
+                            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            *(*f).data[p].add(i) = (seed >> 24) as u8;
+                        }
+                    }
+                    let run = |direct| {
+                        convert_to_planar_with(&pool, f, Range::Limited, "x".into(), direct)
+                            .unwrap()
+                    };
+                    let (fast, slow) = (run(true), run(false));
+                    assert_eq!(fast.format, slow.format, "{fmt} {w}x{h}");
+                    assert_eq!(
+                        fast.md5_hex().unwrap(),
+                        slow.md5_hex().unwrap(),
+                        "{fmt} {w}x{h}"
+                    );
+                    ff::av_frame_free(&mut f);
+                }
+            }
+        }
     }
 }
