@@ -1502,7 +1502,8 @@ impl Controller {
                     entry.shortcut = row["id"]
                         .as_str()
                         .filter(|c| !c.is_empty())
-                        .and_then(pm_shell::menu::chord_for);
+                        .and_then(pm_shell::menu::chord_for)
+                        .map(|chord| pm_shell::menu::shortcut_label(&chord));
                     entry
                 })
                 .collect()
