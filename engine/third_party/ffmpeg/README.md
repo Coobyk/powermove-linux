@@ -167,7 +167,9 @@ rpaths, minimum macOS, and linked libraries. It contains no timestamps or local 
 Install prefix `/powermove/ffmpeg` is a placeholder compiled into the binaries so no
 local path reaches them; nothing is read from it at run time. `-ffile-prefix-map`
 keeps the work directory out of dependency `__FILE__` strings, and FFmpeg itself is
-built in-tree with relative source paths.
+built in-tree with relative source paths. FFmpeg's configure arguments are compiled
+into the libraries (`-buildconf`), so the Linux build passes no `--extra-cflags`
+(which would carry the work directory) to FFmpeg.
 
 ## Verification
 
