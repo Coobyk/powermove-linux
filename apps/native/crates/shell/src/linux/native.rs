@@ -605,6 +605,11 @@ const CONTRIBUTED: &str = "contributed\u{1f}";
 pub enum WindowOp {
     Activate,
     Close,
+    /// Draw again: the menu overlay changed.
+    Refresh,
+    Minimize,
+    Zoom,
+    FullScreen,
 }
 
 /// The keymap in use plus the menu bar's own keys, which Linux has no menu
@@ -662,6 +667,7 @@ pub struct Host {
     /// Presses the resolver let go, waiting to reach the focused view.
     replays: RefCell<std::collections::VecDeque<(u64, gpui::KeyDownEvent)>>,
     window_ops: RefCell<Vec<WindowOp>>,
+    pub(crate) overlay: RefCell<Option<crate::linux::menu_overlay::Overlay>>,
     staged_native_panels: RefCell<Option<NativePanelGeometry>>,
     export_activity: Cell<Option<ExportActivity>>,
     agent_status: RefCell<AgentStatus>,
@@ -738,6 +744,7 @@ impl Host {
             key_events: Default::default(),
             replays: Default::default(),
             window_ops: Default::default(),
+            overlay: Default::default(),
             staged_native_panels: RefCell::new(None),
             export_activity: Cell::new(None),
             agent_status: RefCell::new(AgentStatus::default()),
@@ -916,10 +923,94 @@ impl Host {
         }
     }
     /// An open menu's turn at a key press. True: the menu took it.
-    pub fn menu_key(&mut self, _keystroke: &gpui::Keystroke) -> bool {
-        false
+    pub fn menu_key(&mut self, keystroke: &gpui::Keystroke) -> bool {
+        let m = keystroke.modifiers;
+        let outcome = match &mut *self.overlay.borrow_mut() {
+            Some(overlay) => overlay.key(
+                &keystroke.key,
+                keystroke.key_char.as_deref(),
+                m.control || m.platform || m.alt,
+            ),
+            None => return false,
+        };
+        self.menu_outcome(outcome);
+        true
     }
-    pub fn close_menu(&self) {}
+    /// Closes the open menu without a choice.
+    pub fn close_menu(&self) {
+        if self.overlay.borrow().is_some() {
+            self.menu_outcome(crate::linux::menu_overlay::Outcome::Close);
+        }
+    }
+    pub fn menu_shown(&self) -> bool {
+        self.overlay.borrow().is_some()
+    }
+    pub(crate) fn menu_hover(&self, depth: usize, index: usize) -> bool {
+        self.overlay
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|o| o.hover(depth, index))
+    }
+    pub(crate) fn menu_click(
+        &self,
+        depth: usize,
+        index: usize,
+    ) -> Option<crate::linux::menu_overlay::Outcome> {
+        self.overlay.borrow_mut().as_mut().map(|o| o.click(depth, index))
+    }
+    pub(crate) fn menu_outcome(&self, outcome: crate::linux::menu_overlay::Outcome) {
+        use crate::linux::menu_overlay::Outcome;
+        let closed = match outcome {
+            Outcome::Changed => None,
+            Outcome::Run { command, stays } => {
+                let (name, args) = crate::menu::split_palette_command(&command);
+                crate::telemetry::command(name, pm_telemetry::Via::Menu);
+                let closed = if stays {
+                    None
+                } else {
+                    self.overlay.borrow_mut().take().map(|o| o.completion)
+                };
+                match name {
+                    crate::menu::QUIT_ACTION => self.send_command("quit", vec![]),
+                    "performMiniaturize:" => self.window_op(WindowOp::Minimize),
+                    "performZoom:" => self.window_op(WindowOp::Zoom),
+                    "toggleFullScreen:" => self.window_op(WindowOp::FullScreen),
+                    _ => self.send_command(name, args),
+                }
+                closed
+            }
+            Outcome::Close => self.overlay.borrow_mut().take().map(|o| {
+                if let Some(dismiss) = o.dismiss {
+                    self.send_command(&dismiss, vec![]);
+                }
+                o.completion
+            }),
+        };
+        if let Some(completion) = closed {
+            self.menu_open.set(false);
+            if let Some(name) = completion {
+                self.send_command(&name, vec![]);
+            }
+        }
+        self.window_op(WindowOp::Refresh);
+    }
+    fn show_overlay(&self, overlay: crate::linux::menu_overlay::Overlay) {
+        // A menu still up is closed first, as AppKit ends its tracking.
+        self.close_menu();
+        *self.overlay.borrow_mut() = Some(overlay);
+        self.menu_open.set(true);
+        self.window_op(WindowOp::Refresh);
+    }
+    /// Opens the main menu (File, Edit, …) as a menu at the window's corner.
+    pub fn open_main_menu(&self) {
+        let items = crate::linux::menu_overlay::main_menu(self.menu_state.borrow().as_ref());
+        self.show_overlay(crate::linux::menu_overlay::Overlay::at(
+            items,
+            8.,
+            self.toolbar_inset().max(8.),
+            None,
+        ));
+    }
     /// Asks the window's command loop to run `op` (it has the GPUI window).
     pub fn window_op(&self, op: WindowOp) {
         self.window_ops.borrow_mut().push(op);
@@ -1148,21 +1239,37 @@ impl Host {
     pub fn select_tool(&self, _command: &str) {}
     pub fn open_palette(&mut self, state: &MenuState) {
         self.publish_menu_state(state);
-        self.menu_open.set(true);
+        let choices =
+            crate::linux::menu_overlay::palette_choices(state, &self.contributed_choices);
+        self.show_overlay(crate::linux::menu_overlay::Overlay::choices(
+            &choices,
+            None,
+            None,
+            "Search commands",
+        ));
     }
     pub fn context_menu(&self, items: &[MenuEntry], x: f32, y: f32) {
         self.context_menu_with_completion(items, x, y, None);
     }
     pub fn context_menu_with_completion(
         &self,
-        _items: &[MenuEntry],
-        _x: f32,
-        _y: f32,
+        items: &[MenuEntry],
+        x: f32,
+        y: f32,
         completion: Option<String>,
     ) {
-        if let Some(command) = completion {
-            self.send_command(&command, vec![]);
+        if items.is_empty() {
+            if let Some(command) = completion {
+                self.send_command(&command, vec![]);
+            }
+            return;
         }
+        self.show_overlay(crate::linux::menu_overlay::Overlay::at(
+            items.to_vec(),
+            x,
+            y,
+            completion,
+        ));
     }
     pub fn prompt_workspace_name(&self, _workspace: &str) {}
     pub fn edit_workspace_definition(&self, _json: &str) {}
@@ -1195,6 +1302,7 @@ impl Host {
         });
     }
     pub fn dismiss_transients(&self) {
+        self.close_menu();
         self.menu_open.set(false);
         self.flowchart_open.set(false);
         *self.chooser.borrow_mut() = None;
@@ -1207,26 +1315,37 @@ impl Host {
         &mut self,
         _owner: Option<std::sync::Arc<NativeWindow>>,
         choices: Vec<Choice>,
-        _anchor: Option<crate::layout::Rect>,
+        anchor: Option<crate::layout::Rect>,
         _other_triggers: Vec<crate::layout::Rect>,
         _page: Option<usize>,
-        _dismiss: Option<String>,
-        _placeholder: &str,
+        dismiss: Option<String>,
+        placeholder: &str,
         _composer: Option<(ComposerPicker, bool)>,
     ) {
-        self.contributed_choices = choices;
-        self.menu_open.set(true);
+        self.show_overlay(crate::linux::menu_overlay::Overlay::choices(
+            &choices,
+            anchor.map(|r| (r.x, r.y + r.h)),
+            dismiss,
+            placeholder,
+        ));
     }
     pub fn update_menu(
         &mut self,
         choices: Vec<Choice>,
         _search: Option<bool>,
-        _dismiss: Option<String>,
+        dismiss: Option<String>,
     ) -> bool {
-        if !self.menu_open.get() {
+        let Some(overlay) = &mut *self.overlay.borrow_mut() else {
+            return false;
+        };
+        if overlay.query.is_none() {
             return false;
         }
-        self.contributed_choices = choices;
+        overlay.set_choices(&choices);
+        if dismiss.is_some() {
+            overlay.dismiss = dismiss;
+        }
+        self.window_op(WindowOp::Refresh);
         true
     }
     pub fn open_add_menu(&mut self, choices: Vec<Choice>, anchor: Option<crate::layout::Rect>) {

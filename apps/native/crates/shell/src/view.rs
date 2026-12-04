@@ -3305,10 +3305,21 @@ impl Render for Editor {
             .size_full()
             .child(scene)
             .children(self.drag_overlay(w, cx))
+            .children(self.linux_menu(w))
     }
 }
 
 impl Editor {
+    /// The open menu (context menu, main menu, picker, palette), drawn in
+    /// the window: Linux has no AppKit menu to hand it to.
+    #[cfg(target_os = "linux")]
+    fn linux_menu(&self, w: &Window) -> Option<AnyElement> {
+        crate::linux::menu_overlay::render(self.host.as_ref()?, w)
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn linux_menu(&self, _: &Window) -> Option<AnyElement> {
+        None
+    }
     /// The editor's own focus: where keys go when no control has them.
     #[cfg(target_os = "linux")]
     pub(crate) fn shell_focus(&self) -> FocusHandle {

@@ -10,6 +10,7 @@ use std::{
 };
 
 pub(crate) mod keys;
+pub(crate) mod menu_overlay;
 
 /// The key context a text field holds while it edits: its keys are typing.
 pub(crate) const FIELD_CONTEXT: &str = "PmTextField";
@@ -102,6 +103,13 @@ fn intercept_keys(cx: &mut App) {
         let Ok(mut h) = host.try_borrow_mut() else {
             return;
         };
+        // F10 opens the main menu, the desktop's key for a menu bar.
+        let m = key.keystroke.modifiers;
+        if key.keystroke.key == "f10" && !(m.control || m.platform || m.alt || m.shift) {
+            h.open_main_menu();
+            cx.stop_propagation();
+            return;
+        }
         if h.key_down(&key, field) {
             cx.stop_propagation();
         }
@@ -420,6 +428,10 @@ fn open_editor_window(
                                     match op {
                                         native::WindowOp::Activate => window.activate(),
                                         native::WindowOp::Close => window.remove_window(),
+                                        native::WindowOp::Refresh => window.refresh(),
+                                        native::WindowOp::Minimize => window.minimize_window(),
+                                        native::WindowOp::Zoom => window.zoom_window(),
+                                        native::WindowOp::FullScreen => window.toggle_fullscreen(),
                                     }
                                 }
                                 true
