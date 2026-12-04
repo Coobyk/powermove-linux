@@ -19,7 +19,10 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     rc::Rc,
-    sync::atomic::Ordering,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 enum Msg {
@@ -33,12 +36,20 @@ enum Msg {
     Close(u64),
 }
 
+/// The presentation channel is process-wide: sheets can be answered or
+/// closed from worker threads (alerts wait there), while `install` drains it
+/// on the UI thread.
+static CHANNEL: OnceLock<(async_channel::Sender<Msg>, async_channel::Receiver<Msg>)> = OnceLock::new();
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
-    static CHANNEL: (async_channel::Sender<Msg>, async_channel::Receiver<Msg>) = async_channel::unbounded();
     /// Open sheets with the window each is a sheet of.
     static WINDOWS: RefCell<BTreeMap<u64, Open>> = RefCell::default();
-    static NEXT: Cell<u64> = const { Cell::new(1) };
     static REFRESH_QUEUED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn channel() -> &'static (async_channel::Sender<Msg>, async_channel::Receiver<Msg>) {
+    CHANNEL.get_or_init(async_channel::unbounded)
 }
 
 /// An open sheet: its window, the window it is a sheet of, and the hold on
@@ -51,13 +62,11 @@ struct Open {
 }
 
 fn send(msg: Msg) {
-    CHANNEL.with(|(tx, _)| {
-        let _ = tx.try_send(msg);
-    });
+    let _ = channel().0.try_send(msg);
 }
 
 pub(super) fn present(sheet: Sheet, first: Option<&str>, tx: async_channel::Sender<String>) -> u64 {
-    let key = NEXT.with(|next| next.replace(next.get() + 1));
+    let key = NEXT.fetch_add(1, Ordering::Relaxed);
     send(Msg::Present {
         key,
         sheet,
@@ -80,7 +89,7 @@ pub fn refresh() {
 
 /// Starts presenting sheets; requests made earlier are presented now.
 pub fn install(cx: &mut App) {
-    let rx = CHANNEL.with(|(_, rx)| rx.clone());
+    let rx = channel().1.clone();
     cx.spawn(async move |cx| {
         while let Ok(msg) = rx.recv().await {
             cx.update(|cx| handle(msg, cx));

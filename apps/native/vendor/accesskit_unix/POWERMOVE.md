@@ -16,5 +16,10 @@ The patch reads the property once when the event loop starts and connects to
 the bus immediately when it is already enabled, while still listening for
 later changes.
 
+`src/atspi/bus.rs` also wraps cache signal bodies in the one-element tuple
+the AT-SPI Cache interface expects; without it, at-spi2 clients log unknown
+`AddAccessible`/`RemoveAccessible` signatures and do not apply live cache
+updates. This part is taken from newer upstream accesskit_unix releases.
+
 Drop this folder when GPUI-CE uses an accesskit_unix release with equivalent
 initial-state handling.
