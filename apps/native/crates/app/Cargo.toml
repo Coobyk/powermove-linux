@@ -150,6 +150,7 @@ gpui_wgpu = { package = "gpui_ce_wgpu", path = "../../vendor/gpui-ce/crates/gpui
 # The desktop keyring (Secret Service) for account sessions and provider keys,
 # and freedesktop notifications with click actions: both already in GPUI's tree.
 oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "file_chooser"] }
 notify-rust = "4"
 futures-lite = "2"
 x11rb = { version = "0.13.1", features = ["xinput", "xfixes"] }

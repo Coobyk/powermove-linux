@@ -96,6 +96,97 @@ fn chooser() -> Option<&'static str> {
         .find(|c| command_exists(c))
 }
 
+enum PortalOutcome<T> {
+    Done(T),
+    Unavailable,
+}
+
+fn portal_filter(extensions: &[&str]) -> Option<ashpd::desktop::file_chooser::FileFilter> {
+    if extensions.is_empty() {
+        return None;
+    }
+    let mut filter = ashpd::desktop::file_chooser::FileFilter::new("Supported files");
+    for extension in extensions {
+        filter = filter.glob(&format!("*.{extension}"));
+    }
+    Some(filter)
+}
+
+fn portal_uri_path(uri: &ashpd::Uri) -> Option<PathBuf> {
+    url::Url::parse(uri.as_str()).ok()?.to_file_path().ok()
+}
+
+fn portal_open_paths(
+    xid: Option<u64>,
+    files: bool,
+    folders: bool,
+    multiple: bool,
+    extensions: &[&str],
+    prompt: &str,
+    default: Option<&Path>,
+) -> PortalOutcome<Vec<PathBuf>> {
+    use ashpd::desktop::file_chooser::SelectedFiles;
+    let result = futures_lite::future::block_on(async {
+        let mut request = SelectedFiles::open_file()
+            .title(prompt)
+            .accept_label(prompt)
+            .modal(true)
+            .multiple(multiple)
+            .directory(folders && !files);
+        if let Some(xid) = xid {
+            request = request.identifier(ashpd::WindowIdentifier::from_xid(xid));
+        }
+        if let Some(filter) = portal_filter(extensions) {
+            request = request.filter(filter);
+        }
+        if let Some(default) = default {
+            let folder = if default.is_dir() { Some(default) } else { default.parent() };
+            if let Some(folder) = folder {
+                request = request.current_folder(folder)?;
+            }
+        }
+        let selected = request.send().await?.response()?;
+        Ok::<_, ashpd::Error>(selected.uris().iter().filter_map(portal_uri_path).collect::<Vec<_>>())
+    });
+    match result {
+        Ok(paths) => PortalOutcome::Done(paths),
+        Err(ashpd::Error::Response(_)) => PortalOutcome::Done(vec![]),
+        Err(_) => PortalOutcome::Unavailable,
+    }
+}
+
+fn portal_save_path(
+    xid: Option<u64>,
+    name: &str,
+    directory: Option<&Path>,
+    extensions: &[&str],
+) -> PortalOutcome<Option<PathBuf>> {
+    use ashpd::desktop::file_chooser::SelectedFiles;
+    let result = futures_lite::future::block_on(async {
+        let mut request = SelectedFiles::save_file()
+            .title("Save")
+            .accept_label("Save")
+            .modal(true)
+            .current_name(name);
+        if let Some(xid) = xid {
+            request = request.identifier(ashpd::WindowIdentifier::from_xid(xid));
+        }
+        if let Some(filter) = portal_filter(extensions) {
+            request = request.filter(filter);
+        }
+        if let Some(directory) = directory {
+            request = request.current_folder(directory)?;
+        }
+        let selected = request.send().await?.response()?;
+        Ok::<_, ashpd::Error>(selected.uris().first().and_then(portal_uri_path))
+    });
+    match result {
+        Ok(path) => PortalOutcome::Done(path),
+        Err(ashpd::Error::Response(_)) => PortalOutcome::Done(None),
+        Err(_) => PortalOutcome::Unavailable,
+    }
+}
+
 fn zenity_filter(extensions: &[&str]) -> Option<String> {
     (!extensions.is_empty()).then(|| {
         let patterns = extensions
@@ -192,6 +283,7 @@ fn chooser_paths(stdout: &str) -> Vec<PathBuf> {
 }
 
 fn open_paths_linux(
+    xid: Option<u64>,
     files: bool,
     folders: bool,
     multiple: bool,
@@ -199,6 +291,12 @@ fn open_paths_linux(
     prompt: &str,
     default: Option<&Path>,
 ) -> Vec<PathBuf> {
+    if files || folders {
+        match portal_open_paths(xid, files, folders, multiple, extensions, prompt, default) {
+            PortalOutcome::Done(paths) => return paths,
+            PortalOutcome::Unavailable => {}
+        }
+    }
     match chooser() {
         Some("zenity") => zenity_open(files, folders, multiple, extensions, prompt, default),
         Some("kdialog") => kdialog_open(files, folders, multiple, extensions, prompt, default),
@@ -206,7 +304,11 @@ fn open_paths_linux(
     }
 }
 
-fn save_path_linux(name: &str, directory: Option<&Path>, extensions: &[&str]) -> Option<PathBuf> {
+fn save_path_linux(xid: Option<u64>, name: &str, directory: Option<&Path>, extensions: &[&str]) -> Option<PathBuf> {
+    match portal_save_path(xid, name, directory, extensions) {
+        PortalOutcome::Done(path) => return path,
+        PortalOutcome::Unavailable => {}
+    }
     let start = directory
         .unwrap_or(Path::new(""))
         .join(name)
@@ -254,18 +356,21 @@ fn save_path_linux(name: &str, directory: Option<&Path>, extensions: &[&str]) ->
 }
 
 /// An open chooser that takes `.cube` and `.3dl` files.
-pub fn lut_file(_window: &crate::platform::NSWindow) -> async_channel::Receiver<Option<PathBuf>> {
-    spawn_answer(|| {
-        open_paths_linux(true, false, false, &["cube", "3dl"], "Choose a LUT", None)
+pub fn lut_file(window: &crate::platform::NSWindow) -> async_channel::Receiver<Option<PathBuf>> {
+    let xid = window.xid();
+    spawn_answer(move || {
+        open_paths_linux(xid, true, false, false, &["cube", "3dl"], "Choose a LUT", None)
             .into_iter()
             .next()
     })
 }
 
 /// Import CDL…'s open chooser.
-pub fn cdl_file(_window: &crate::platform::NSWindow) -> async_channel::Receiver<Option<PathBuf>> {
-    spawn_answer(|| {
+pub fn cdl_file(window: &crate::platform::NSWindow) -> async_channel::Receiver<Option<PathBuf>> {
+    let xid = window.xid();
+    spawn_answer(move || {
         open_paths_linux(
+            xid,
             true,
             false,
             false,
@@ -298,18 +403,19 @@ pub fn paths_named(
 }
 
 pub fn paths_named_in(
-    _window: &crate::platform::NSWindow,
+    window: &crate::platform::NSWindow,
     save: bool,
     name: &str,
     start: Option<&Path>,
 ) -> async_channel::Receiver<Option<PathBuf>> {
+    let xid = window.xid();
     let name = name.to_owned();
     let start = start.map(Path::to_path_buf);
     spawn_answer(move || {
         if save {
-            save_path_linux(&name, start.as_deref(), &[])
+            save_path_linux(xid, &name, start.as_deref(), &[])
         } else {
-            open_paths_linux(true, false, false, &[], "Open", start.as_deref())
+            open_paths_linux(xid, true, false, false, &[], "Open", start.as_deref())
                 .into_iter()
                 .next()
         }
@@ -376,13 +482,14 @@ pub fn import_paths(
 }
 
 pub fn import_media_paths(
-    _window: &crate::platform::NSWindow,
+    window: &crate::platform::NSWindow,
     extensions: &[&str],
 ) -> async_channel::Receiver<Vec<PathBuf>> {
+    let xid = window.xid();
     let extensions = extensions.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     spawn_answer(move || {
         let exts = extensions.iter().map(String::as_str).collect::<Vec<_>>();
-        open_paths_linux(true, true, true, &exts, "Import", None)
+        open_paths_linux(xid, true, true, true, &exts, "Import", None)
     })
 }
 
@@ -674,12 +781,13 @@ pub fn answer_next_open_panel(paths: Vec<PathBuf>) {
 }
 
 pub fn choose_paths(
-    _window: &crate::platform::NSWindow,
+    window: &crate::platform::NSWindow,
     folders: bool,
     multiple: bool,
     extensions: &[&str],
     prompt: &str,
 ) -> async_channel::Receiver<Vec<PathBuf>> {
+    let xid = window.xid();
     let extensions = extensions.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let prompt = prompt.to_owned();
     spawn_answer(move || {
@@ -688,7 +796,7 @@ pub fn choose_paths(
             return paths;
         }
         let exts = extensions.iter().map(String::as_str).collect::<Vec<_>>();
-        open_paths_linux(!folders, folders, multiple, &exts, &prompt, None)
+        open_paths_linux(xid, !folders, folders, multiple, &exts, &prompt, None)
     })
 }
 
@@ -698,7 +806,7 @@ pub fn bundle_id() -> Option<String> {
 
 #[allow(clippy::too_many_arguments)]
 pub fn ext_open_dialog(
-    _window: &crate::platform::NSWindow,
+    window: &crate::platform::NSWindow,
     files: bool,
     folders: bool,
     multiple: bool,
@@ -708,30 +816,32 @@ pub fn ext_open_dialog(
     _message: Option<&str>,
     default_path: Option<&Path>,
 ) -> async_channel::Receiver<Option<Vec<PathBuf>>> {
+    let xid = window.xid();
     let extensions = extensions.to_vec();
     let title = title.unwrap_or("Open").to_owned();
     let default = default_path.map(Path::to_path_buf);
     spawn_answer(move || {
         let exts = extensions.iter().map(String::as_str).collect::<Vec<_>>();
-        let paths = open_paths_linux(files, folders, multiple, &exts, &title, default.as_deref());
+        let paths = open_paths_linux(xid, files, folders, multiple, &exts, &title, default.as_deref());
         (!paths.is_empty()).then_some(paths)
     })
 }
 
 pub fn ext_save_dialog(
-    _window: &crate::platform::NSWindow,
+    window: &crate::platform::NSWindow,
     _title: Option<&str>,
     _message: Option<&str>,
     default_path: Option<&Path>,
     default_name: Option<&str>,
     extensions: &[String],
 ) -> async_channel::Receiver<Option<PathBuf>> {
+    let xid = window.xid();
     let extensions = extensions.to_vec();
     let name = default_name.unwrap_or("Untitled").to_owned();
     let default = default_path.map(Path::to_path_buf);
     spawn_answer(move || {
         let exts = extensions.iter().map(String::as_str).collect::<Vec<_>>();
-        save_path_linux(&name, default.as_deref(), &exts)
+        save_path_linux(xid, &name, default.as_deref(), &exts)
     })
 }
 
@@ -917,10 +1027,12 @@ pub fn export_destination_in(
     if !folder {
         return paths_named_in(window, true, name, directory);
     }
+    let xid = window.xid();
     let name = PathBuf::from(name).file_name().map(|s| s.to_owned());
     let directory = directory.map(Path::to_path_buf);
     spawn_answer(move || {
         let parent = open_paths_linux(
+            xid,
             false,
             true,
             false,
@@ -940,7 +1052,16 @@ pub fn ns_window(
 ) -> Option<crate::platform::Retained<crate::platform::NSWindow>> {
     use raw_window_handle::HasWindowHandle;
     let raw = HasWindowHandle::window_handle(window).ok()?.as_raw();
-    Some(std::sync::Arc::new(crate::platform::NSWindow::new(format!("{raw:?}"))))
+    let xid = match raw {
+        raw_window_handle::RawWindowHandle::Xlib(handle) => Some(handle.window),
+        raw_window_handle::RawWindowHandle::Xcb(handle) => Some(u64::from(handle.window.get())),
+        _ => None,
+    };
+    let native = crate::platform::NSWindow::new(format!("{raw:?}"));
+    Some(std::sync::Arc::new(match xid {
+        Some(xid) => native.with_xid(xid),
+        None => native,
+    }))
 }
 
 /// There is no Dock on Linux; desktop attention requests are compositor

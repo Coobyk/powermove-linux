@@ -287,6 +287,7 @@ pub const PROJECT_MENU_RECENT: usize = 5;
 #[derive(Clone, Debug)]
 pub struct NativeWindow {
     pub id: Rc<str>,
+    xid: Option<u64>,
     title: Rc<RefCell<String>>,
     key: Rc<Cell<bool>>,
 }
@@ -299,12 +300,22 @@ impl NativeWindow {
     pub fn new(id: impl Into<String>) -> Self {
         Self {
             id: Rc::from(id.into()),
+            xid: None,
             title: Rc::new(RefCell::new("Powermove".into())),
             key: Rc::new(Cell::new(true)),
         }
     }
     pub fn id(&self) -> &str {
         &self.id
+    }
+    /// The X11 window id when this token describes one. XDG portal requests
+    /// use it to keep their chooser modal to the Powermove window.
+    pub fn xid(&self) -> Option<u64> {
+        self.xid
+    }
+    pub fn with_xid(mut self, xid: u64) -> Self {
+        self.xid = Some(xid);
+        self
     }
     #[allow(non_snake_case)]
     pub fn isKeyWindow(&self) -> bool {
