@@ -91,25 +91,26 @@ impl Keychain {
             Box::new(keychain::Mac),
         )
     }
-    /// Linux keeps the account session in the profile secret store: one
-    /// owner-only file per item, with no desktop-keyring prompt or dependency.
+    /// Linux keeps the account session in the desktop keyring (Secret
+    /// Service), moving an earlier build's owner-only profile file into it;
+    /// with no keyring the profile file stays the store (`keyring_linux`).
     #[cfg(not(target_os = "macos"))]
     pub fn for_app(profile: &Path) -> Self {
         Self::with_items(
             "com.powermove.native Powermove Cloud".into(),
             "session".into(),
             None,
-            Box::new(ProfileItems::new(profile)),
+            crate::keyring_linux::KeyringItems::new(profile),
         )
     }
-    /// `<bundle id> <name>` / `account` in the profile secret store.
+    /// `<bundle id> <name>` / `account` in the desktop keyring.
     #[cfg(not(target_os = "macos"))]
     pub fn named_with_profile(profile: &Path, name: &str, account: &str) -> Self {
         Self::with_items(
             format!("com.powermove.native {name}"),
             account.into(),
             None,
-            Box::new(ProfileItems::new(profile)),
+            crate::keyring_linux::KeyringItems::new(profile),
         )
     }
     pub fn with_items(
@@ -2159,8 +2160,46 @@ pub fn sign_out(cx: &mut App) {
     .detach();
 }
 
+/// The app became active (one of its windows took the focus): as on macOS,
+/// the plan is read again while Checkout or the Portal is open or when it was
+/// read a while ago. GPUI's Linux platform has no app-activation callback, so
+/// the focus is sampled. A secret the keyring couldn't take is noted once.
 #[cfg(not(target_os = "macos"))]
-fn follow_activation(_: &mut App) {}
+fn follow_activation(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let mut active = true;
+        loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(750))
+                .await;
+            cx.update(|cx| {
+                if crate::keyring_linux::take_fallback_note() {
+                    crate::error_log::shared(cx).borrow_mut().push(
+                        "Account",
+                        "No desktop keyring answered: Powermove keeps your sign-in in an owner-only file in its profile.",
+                    );
+                }
+                let now = cx.active_window().is_some();
+                let became = now && !active;
+                active = now;
+                if !became {
+                    return;
+                }
+                let Some(cloud) = cx.try_global::<Cloud>() else {
+                    return;
+                };
+                let stale = cloud
+                    .billing
+                    .read_at
+                    .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(300));
+                if cloud.billing.waiting.is_some() || stale {
+                    refresh_billing(cx);
+                }
+            });
+        }
+    })
+    .detach();
+}
 
 /// Settings › Account › Remember Installs on This Account.
 pub fn set_remember(remember: bool, cx: &mut App) {
