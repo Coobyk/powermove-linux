@@ -224,11 +224,11 @@ mod hw {
     }
 
     /// Gives `ctx` a hardware device `codec` decodes on, and returns the
-    /// surface format its frames then arrive in.
+    /// surface format its frames then arrive in and the device type's name.
     pub unsafe fn attach(
         ctx: *mut ff::AVCodecContext,
         codec: *const ff::AVCodec,
-    ) -> ff::AVPixelFormat {
+    ) -> (ff::AVPixelFormat, Option<String>) {
         unsafe {
             for &kind in requested() {
                 let mut i = 0;
@@ -250,10 +250,11 @@ mod hw {
                         break;
                     }
                     (*ctx).hw_device_ctx = held;
-                    return (*config).pix_fmt;
+                    let name = super::cstr(ff::av_hwdevice_get_type_name(kind));
+                    return ((*config).pix_fmt, name);
                 }
             }
-            ff::AV_PIX_FMT_NONE
+            (ff::AV_PIX_FMT_NONE, None)
         }
     }
 }
@@ -322,7 +323,20 @@ unsafe extern "C" fn get_format(
     fmt: *const ff::AVPixelFormat,
 ) -> ff::AVPixelFormat {
     unsafe {
-        let wanted = (*((*ctx).opaque as *const Opaque)).hw_format;
+        let mut wanted = (*((*ctx).opaque as *const Opaque)).hw_format;
+        // A stream with alpha (HEVC's alpha layer) decodes in software: the
+        // hardware decoders produce its base layer only.
+        let mut p = fmt;
+        while wanted != ff::AV_PIX_FMT_NONE && *p != ff::AV_PIX_FMT_NONE {
+            let d = ff::av_pix_fmt_desc_get(*p);
+            if !d.is_null()
+                && (*d).flags as u32 & ff::AV_PIX_FMT_FLAG_HWACCEL == 0
+                && (*d).flags as u32 & ff::AV_PIX_FMT_FLAG_ALPHA != 0
+            {
+                wanted = ff::AV_PIX_FMT_NONE;
+            }
+            p = p.add(1);
+        }
         let mut p = fmt;
         while wanted != ff::AV_PIX_FMT_NONE && *p != ff::AV_PIX_FMT_NONE {
             if *p == wanted {
@@ -384,6 +398,7 @@ pub struct FfDecoder {
     /// Frames a hardware decoder produced (copied back from the GPU).
     pub hardware_frames: usize,
     hw_format: ff::AVPixelFormat,
+    hw_device: Option<String>,
     /// Interlacing of the last decoded frame.
     pub last_fields: FieldFlags,
 }
@@ -457,9 +472,9 @@ impl FfDecoder {
                 (*ctx).thread_type = ff::FF_THREAD_SLICE as i32;
             }
             #[cfg(target_os = "linux")]
-            let hw_format = hw::attach(ctx, codec);
+            let (hw_format, hw_device) = hw::attach(ctx, codec);
             #[cfg(not(target_os = "linux"))]
-            let hw_format = ff::AV_PIX_FMT_NONE;
+            let (hw_format, hw_device) = (ff::AV_PIX_FMT_NONE, None::<String>);
             let op = Box::into_raw(Box::new(Opaque {
                 pool: pool.clone(),
                 hw_format,
@@ -491,6 +506,7 @@ impl FfDecoder {
                 corrupt: 0,
                 hardware_frames: 0,
                 hw_format,
+                hw_device,
                 last_fields: FieldFlags::default(),
             })
         }
@@ -498,6 +514,19 @@ impl FfDecoder {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The hardware device type this decoder was given (`cuda`, `vaapi`),
+    /// whether or not the stream then decoded on it: see
+    /// [`FfDecoder::hardware`].
+    pub fn hardware_device(&self) -> Option<&str> {
+        self.hw_device.as_deref()
+    }
+
+    /// Whether frames have come from the hardware decoder. A decoder given a
+    /// device that fell back to software for its stream says `false`.
+    pub fn hardware(&self) -> bool {
+        self.hardware_frames > 0
     }
 
     /// The decoder writes its output into pool frames itself.

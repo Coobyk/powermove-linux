@@ -928,3 +928,135 @@ fn hdr_exports_state_the_mastering_display_and_measured_light() {
         assert_eq!(visual.clli, Some(clli));
     }
 }
+
+/// Whether this machine's pinned FFmpeg encodes one `width`x`height` frame
+/// with a hardware `encoder`, asked directly (not through the exporter).
+fn hardware_encodes(encoder: &str, pix_fmt: &str, width: u32, height: u32) -> bool {
+    ffmpeg()
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg(format!("color=c=gray:s={width}x{height}:r=30:d=0.1"))
+        .args(["-frames:v", "1", "-c:v", encoder, "-pix_fmt", pix_fmt])
+        .args(["-f", "null", "-"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// A real export on a machine with a working NVENC goes through it: the
+/// exporter's shape probe accepts it, the file verifies, and the report says
+/// so. A size NVENC refuses (below its minimum) is encoded in software or
+/// refused by name, never sent to the GPU. Skips, aloud, without NVENC.
+#[test]
+fn nvenc_exports_are_hardware_encoded_and_refused_shapes_fall_back() {
+    if std::env::var_os("PM_EXPORT_NVENC").is_some_and(|v| v == "0") {
+        eprintln!("SKIP NVENC delivery: PM_EXPORT_NVENC=0");
+        return;
+    }
+    let (width, height) = (1280u32, 720u32);
+    let cases = [
+        (
+            "h264_nvenc",
+            "nv12",
+            Codec::H264 {
+                bitrate_bps: 8_000_000,
+            },
+            8,
+        ),
+        (
+            "hevc_nvenc",
+            "nv12",
+            Codec::Hevc {
+                bitrate_bps: 8_000_000,
+                ten_bit: false,
+            },
+            8,
+        ),
+        (
+            "hevc_nvenc",
+            "p010le",
+            Codec::Hevc {
+                bitrate_bps: 8_000_000,
+                ten_bit: true,
+            },
+            10,
+        ),
+    ];
+    let mut ran = 0;
+    for (encoder, pix_fmt, codec, depth) in cases {
+        if !hardware_encodes(encoder, pix_fmt, width, height) {
+            eprintln!("SKIP NVENC delivery: {encoder} {pix_fmt} does not encode here");
+            continue;
+        }
+        ran += 1;
+        let t = Temp::new();
+        let mut s = spec(&t.0, codec, Container::Mp4);
+        (s.width, s.height, s.frames) = (width, height, 12);
+        s.audio = Some(AudioSpec {
+            sample_rate: 48000,
+            channels: 2,
+            codec: AudioCodec::Aac,
+        });
+        let mut job = portable_export(s.clone());
+        for i in 0..s.frames {
+            let rgba: Vec<f32> = (0..width * height)
+                .flat_map(|p| {
+                    let (x, y) = (p % width, p / width);
+                    let r = x as f32 / width as f32;
+                    let g = y as f32 / height as f32;
+                    [r, g, (i as f32 / 12.0 + r * g).fract(), 1.0]
+                })
+                .collect();
+            job.push_frame(&WorkingFrame {
+                width,
+                height,
+                rgba: &rgba,
+            })
+            .unwrap();
+        }
+        let n = (s.frames as f64 * s.rate.den() as f64 / s.rate.num() as f64 * 48000.0).round();
+        job.push_audio(&tone(n as usize, 2, 48000)).unwrap();
+        let d = job.finish().unwrap();
+        assert_eq!(d.report.frames, s.frames);
+        assert_eq!(d.report.depth, depth);
+        assert_eq!(
+            d.report.hardware_encoder,
+            Some(true),
+            "{encoder} works here but the export did not use it: {:?}",
+            d.report.notes
+        );
+        assert!(
+            d.report
+                .notes
+                .contains(&format!("video encoder: {encoder}")),
+            "{:?}",
+            d.report.notes
+        );
+        eprintln!("NVENC delivery: {encoder} {pix_fmt} {width}x{height} verified");
+    }
+    if ran == 0 {
+        return;
+    }
+    // 96x64 is under NVENC's smallest frame: where the GPU refuses it, the
+    // export must not be handed to it.
+    if !hardware_encodes("h264_nvenc", "nv12", 96, 64) {
+        let t = Temp::new();
+        let s = spec(
+            &t.0,
+            Codec::H264 {
+                bitrate_bps: 1_000_000,
+            },
+            Container::Mp4,
+        );
+        match software::SoftwareSink::new(&s) {
+            Ok(_) => {
+                let d = write(s);
+                assert_eq!(d.report.hardware_encoder, Some(false));
+                eprintln!("NVENC delivery: 96x64 fell back to software as it must");
+            }
+            Err(e) => {
+                let m = e.to_string();
+                assert!(m.contains("h264_nvenc cannot encode here"), "{m}");
+                eprintln!("NVENC delivery: 96x64 refused by name (no software H.264): {m}");
+            }
+        }
+    }
+}

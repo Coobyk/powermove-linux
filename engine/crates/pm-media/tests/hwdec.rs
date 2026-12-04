@@ -1,7 +1,12 @@
 //! Linux hardware decode (`PM_MEDIA_HWDEC`): the frames a GPU decodes are the
 //! frames the software decoder produces, and a machine without a usable
-//! device decodes in software as if the switch were off. Without H.264/HEVC
-//! fixtures the test says it skipped.
+//! device decodes in software as if the switch were off.
+//!
+//! Each file reports `HWDEC <file>: hardware <device> <n>/<frames> frames`
+//! or `HWDEC <file>: software (<why>)`. Where the pinned FFmpeg opens a CUDA
+//! device, a software fallback for plain 8-bit 4:2:0 H.264/HEVC fails the
+//! test (`PM_MEDIA_HWDEC_REQUIRE=0` reports instead; `=1` requires hardware
+//! frames from whichever device opens).
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -9,6 +14,16 @@ mod common;
 use common::*;
 use pm_media::decode::Backend;
 use pm_media::vt::DecodePurpose;
+
+/// Whether the pinned FFmpeg creates a hardware device of `kind` here.
+fn device_opens(kind: &str) -> bool {
+    std::process::Command::new(ffmpeg_bin())
+        .args(["-v", "error", "-init_hw_device", kind])
+        .args(["-f", "lavfi", "-i", "color=s=64x64:d=0.1"])
+        .args(["-frames:v", "1", "-f", "null", "-"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
 
 #[test]
 fn hardware_decode_matches_the_reference_or_falls_back() {
@@ -22,15 +37,51 @@ fn hardware_decode_matches_the_reference_or_falls_back() {
         eprintln!("SKIP hardware decode: no H.264/HEVC fixtures");
         return;
     }
+    let (cuda, vaapi) = (device_opens("cuda"), device_opens("vaapi"));
+    eprintln!("HWDEC devices the pinned FFmpeg opens: cuda={cuda} vaapi={vaapi}");
+    let require = match std::env::var("PM_MEDIA_HWDEC_REQUIRE").as_deref() {
+        Ok("0") => |_plain: bool| false,
+        Ok("1") => |_plain: bool| true,
+        _ if cuda => |plain: bool| plain,
+        _ => |_plain: bool| false,
+    };
+    let mut fell_back = vec![];
     for path in files.iter().take(4) {
         let run = run_file(path, Some(&[Backend::Ffmpeg]), DecodePurpose::Export);
         let problems = check(&run);
         assert!(problems.is_empty(), "{}: {problems:?}", path.display());
         eprintln!("{}", summary(&run));
+        // NVDEC decodes plain 8-bit 4:2:0 on every GPU it runs on; alpha
+        // layers and other samplings are the driver's to refuse.
+        let plain = run.source.info.pix_fmt == "yuv420p" && !run.name.contains("alpha");
+        for r in &run.runs {
+            match &r.hardware_device {
+                Some((device, frames)) if *frames > 0 => {
+                    assert!(r.hardware, "{}: hardware frames unreported", run.name);
+                    eprintln!(
+                        "HWDEC {}: hardware {device} {frames}/{} frames",
+                        run.name, r.frames
+                    );
+                }
+                given => {
+                    let why = match given {
+                        Some((device, _)) => format!("{device} was attached but decoded nothing"),
+                        None => "no device opened for this codec".to_string(),
+                    };
+                    eprintln!("HWDEC {}: software ({why})", run.name);
+                    if require(plain) {
+                        fell_back.push(format!("{}: {why}", run.name));
+                    }
+                }
+            }
+        }
     }
-    if std::fs::read_dir("/dev/dri").is_err() && !std::path::Path::new("/dev/nvidiactl").exists() {
-        eprintln!(
-            "NOTE hardware decode: no GPU device here; this run validated the software fallback only"
-        );
+    assert!(
+        fell_back.is_empty(),
+        "PM_MEDIA_HWDEC=auto fell back to software although a device opens \
+         (cuda={cuda} vaapi={vaapi}): {fell_back:?}"
+    );
+    if !cuda && !vaapi {
+        eprintln!("NOTE hardware decode: no GPU device here; only the software fallback ran");
     }
 }
