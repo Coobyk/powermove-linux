@@ -108,7 +108,12 @@ impl ExportedSurface {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            pm_gpu::readback::read_raw(&self.device, &self.queue, &self.texture).unwrap_or_default()
+            pm_gpu::readback::read_raw(&self.device, &self.queue, &self.texture).unwrap_or_else(
+                |err| {
+                    eprintln!("pm-engine-service: exported surface readback failed: {err}");
+                    Vec::new()
+                },
+            )
         }
     }
 }

@@ -3746,6 +3746,54 @@ impl Editor {
                             // The ground also fills what those layers round off.
                             let fill = tint(ground, ground_alpha);
                             if let Some(r) = canvas_viewer.filter(|_| native) {
+                                #[cfg(not(target_os = "macos"))]
+                                if let Some(host) = &host {
+                                    let (surround, image, dest, retired) = {
+                                        let h = host.borrow();
+                                        (
+                                            h.tokens.viewer_surround(),
+                                            h.viewer_raster(),
+                                            h.viewer_image_bounds(r),
+                                            h.take_retired_viewer_rasters(),
+                                        )
+                                    };
+                                    for old in retired {
+                                        let _ = window.drop_image(old);
+                                    }
+                                    let slot_bounds = Bounds::new(
+                                        point(px(r.x), px(r.y)),
+                                        gpui::size(px(r.w), px(r.h)),
+                                    );
+                                    window.paint_quad(
+                                        PaintQuad::new(slot_bounds).background(rgb(surround)),
+                                    );
+                                    if let Some(image) = image
+                                        && dest.w > 0.
+                                        && dest.h > 0.
+                                    {
+                                        let dest_bounds = Bounds::new(
+                                            point(px(dest.x), px(dest.y)),
+                                            gpui::size(px(dest.w), px(dest.h)),
+                                        );
+                                        window.with_content_mask(
+                                            Some(ContentMask {
+                                                bounds: slot_bounds,
+                                                ..Default::default()
+                                            }),
+                                            |window| {
+                                                let _ = window.paint_image(
+                                                    dest_bounds,
+                                                    dest_bounds,
+                                                    Corners::default(),
+                                                    0.,
+                                                    image,
+                                                    0,
+                                                    false,
+                                                );
+                                            },
+                                        );
+                                    }
+                                }
                                 fill_rounded_off(window, r, viewer_radius, viewer_corners, fill);
                             }
                             for (_, body) in &panels.bodies {

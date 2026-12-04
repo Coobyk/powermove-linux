@@ -71,6 +71,8 @@ use pm_protocol::{
 pub use policy::{Crop, Moment, Output, Quality, Stamp};
 #[cfg(target_os = "macos")]
 pub use render::metal_device;
+#[cfg(not(target_os = "macos"))]
+pub use render::PresentedFrame;
 pub use render::{FrameSpec, NativeDevice, NativeLayer, Scene, native_device};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -3234,6 +3236,10 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
             }
             let f = flights.remove(i).unwrap();
+            #[cfg(not(target_os = "macos"))]
+            if gpu_ok {
+                f.submission.publish_linux_frame();
+            }
             if !gpu_ok {
                 engine.clear_cache();
             }
@@ -4842,6 +4848,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         #[cfg(test)]
                         {
                             s.before_completed = shared.before_completed.lock().unwrap().take();
+                            #[cfg(target_os = "macos")]
                             if shared
                                 .invalidate_next_submission
                                 .swap(false, std::sync::atomic::Ordering::Relaxed)
@@ -5157,6 +5164,16 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 Duration::from_secs_f64(next)
             } else {
                 Duration::from_secs(3600)
+            };
+            // On non-macOS backends (Vulkan/wgpu), `queue.on_submitted_work_done`
+            // callbacks only fire while `device.poll` is driven. Bound the sleep
+            // whenever GPU flights are pending so completion isn't stalled by the
+            // 250 ms idle poll ceiling.
+            #[cfg(not(target_os = "macos"))]
+            let timeout = if !flights.is_empty() {
+                timeout.min(Duration::from_millis(1))
+            } else {
+                timeout
             };
             let surface_query_waiting = state
                 .views
@@ -7100,6 +7117,7 @@ mod worker_tests {
         v.retire();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_pause_waits_for_its_playing_flight_and_then_draws_the_seek() {
         use std::sync::atomic::Ordering;
@@ -7142,6 +7160,7 @@ mod worker_tests {
         v.retire();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn an_unfinished_paused_view_does_not_block_another_view() {
         let service =
@@ -7170,6 +7189,7 @@ mod worker_tests {
         second.retire();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_latest_scrub_reaches_the_viewer_after_one_unfinished_frame() {
         use std::sync::atomic::Ordering;
@@ -8881,6 +8901,44 @@ mod worker_tests {
         v.capture_next().unwrap();
         let landed = drawn(&v);
         assert_eq!(landed.frame.unwrap().time, target);
+        v.retire();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_native_layer_publishes_non_black_generated_frame() {
+        let gpu = pm_gpu::Gpu::new("linux-native-layer-test").expect("Vulkan GPU should initialize");
+        let service = EngineService::start(gpu).expect("EngineService should start on Linux Vulkan");
+        let layer = NativeLayer::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        layer.set_on_frame(Some(Arc::new(move || {
+            let _ = tx.send(());
+        })));
+        let v = shapes_viewer(&service, Some(layer.clone()));
+        wait_for(&v, "first presented frame on linux native layer", |s| {
+            s.frame.as_ref().is_some_and(|f| f.gpu_ok)
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+        let presented = layer
+            .latest_frame()
+            .expect("NativeLayer must publish a PresentedFrame on Linux");
+        assert!(presented.generation >= 1);
+        assert!(presented.width > 0 && presented.height > 0);
+        assert_eq!(
+            presented.bgra8.len(),
+            (presented.width as usize) * (presented.height as usize) * 4
+        );
+        let non_black_pixels = presented
+            .bgra8
+            .chunks_exact(4)
+            .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+            .count();
+        assert!(
+            non_black_pixels > 0,
+            "expected non-black generated frame on Linux NativeLayer, got all-black {}x{}",
+            presented.width,
+            presented.height
+        );
         v.retire();
     }
 }

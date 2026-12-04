@@ -262,6 +262,12 @@ pub struct Controller {
     /// first real frame (`playback::Placeholder`); taken when its viewer is
     /// bound.
     pub(crate) viewer_poster: Option<std::path::PathBuf>,
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) viewer_layer: Option<pm_engine_service::NativeLayer>,
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) viewer_layer_generation: u64,
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) viewer_output: Option<pm_engine_service::Output>,
     /// The picture the viewer shows, kept as the last frame once it holds
     /// still (`poster::still`).
     pub(crate) last_frame_watch: crate::poster::StillWatch,
@@ -1748,6 +1754,12 @@ impl Controller {
             ghost_picture: None,
             ghost_retired: Vec::new(),
             viewer_poster: None,
+            #[cfg(not(target_os = "macos"))]
+            viewer_layer: None,
+            #[cfg(not(target_os = "macos"))]
+            viewer_layer_generation: 0,
+            #[cfg(not(target_os = "macos"))]
+            viewer_output: None,
             last_frame_watch: Default::default(),
             opening_workspace: None,
             front_restore: false,
@@ -4417,10 +4429,44 @@ impl Controller {
             .get("bg")
             .and_then(crate::node_string)
             .and_then(panels::parse_background);
+        #[cfg(not(target_os = "macos"))]
+        let linux_layer = {
+            let layer = pm_engine_service::NativeLayer::default();
+            if let Some(wake) = self.playback_wake.clone() {
+                layer.set_on_frame(Some(std::sync::Arc::new(move || {
+                    let _ = wake.try_send(());
+                })));
+            }
+            self.viewer_layer = Some(layer.clone());
+            self.viewer_layer_generation = 0;
+            self.viewer_output = None;
+            layer
+        };
+        #[cfg(not(target_os = "macos"))]
+        let initial_output = {
+            let rect = self.host.borrow().viewer_rect.get();
+            let (w, h) = match rect {
+                Some(r) if r.w >= 2. && r.h >= 2. => {
+                    (r.w.round().max(2.) as u32, r.h.round().max(2.) as u32)
+                }
+                _ => (
+                    (self.dimensions[0].round().clamp(2., 1920.) as u32).max(2),
+                    (self.dimensions[1].round().clamp(2., 1080.) as u32).max(2),
+                ),
+            };
+            pm_engine_service::Output {
+                width: w,
+                height: h,
+                display: 0,
+                headroom: 1.,
+                crop: None,
+            }
+        };
         let config = ViewerConfig {
             snapshot: p.snapshot.clone(),
             composition: comp,
             media,
+            #[cfg(target_os = "macos")]
             output: pm_engine_service::Output {
                 width: 640,
                 height: 360,
@@ -4428,10 +4474,12 @@ impl Controller {
                 headroom: 1.,
                 crop: None,
             },
+            #[cfg(not(target_os = "macos"))]
+            output: initial_output,
             #[cfg(target_os = "macos")]
             layer: Some(self.host.borrow().viewer_layer()),
             #[cfg(not(target_os = "macos"))]
-            layer: Some(pm_engine_service::NativeLayer::default()),
+            layer: Some(linux_layer),
             rate: self.rate,
             end: Some((self.duration() * TICKS_PER_SECOND as f64) as i64),
             audio: true,
