@@ -380,32 +380,213 @@ pub use imp::*;
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
-    /// Linux has no platform pointer lock in GPUI yet. Staying unlocked lets
-    /// callers use absolute pointer-motion deltas instead of suppressing them.
-    #[derive(Default)]
+    #[cfg(target_os = "linux")]
+    mod x11 {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        use std::time::Duration;
+
+        use x11rb::connection::Connection;
+        use x11rb::protocol::{Event, xfixes, xinput, xproto};
+        use x11rb::protocol::xproto::ConnectionExt as _;
+
+        struct Active {
+            deltas: Arc<Mutex<(f64, f64)>>,
+            stop: Arc<AtomicBool>,
+            thread: std::thread::JoinHandle<()>,
+        }
+
+        static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+
+        fn fp3232(value: xinput::Fp3232) -> f64 {
+            f64::from(value.integral) + value.frac as f64 / 4294967296.
+        }
+
+        fn axes(mask: &[u32]) -> impl Iterator<Item = usize> + '_ {
+            mask.iter().enumerate().flat_map(|(word, bits)| {
+                (0..32).filter_map(move |bit| ((*bits >> bit) & 1 != 0).then_some(word * 32 + bit))
+            })
+        }
+
+        fn run(
+            deltas: Arc<Mutex<(f64, f64)>>,
+            stop: Arc<AtomicBool>,
+            ready: mpsc::Sender<Result<(i16, i16), String>>,
+        ) {
+            if let Err(error) = run_locked(&deltas, &stop, &ready) {
+                let _ = ready.send(Err(error.to_string()));
+            }
+        }
+
+        fn run_locked(
+            deltas: &Arc<Mutex<(f64, f64)>>,
+            stop: &Arc<AtomicBool>,
+            ready: &mpsc::Sender<Result<(i16, i16), String>>,
+        ) -> anyhow::Result<()> {
+            let (conn, screen) = x11rb::connect(None)?;
+            let root = conn.setup().roots[screen].root;
+            xfixes::query_version(&conn, 4, 0)?.reply()?;
+            xinput::xi_query_version(&conn, 2, 3)?.reply()?;
+            let pointer = conn.query_pointer(root)?.reply()?;
+            let anchor = (pointer.root_x, pointer.root_y);
+            let mask = xinput::EventMask {
+                deviceid: 1, // XIAllMasterDevices
+                mask: vec![xinput::XIEventMask::RAW_MOTION],
+            };
+            xinput::xi_select_events(&conn, root, &[mask])?.check()?;
+            xfixes::hide_cursor(&conn, root)?.check()?;
+            conn.flush()?;
+            ready.send(Ok(anchor)).ok();
+            let result = motion_loop(&conn, root, anchor, deltas, stop);
+            let _ = conn.warp_pointer(0u32, root, 0, 0, 0, 0, anchor.0, anchor.1);
+            let _ = xfixes::show_cursor(&conn, root);
+            let _ = conn.flush();
+            result
+        }
+
+        fn motion_loop(
+            conn: &x11rb::rust_connection::RustConnection,
+            root: xproto::Window,
+            anchor: (i16, i16),
+            deltas: &Arc<Mutex<(f64, f64)>>,
+            stop: &Arc<AtomicBool>,
+        ) -> anyhow::Result<()> {
+            while !stop.load(Ordering::Relaxed) {
+                let mut moved = false;
+                while let Some(event) = conn.poll_for_event()? {
+                    if let Event::XinputRawMotion(raw) = event {
+                        let mut delta = (0., 0.);
+                        for (axis, value) in axes(&raw.valuator_mask).zip(&raw.axisvalues_raw) {
+                            match axis {
+                                0 => delta.0 = fp3232(*value),
+                                1 => delta.1 = fp3232(*value),
+                                _ => {}
+                            }
+                        }
+                        if delta != (0., 0.) {
+                            let mut total = deltas.lock().unwrap();
+                            total.0 += delta.0;
+                            total.1 += delta.1;
+                            moved = true;
+                        }
+                    }
+                }
+                if moved {
+                    conn.warp_pointer(0u32, root, 0, 0, 0, 0, anchor.0, anchor.1)?;
+                    conn.flush()?;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(())
+        }
+
+        pub fn engage() -> bool {
+            if cfg!(test) || std::env::var_os("DISPLAY").is_none() {
+                return false;
+            }
+            if std::env::var_os("WAYLAND_DISPLAY").is_some()
+                && std::env::var_os("XDG_SESSION_TYPE").is_some_and(|v| v == "wayland")
+            {
+                return false;
+            }
+            if ACTIVE.lock().unwrap().is_some() {
+                return false;
+            }
+            let deltas = Arc::new(Mutex::new((0., 0.)));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let thread = {
+                let deltas = deltas.clone();
+                let stop = stop.clone();
+                std::thread::spawn(move || run(deltas, stop, tx))
+            };
+            let Ok(Ok(_anchor)) = rx.recv_timeout(Duration::from_millis(200)) else {
+                let _ = thread.join();
+                return false;
+            };
+            *ACTIVE.lock().unwrap() = Some(Active { deltas, stop, thread });
+            true
+        }
+
+        pub fn take_delta() -> Option<(f64, f64)> {
+            let active = ACTIVE.lock().unwrap();
+            let active = active.as_ref()?;
+            let delta = std::mem::take(&mut *active.deltas.lock().unwrap());
+            (delta != (0., 0.)).then_some(delta)
+        }
+
+        pub fn release() {
+            let Some(active) = ACTIVE.lock().unwrap().take() else {
+                return;
+            };
+            active.stop.store(true, Ordering::Relaxed);
+            let _ = active.thread.join();
+        }
+    }
+
+    /// Horizontal numeric drags use raw X11 motion where the server supports
+    /// it; without it GPUI's absolute pointer motion remains the fallback.
+    #[derive(Debug, Default)]
     pub struct InfiniteDrag {
-        active: bool,
+        locked: bool,
     }
     impl InfiniteDrag {
         pub fn new() -> Self { Self::default() }
-        pub fn engage(&mut self) { self.active = true; }
-        pub fn take_delta_x(&self) -> Option<f64> { None }
-        pub fn release(&mut self) { self.active = false; }
+        pub fn engage(&mut self) {
+            #[cfg(target_os = "linux")]
+            if x11::engage() {
+                self.locked = true;
+            }
+        }
+        pub fn take_delta_x(&self) -> Option<f64> {
+            #[cfg(target_os = "linux")]
+            if self.locked {
+                return x11::take_delta().map(|(dx, _)| dx);
+            }
+            None
+        }
+        pub fn release(&mut self) {
+            if self.locked {
+                #[cfg(target_os = "linux")]
+                x11::release();
+            }
+            self.locked = false;
+        }
     }
     impl Drop for InfiniteDrag {
         fn drop(&mut self) { self.release(); }
     }
 
-    #[derive(Default)]
+    #[derive(Debug, Default)]
     pub struct PointerLock {
         locked: bool,
     }
     impl PointerLock {
         pub fn new() -> Self { Self::default() }
-        pub fn engage(&mut self, _: Option<(f64, f64)>) {}
+        pub fn engage(&mut self, _: Option<(f64, f64)>) {
+            #[cfg(target_os = "linux")]
+            if x11::engage() {
+                self.locked = true;
+            }
+        }
         pub fn is_locked(&self) -> bool { self.locked }
-        pub fn take_delta(&self) -> Option<(f64, f64)> { None }
-        pub fn release(&mut self) { self.locked = false; }
+        pub fn take_delta(&self) -> Option<(f64, f64)> {
+            #[cfg(target_os = "linux")]
+            if self.locked {
+                return x11::take_delta();
+            }
+            None
+        }
+        pub fn release(&mut self) {
+            if self.locked {
+                #[cfg(target_os = "linux")]
+                x11::release();
+            }
+            self.locked = false;
+        }
     }
     impl Drop for PointerLock {
         fn drop(&mut self) { self.release(); }

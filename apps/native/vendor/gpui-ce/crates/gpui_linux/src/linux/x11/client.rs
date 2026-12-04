@@ -2062,9 +2062,9 @@ impl X11ClientState {
         let root = conn.setup().roots[self.x_root_index].root;
         let (width, height) = (image.width, image.height);
         let pixmap = conn.generate_id()?;
-        conn.create_pixmap(32, pixmap, root, width, height)?;
+        conn.create_pixmap(32, pixmap, root, width, height)?.check()?;
         let gc = conn.generate_id()?;
-        conn.create_gc(gc, pixmap, &xproto::CreateGCAux::new())?;
+        conn.create_gc(gc, pixmap, &xproto::CreateGCAux::new())?.check()?;
         let little = conn.setup().image_byte_order == xproto::ImageOrder::LSB_FIRST;
         let mut bytes = Vec::with_capacity(image.argb.len() * 4);
         for pixel in &image.argb {
@@ -2085,8 +2085,8 @@ impl X11ClientState {
             0,
             32,
             &bytes,
-        )?;
-        conn.free_gc(gc)?;
+        )?.check()?;
+        conn.free_gc(gc)?.check()?;
         let picture = conn.generate_id()?;
         render::create_picture(
             &*conn,
@@ -2094,11 +2094,11 @@ impl X11ClientState {
             pixmap,
             format,
             &render::CreatePictureAux::new(),
-        )?;
+        )?.check()?;
         let cursor = conn.generate_id()?;
-        render::create_cursor(&*conn, cursor, picture, image.hot_x, image.hot_y)?;
-        render::free_picture(&*conn, picture)?;
-        conn.free_pixmap(pixmap)?;
+        render::create_cursor(&*conn, cursor, picture, image.hot_x, image.hot_y)?.check()?;
+        render::free_picture(&*conn, picture)?.check()?;
+        conn.free_pixmap(pixmap)?.check()?;
         conn.flush()?;
         Ok(cursor)
     }
