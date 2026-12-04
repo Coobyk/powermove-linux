@@ -24,9 +24,20 @@ packages=(
   libvulkan-dev mesa-vulkan-drivers vulkan-tools
   # audio
   libasound2-dev
-  # dev bundle: point powermove-native's runpath at the bundled FFmpeg
-  patchelf
+  # dev bundle: point powermove-native's runpath at the bundled FFmpeg;
+  # ffmpeg/ffprobe are a system fallback for software-encoded exports
+  patchelf ffmpeg
 )
+
+# NVIDIA's NVENC runtime is separate from the compute driver on Ubuntu and
+# versioned after the driver. Install the matching package when this machine
+# has an NVIDIA driver; systems with other GPUs do not need it.
+if command -v nvidia-smi >/dev/null 2>&1; then
+  nvidia_major=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | cut -d. -f1)
+  if [ -n "$nvidia_major" ] && apt-cache show "libnvidia-encode-$nvidia_major" >/dev/null 2>&1; then
+    packages+=("libnvidia-encode-$nvidia_major")
+  fi
+fi
 
 if ! command -v dpkg-query >/dev/null; then
   echo "linux-deps.sh: no dpkg; install the equivalents of: ${packages[*]}" >&2
