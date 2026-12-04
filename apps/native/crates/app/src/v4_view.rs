@@ -762,7 +762,14 @@ impl SurfaceView {
     ) -> Self {
         use raw_window_handle::HasWindowHandle;
         let table = Arc::new(TokenTable::new(tokens));
-        let prepared = Rc::new(Prepared::new(publication.surface.clone(), &table));
+        // Viewer overlays draw free-form extension content rather than a framed
+        // panel, so their root keeps its authored background and edges.
+        let preserve_root_decoration = publication.panel.ends_with(pm_builtins::VIEWER_OVERLAY);
+        let prepared = Rc::new(Prepared::new(
+            publication.surface.clone(),
+            &table,
+            preserve_root_decoration,
+        ));
         if publication.panel == "timeline" {
             *natives.outline.layout.borrow_mut() =
                 TimelineOutline::from_surface(&publication, &prepared);
@@ -1167,7 +1174,11 @@ impl SurfaceView {
                 .background_executor()
                 .spawn(async move {
                     let started = std::time::Instant::now();
-                    let prepared = Prepared::new(source.surface.clone(), &worker);
+                    let prepared = Prepared::new(
+                        source.surface.clone(),
+                        &worker,
+                        source.panel.ends_with(pm_builtins::VIEWER_OVERLAY),
+                    );
                     let outline = TimelineOutline::from_surface(&source, &prepared);
                     if crate::diag::enabled() {
                         crate::diag::line(serde_json::json!({"ui": "prepared",

@@ -480,7 +480,11 @@ impl NumberFacts {
     }
 }
 impl Prepared {
-    pub fn new(surface: Arc<Surface>, table: &TokenTable) -> Self {
+    pub fn new(
+        surface: Arc<Surface>,
+        table: &TokenTable,
+        preserve_root_decoration: bool,
+    ) -> Self {
         let panel = Panel::prepare(
             surface.clone(),
             &table.tokens,
@@ -512,7 +516,14 @@ impl Prepared {
         let mut anchors = vec![];
         let mut has_keydown = false;
         for node in surface.nodes().values() {
-            let view = compile(&surface, node, &panel, table, axes.remove(&node.id));
+            let view = compile(
+                &surface,
+                node,
+                &panel,
+                table,
+                axes.remove(&node.id),
+                preserve_root_decoration,
+            );
             if let Some(semantic) = &view.semantic {
                 semantics.entry(semantic.to_string()).or_insert(node.id);
             }
@@ -638,13 +649,16 @@ fn compile(
     panel: &Panel,
     table: &TokenTable,
     ax: Option<Ax>,
+    preserve_root_decoration: bool,
 ) -> NodeView {
     let t = &table.tokens;
     let component = Component::of(node);
     let inline_rename = component == Some(Component::TextField)
         && node.props.get("metadata").and_then(|m| m.get("inlineRename")) == Some(&Value::Bool(true));
     let mut style = surface.computed_style(node.id).unwrap_or_default();
-    native_panel_root(&mut style, node.id == 0 || node.parent == Some(0));
+    if !preserve_root_decoration {
+        native_panel_root(&mut style, node.id == 0 || node.parent == Some(0));
+    }
     let hidden = style.get("display").and_then(Value::as_str) == Some("none");
     let mut sheet = StyleRefinement::default().flex().flex_col().min_w(px(0.));
     // `data-pm-variant="code"`: a command, a path, a tool's output, in the
