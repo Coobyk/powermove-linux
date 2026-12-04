@@ -1,6 +1,7 @@
 //! Pure-GPUI Linux text field fallback: state-compatible editing surface without an OS text slot.
 use gpui::{prelude::*, *};
-use std::rc::Rc;
+use gpui::accesskit::Role;
+use std::{ops::Range, rc::Rc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextKind {
     Primary,
@@ -48,7 +49,12 @@ pub struct TextField {
     all: bool,
     focus_pending: bool,
     focus_out: Option<Subscription>,
+    focus_in: Option<Subscription>,
     secure: bool,
+    /// The name assistive technology speaks (macOS: the slot's AX label).
+    label: std::cell::RefCell<SharedString>,
+    /// Text an input method is composing, as a byte range of `value`.
+    marked: Option<Range<usize>>,
 }
 impl EventEmitter<TextEvent> for TextField {}
 pub fn available(_window: &Window) -> bool {
@@ -87,7 +93,10 @@ impl TextField {
             all: false,
             focus_pending: false,
             focus_out: None,
+            focus_in: None,
             secure: false,
+            label: std::cell::RefCell::new(label.into()),
+            marked: None,
         }
     }
     pub fn code_editor(&mut self, family: &str) {
@@ -137,10 +146,27 @@ impl TextField {
         self.placeholder = text.into()
     }
     pub fn keep(&self, _window: &Window) {}
+    /// macOS publishes the field's AppKit slot; here the field is a node of
+    /// GPUI's own accessibility tree, so there is nothing to publish.
     pub fn accessibility_item(&self) -> Option<()> {
         None
     }
-    pub fn set_label(&self, _label: &str) {}
+    pub fn set_label(&self, label: &str) {
+        *self.label.borrow_mut() = label.to_owned().into();
+    }
+    /// The accessible name: the label, else the placeholder.
+    pub fn accessible_label(&self) -> SharedString {
+        let label = self.label.borrow().clone();
+        if label.is_empty() {
+            self.placeholder.clone()
+        } else {
+            label
+        }
+    }
+    /// The role assistive technology hears for this kind of field.
+    pub fn accessible_role(&self) -> Role {
+        accessible_role(self.kind, self.secure)
+    }
     pub fn set_host_navigation(&self, _enabled: bool) {}
     pub fn value(&self) -> &str {
         &self.value
@@ -172,6 +198,7 @@ impl TextField {
         if self.editing {
             self.editing = false;
             self.all = false;
+            self.marked = None;
             cx.emit(TextEvent::Committed(self.value.clone()));
             cx.notify()
         }
@@ -251,6 +278,8 @@ impl TextField {
         let k = &event.keystroke;
         let m = k.modifiers;
         let command = m.control || m.platform;
+        // A key ends an input method's composition; its text stays.
+        self.marked = None;
         let enter_inserts = match self.kind {
             TextKind::Multiline | TextKind::Canvas => true,
             TextKind::Composer => m.shift,
@@ -307,6 +336,147 @@ impl TextField {
     }
 }
 
+fn accessible_role(kind: TextKind, secure: bool) -> Role {
+    match kind {
+        _ if secure => Role::PasswordInput,
+        TextKind::Multiline | TextKind::Canvas | TextKind::Composer => Role::MultilineTextInput,
+        TextKind::DenseNumber | TextKind::FormNumber => Role::NumberInput,
+        _ => Role::TextInput,
+    }
+}
+
+fn utf16_of(value: &str, byte: usize) -> usize {
+    value[..byte].encode_utf16().count()
+}
+
+/// The byte offset of a UTF-16 offset, clamped to the text and moved back to
+/// a character boundary (an offset inside a surrogate pair).
+fn byte_of(value: &str, utf16: usize) -> usize {
+    let mut seen = 0;
+    for (byte, c) in value.char_indices() {
+        if seen + c.len_utf16() > utf16 {
+            return byte;
+        }
+        seen += c.len_utf16();
+    }
+    value.len()
+}
+
+impl TextField {
+    fn selection(&self) -> Range<usize> {
+        if self.all {
+            0..self.value.len()
+        } else {
+            self.cursor..self.cursor
+        }
+    }
+    fn bytes(&self, utf16: &Range<usize>) -> Range<usize> {
+        byte_of(&self.value, utf16.start)..byte_of(&self.value, utf16.end.max(utf16.start))
+    }
+    fn utf16(&self, bytes: &Range<usize>) -> Range<usize> {
+        utf16_of(&self.value, bytes.start)..utf16_of(&self.value, bytes.end)
+    }
+    /// Replaces `range` (else the composition, else the selection) with
+    /// `text`; the caret lands after it. Returns the bytes `text` occupies.
+    fn replace(&mut self, range: Option<Range<usize>>, text: &str) -> Range<usize> {
+        let range = range
+            .map(|r| self.bytes(&r))
+            .or_else(|| self.marked.clone())
+            .unwrap_or_else(|| self.selection());
+        let text = if self.multiline() {
+            text.to_owned()
+        } else {
+            text.replace(['\n', '\r'], " ")
+        };
+        self.value.replace_range(range.clone(), &text);
+        self.all = false;
+        self.cursor = range.start + text.len();
+        range.start..self.cursor
+    }
+}
+
+/// Input-method text (IBus, Fcitx, dead keys and compose sequences sent as
+/// text): composition is marked in place and committed at the caret.
+impl EntityInputHandler for TextField {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let bytes = self.bytes(&range);
+        *adjusted = Some(self.utf16(&bytes));
+        Some(self.value[bytes].to_owned())
+    }
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.utf16(&self.selection()),
+            reversed: false,
+        })
+    }
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked.as_ref().map(|marked| self.utf16(marked))
+    }
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() {
+            cx.notify()
+        }
+    }
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editing {
+            return;
+        }
+        self.replace(range, text);
+        self.marked = None;
+        self.edited(cx)
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        new_text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editing {
+            return;
+        }
+        let marked = self.replace(range, new_text);
+        self.marked = (!marked.is_empty()).then_some(marked);
+        self.edited(cx)
+    }
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // The candidate window sits under the field.
+        Some(element_bounds)
+    }
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Edit {
     Changed,
@@ -335,6 +505,34 @@ fn previous(value: &str, cursor: usize) -> usize {
 
 fn next(value: &str, cursor: usize) -> usize {
     value[cursor..].chars().next().map_or(cursor, |c| cursor + c.len_utf8())
+}
+
+/// Where Ctrl+Left lands: the start of the word before the caret.
+fn word_start(value: &str, cursor: usize) -> usize {
+    let mut at = cursor;
+    let mut seen_word = false;
+    for (i, c) in value[..cursor].char_indices().rev() {
+        if c.is_alphanumeric() || c == '_' {
+            seen_word = true;
+        } else if seen_word {
+            break;
+        }
+        at = i;
+    }
+    at
+}
+
+/// Where Ctrl+Right lands: the end of the word after the caret.
+fn word_end(value: &str, cursor: usize) -> usize {
+    let mut seen_word = false;
+    for (i, c) in value[cursor..].char_indices() {
+        if c.is_alphanumeric() || c == '_' {
+            seen_word = true;
+        } else if seen_word {
+            return cursor + i;
+        }
+    }
+    value.len()
 }
 
 /// Applies one key press to a single caret editor (no IME, no selection
@@ -366,25 +564,25 @@ fn edit(
             Edit::Changed
         }
         ("backspace", _) if *cursor > 0 => {
-            let start = if command { 0 } else { previous(value, *cursor) };
+            let start = if command { word_start(value, *cursor) } else { previous(value, *cursor) };
             value.replace_range(start..*cursor, "");
             *cursor = start;
             Edit::Changed
         }
         ("delete", _) if *cursor < value.len() => {
-            let end = next(value, *cursor);
+            let end = if command { word_end(value, *cursor) } else { next(value, *cursor) };
             value.replace_range(*cursor..end, "");
             Edit::Changed
         }
         ("backspace" | "delete", _) => Edit::Moved,
         ("left", _) => {
             *all = false;
-            *cursor = if command { 0 } else { previous(value, *cursor) };
+            *cursor = if command { word_start(value, *cursor) } else { previous(value, *cursor) };
             Edit::Moved
         }
         ("right", _) => {
             *all = false;
-            *cursor = if command { value.len() } else { next(value, *cursor) };
+            *cursor = if command { word_end(value, *cursor) } else { next(value, *cursor) };
             Edit::Moved
         }
         ("home", _) => {
@@ -420,6 +618,17 @@ impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.focus_out.is_none() {
             self.focus_out = Some(cx.on_focus_out(&self.focus, window, |this, _, _, cx| this.blur(cx)));
+        }
+        if self.focus_in.is_none() {
+            // Focus that arrives without a click (Tab, a screen reader's
+            // Focus action) starts editing, so the keys that follow type.
+            self.focus_in = Some(cx.on_focus_in(&self.focus, window, |this, _, cx| {
+                if !this.editing {
+                    this.editing = true;
+                    this.cursor = this.value.len();
+                    cx.notify()
+                }
+            }));
         }
         if std::mem::take(&mut self.focus_pending) && self.editing {
             window.focus(&self.focus, cx);
@@ -458,9 +667,67 @@ impl Render for TextField {
             .child(before)
             .children(caret)
             .when(!after.is_empty(), |d| d.child(after));
+        let marked = self.marked.clone().filter(|_| self.editing && !self.secure);
+        let text = match marked {
+            // The composition is underlined where it will land.
+            Some(marked) if marked.end <= self.value.len() => div()
+                .flex()
+                .items_center()
+                .child(SharedString::from(self.value[..marked.start].to_owned()))
+                .child(
+                    div()
+                        .border_b_1()
+                        .border_color(rgb(t.colors.accent))
+                        .child(SharedString::from(self.value[marked.clone()].to_owned())),
+                )
+                .children(self.editing.then(|| {
+                    div()
+                        .w(px(1.))
+                        .h(px(t.typography.body * 1.2))
+                        .bg(rgb(t.colors.accent))
+                }))
+                .child(SharedString::from(self.value[marked.end..].to_owned())),
+            _ => text,
+        };
+        let spoken: SharedString = if self.secure {
+            mask(&self.value)
+        } else {
+            self.value.clone().into()
+        };
+        let (entity, input_focus) = (cx.entity(), self.focus.clone());
         let mut d = div()
             .id("linux-text")
-            .track_focus(&self.focus)
+            .role(self.accessible_role())
+            .aria_label(self.accessible_label())
+            .aria_value(spoken)
+            .aria_placeholder(self.placeholder.clone())
+            .on_a11y_action(gpui::accesskit::Action::SetValue, {
+                let entity = entity.clone();
+                move |data, _, cx| {
+                    if let Some(gpui::accesskit::ActionData::Value(value)) = data {
+                        let value = value.to_string();
+                        entity.update(cx, |this, cx| {
+                            this.replace_text(&value, cx);
+                            cx.emit(TextEvent::Committed(value));
+                        });
+                    }
+                }
+            })
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &input_focus,
+                            ElementInputHandler::new(bounds, entity.clone()),
+                            cx,
+                        )
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .track_focus(&self.focus.clone().tab_stop(true))
             .w_full()
             .flex()
             .items_center()
@@ -523,6 +790,40 @@ mod tests {
         assert_eq!((value.as_str(), cursor), ("1520", 2));
         let (value, _) = type_keys("héllo", &[("home", false, None), ("delete", false, None), ("right", false, None), ("delete", false, None)]);
         assert_eq!(value, "élo");
+    }
+
+    #[test]
+    fn control_moves_and_deletes_by_word() {
+        let (value, cursor) = type_keys("Trip edit final", &[("left", true, None), ("left", true, None)]);
+        assert_eq!((value.as_str(), cursor), ("Trip edit final", 5));
+        let (value, cursor) = type_keys("Trip edit final", &[("backspace", true, None)]);
+        assert_eq!((value.as_str(), cursor), ("Trip edit ", 10));
+        let (value, cursor) = type_keys(
+            "Trip edit",
+            &[("home", false, None), ("right", true, None), ("delete", true, None)],
+        );
+        assert_eq!((value.as_str(), cursor), ("Trip", 4));
+        assert_eq!(super::word_start("añb çd", "añb çd".len()), 5);
+    }
+
+    #[test]
+    fn utf16_offsets_map_to_character_boundaries() {
+        let value = "a😀é";
+        assert_eq!(super::utf16_of(value, value.len()), 4);
+        assert_eq!(super::byte_of(value, 1), 1);
+        assert_eq!(super::byte_of(value, 2), 1, "inside a surrogate pair");
+        assert_eq!(super::byte_of(value, 3), 5);
+        assert_eq!(super::byte_of(value, 99), value.len());
+    }
+
+    #[test]
+    fn roles_follow_the_kind_of_field() {
+        use super::{TextKind, accessible_role};
+        use gpui::accesskit::Role;
+        assert_eq!(accessible_role(TextKind::Primary, false), Role::TextInput);
+        assert_eq!(accessible_role(TextKind::Composer, false), Role::MultilineTextInput);
+        assert_eq!(accessible_role(TextKind::FormNumber, false), Role::NumberInput);
+        assert_eq!(accessible_role(TextKind::Multiline, true), Role::PasswordInput);
     }
 
     #[test]
