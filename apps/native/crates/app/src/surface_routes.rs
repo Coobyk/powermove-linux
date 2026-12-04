@@ -86,6 +86,8 @@ impl Controller {
                     "dark" => Mode::Dark,
                     _ => Mode::System,
                 });
+                #[cfg(not(target_os = "macos"))]
+                pm_shell::refresh_appearance(cx);
             }
             // Development builds: an event on a built-in panel's node, by
             // semantic id (`reviewPanel:<panel>:<event>:<semantic>`).
