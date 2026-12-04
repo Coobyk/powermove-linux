@@ -1696,20 +1696,26 @@ mod tests {
         let link = root.join("link.gguf");
         std::os::unix::fs::symlink(&from, &link).unwrap();
         let before = fingerprint(&from);
-        assert_eq!(
-            found::take(&link, &root.join("ours.gguf")).unwrap(),
-            found::Taken::Cloned
-        );
+        let taken = found::take(&link, &root.join("ours.gguf")).unwrap();
+        // APFS always clones; on Linux only btrfs, XFS and the like can,
+        // and ext4 gets a plain copy.
+        #[cfg(target_os = "macos")]
+        assert_eq!(taken, found::Taken::Cloned);
         assert_eq!(std::fs::read(root.join("ours.gguf")).unwrap(), bytes);
         assert!(
             !std::fs::symlink_metadata(root.join("ours.gguf"))
                 .unwrap()
                 .is_symlink()
         );
-        assert_eq!(private_bytes(&root.join("ours.gguf")), 0);
-        // A copy, by contrast, owns its blocks.
-        std::fs::write(root.join("copy.gguf"), &bytes).unwrap();
-        assert!(private_bytes(&root.join("copy.gguf")) >= bytes.len() as u64);
+        if taken == found::Taken::Cloned {
+            assert_eq!(private_bytes(&root.join("ours.gguf")), 0);
+        }
+        // A copy, by contrast, owns its blocks (only APFS reports them).
+        #[cfg(target_os = "macos")]
+        {
+            std::fs::write(root.join("copy.gguf"), &bytes).unwrap();
+            assert!(private_bytes(&root.join("copy.gguf")) >= bytes.len() as u64);
+        }
         // Never over an existing file.
         assert!(found::take(&link, &root.join("ours.gguf")).is_err());
         assert_eq!(fingerprint(&from), before);

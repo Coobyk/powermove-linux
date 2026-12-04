@@ -16,5 +16,7 @@ done
 compgen -G "$PM_FFMPEG_DIR/lib/libavcodec.so.*" >/dev/null \
   || { echo "linux-run.sh: no FFmpeg at $PM_FFMPEG_DIR" >&2; exit 1; }
 export PM_FFMPEG_DIR
+# Speech to text (linux-build.sh fetches it); without it captions say it is missing.
+[ -f "$PM_TRANSCRIBE_RUNTIME/contract.json" ] && export PM_TRANSCRIBE_RUNTIME
 export LD_LIBRARY_PATH="$PM_FFMPEG_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$out/powermove-native" "$@"

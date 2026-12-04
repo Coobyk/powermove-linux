@@ -96,13 +96,7 @@ fn matmul_t(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
         );
     }
     #[cfg(not(target_os = "macos"))]
-    for row in 0..m {
-        let a = &a[row * k..row * k + k];
-        for (col, out) in c[row * n..row * n + n].iter_mut().enumerate() {
-            let b = &b[col * k..col * k + k];
-            *out = a.iter().zip(b).map(|(a, b)| a * b).sum();
-        }
-    }
+    sgemm(a, b, (1, k), m, n, k, c);
 }
 /// `c[m×n] = a[m×k] · b[k×n]`, row-major.
 fn matmul(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
@@ -131,18 +125,61 @@ fn matmul(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
         );
     }
     #[cfg(not(target_os = "macos"))]
-    {
-        c[..m * n].fill(0.);
-        for row in 0..m {
-            for inner in 0..k {
-                let scale = a[row * k + inner];
-                let (b, c) = (&b[inner * n..inner * n + n], &mut c[row * n..row * n + n]);
-                for (out, b) in c.iter_mut().zip(b) {
-                    *out += scale * b;
-                }
-            }
+    sgemm(a, b, (n, 1), m, n, k, c);
+}
+/// `c[m×n] = a[m×k] · b`, with `b`'s k×n elements at `(row, col)` strides:
+/// SIMD-packed kernels, the rows split across the cores for large products.
+/// Each row's sum runs the same way whatever the split, so the result doesn't
+/// depend on the core count or on how the audio was chunked.
+#[cfg(not(target_os = "macos"))]
+fn sgemm(
+    a: &[f32],
+    b: &[f32],
+    strides: (usize, usize),
+    m: usize,
+    n: usize,
+    k: usize,
+    c: &mut [f32],
+) {
+    let rows = |a: &[f32], m: usize, c: &mut [f32]| {
+        // SAFETY: `a` holds m×k, `b` k×n at its strides and `c` m×n, as the
+        // callers assert; sgemm reads a and b and writes c within them.
+        unsafe {
+            matrixmultiply::sgemm(
+                m,
+                k,
+                n,
+                1.,
+                a.as_ptr(),
+                k as isize,
+                1,
+                b.as_ptr(),
+                strides.0 as isize,
+                strides.1 as isize,
+                0.,
+                c.as_mut_ptr(),
+                n as isize,
+                1,
+            );
         }
+    };
+    let cores = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8);
+    // Below a few million multiply-adds the threads cost more than they save.
+    let parts = cores.min(m.div_ceil(16)).min(m * n * k / (1 << 21)).max(1);
+    if parts == 1 {
+        return rows(a, m, c);
     }
+    let per = m.div_ceil(parts);
+    std::thread::scope(|scope| {
+        for (a, c) in a[..m * k]
+            .chunks(per * k)
+            .zip(c[..m * n].chunks_mut(per * n))
+        {
+            scope.spawn(move || rows(a, c.len() / n, c));
+        }
+    });
 }
 fn gelu(x: &mut [f32]) {
     for v in x {
@@ -1073,6 +1110,50 @@ mod tests {
             e[f * CLASSES + c] = 0.;
         }
         e
+    }
+    #[test]
+    fn matrix_products_match_the_textbook_sum() {
+        // Odd sizes cross every kernel's block edges.
+        let (m, n, k) = (37, 29, 131);
+        let value = |i: usize| ((i * 7919 % 1013) as f32 / 1013. - 0.5) * 2.;
+        let a: Vec<f32> = (0..m * k).map(value).collect();
+        let b: Vec<f32> = (0..k * n).map(|i| value(i + 17)).collect();
+        let reference = |transposed: bool| -> Vec<f32> {
+            let mut c = vec![0f32; m * n];
+            for r in 0..m {
+                for col in 0..n {
+                    c[r * n + col] = (0..k)
+                        .map(|i| {
+                            a[r * k + i]
+                                * if transposed {
+                                    b[col * k + i]
+                                } else {
+                                    b[i * n + col]
+                                }
+                        })
+                        .sum();
+                }
+            }
+            c
+        };
+        let close = |got: &[f32], want: &[f32]| {
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() <= 1e-4 * w.abs().max(1.), "{g} vs {w}");
+            }
+        };
+        let mut c = vec![f32::NAN; m * n];
+        matmul_t(&a, &b, m, n, k, &mut c);
+        close(&c, &reference(true));
+        let mut c = vec![f32::NAN; m * n];
+        matmul(&a, &b, m, n, k, &mut c);
+        close(&c, &reference(false));
+        // The same rows in a smaller batch come out bit-for-bit the same,
+        // which streamed emissions rely on.
+        let mut whole = vec![0f32; m * n];
+        matmul_t(&a, &b, m, n, k, &mut whole);
+        let mut head = vec![0f32; 5 * n];
+        matmul_t(&a, &b, 5, n, k, &mut head);
+        assert_eq!(head, whole[..5 * n]);
     }
     #[test]
     fn greedy_reads_words_off_the_emissions() {

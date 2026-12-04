@@ -1,22 +1,25 @@
 #!/bin/bash
 # Builds a Linux developer powermove-native with both helpers beside it.
-#   apps/native/scripts/linux-build.sh [--release] [--skip-ffmpeg] [--skip-js]
+#   apps/native/scripts/linux-build.sh [--release] [--skip-ffmpeg] [--skip-js] [--skip-transcribe]
 # Uses one CARGO_TARGET_DIR (default <repo>/target) for the apps/native and
 # engine workspaces, so pm-store-helper and pm-glsl-compiler land next to
 # powermove-native in $CARGO_TARGET_DIR/<debug|release>/ (both are started by
 # path beside the app). Builds Powermove's FFmpeg into $PM_FFMPEG_DIR first if
-# it is missing, and installs the JavaScript dependencies the build bundles.
+# it is missing, fetches the pinned speech-to-text runtime into
+# $PM_TRANSCRIBE_RUNTIME (linux-transcribe-runtime.sh), and installs the
+# JavaScript dependencies the build bundles.
 # Run apps/native/scripts/linux-deps.sh once beforehand.
 set -euo pipefail
 [ "$(uname -s)" = Linux ] || { echo "linux-build.sh: Linux only (see README for macOS)" >&2; exit 1; }
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
-profile=debug cargo_profile=() skip_ffmpeg=0 skip_js=0
+profile=debug cargo_profile=() skip_ffmpeg=0 skip_js=0 skip_transcribe=0
 for arg in "$@"; do
   case $arg in
     --release) profile=release cargo_profile=(--release) ;;
     --skip-ffmpeg) skip_ffmpeg=1 ;;
     --skip-js) skip_js=1 ;;
-    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    --skip-transcribe) skip_transcribe=1 ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "linux-build.sh: unknown argument $arg" >&2; exit 2 ;;
   esac
 done
@@ -30,6 +33,11 @@ if ! compgen -G "$PM_FFMPEG_DIR/lib/libavcodec.so.*" >/dev/null; then
   [ $skip_ffmpeg = 1 ] && { echo "linux-build.sh: no FFmpeg at $PM_FFMPEG_DIR" >&2; exit 1; }
   echo "==> FFmpeg (pinned LGPL build) -> $PM_FFMPEG_DIR"
   PM_FFMPEG_OUT="$PM_FFMPEG_DIR" "$repo/engine/third_party/ffmpeg/build.sh"
+fi
+
+if [ $skip_transcribe = 0 ]; then
+  echo "==> transcribe.cpp runtime -> $PM_TRANSCRIBE_RUNTIME"
+  "$repo/apps/native/scripts/linux-transcribe-runtime.sh" "$PM_TRANSCRIBE_RUNTIME" >/dev/null
 fi
 
 if [ $skip_js = 0 ]; then

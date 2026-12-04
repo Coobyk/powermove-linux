@@ -8026,6 +8026,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libloading",
+ "matrixmultiply",
  "realfft",
  "serde",
  "serde_json",
