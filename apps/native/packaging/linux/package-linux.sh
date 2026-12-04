@@ -112,7 +112,7 @@ collect_libs() {
     if [ -d "$item" ]; then
       local f
       for f in "$item"/*.so "$item"/*.so.*; do
-        [ -e "$f" ] && printf '%s\n' "$f"
+        if [ -e "$f" ]; then printf '%s\n' "$f"; fi
       done
     elif [ -f "$item" ]; then
       printf '%s\n' "$item"
