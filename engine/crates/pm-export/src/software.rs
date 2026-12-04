@@ -1075,7 +1075,14 @@ fn probe_and_verify(
         }
         media_timescale = track.media_timescale;
         duration = track.stts_duration();
-        if movie_timescale != timing.timescale as u32
+        // FFmpeg only recently exposed `-movie_timescale`; older distro
+        // builds write the standard movie timescale even though the media
+        // track itself remains exactly timed. The track timing is the part
+        // frames depend on, so enforce the movie timescale only when the
+        // selected muxer could have set it.
+        let movie_timescale_ok =
+            !tools.movie_timescale() || movie_timescale == timing.timescale as u32;
+        if !movie_timescale_ok
             || media_timescale != timing.timescale as u32
             || duration != timing.duration(spec.frames) as u64
             || track
