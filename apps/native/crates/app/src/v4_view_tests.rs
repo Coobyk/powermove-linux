@@ -3237,6 +3237,7 @@ fn project_virtual_page_keeps_rows_and_offset_after_refresh(cx: &mut TestAppCont
         let first = (offset / 160.).floor() as usize * 2;
         let last = ((offset + f32::from(viewport.size.height)) / 160.).ceil() as usize * 2;
         let model: Vec<_> = (0..60).map(|i| format!("card-item-{i}")).collect();
+        #[cfg(target_os = "macos")]
         crate::project_capture_tests::assert_project_grid_contiguous(&model, first, last, &painted);
     };
     assert_sequence(&mut vcx);

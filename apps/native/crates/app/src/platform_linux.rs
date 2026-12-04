@@ -590,18 +590,65 @@ pub fn tiff_to_png(_tiff: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn has_pasteboard_content() -> bool {
-    pasteboard_media().is_some() || pasteboard_svg().is_some() || paste_text().contains("(figma)")
+    pasteboard_media().is_some() || pasteboard_svg().is_some() || pasteboard_figma_html().is_some()
+}
+
+/// How long a clipboard answer stands for the menus and toolbar that ask on
+/// every frame. The clipboard is read by a helper process, which the main
+/// thread never waits on: a stale answer is returned while a worker refreshes.
+const PASTEBOARD_FRESH: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[derive(Default)]
+struct PasteboardKnown {
+    content: bool,
+    at: Option<std::time::Instant>,
+    reading: bool,
+}
+
+/// Whether the cached answer is due a refresh that is not already running.
+fn pasteboard_stale(known: &PasteboardKnown, now: std::time::Instant) -> bool {
+    !known.reading
+        && known
+            .at
+            .is_none_or(|at| now.duration_since(at) >= PASTEBOARD_FRESH)
 }
 
 pub fn has_pasteboard_content_per_frame() -> bool {
-    has_pasteboard_content()
+    static KNOWN: std::sync::Mutex<PasteboardKnown> = std::sync::Mutex::new(PasteboardKnown {
+        content: false,
+        at: None,
+        reading: false,
+    });
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if pasteboard_stale(&known, std::time::Instant::now()) {
+        known.reading = true;
+        let spawned = std::thread::Builder::new()
+            .name("pm-clipboard".into())
+            .spawn(|| {
+                let content = has_pasteboard_content();
+                let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+                known.content = content;
+                known.at = Some(std::time::Instant::now());
+                known.reading = false;
+            });
+        if spawned.is_err() {
+            known.reading = false;
+        }
+    }
+    known.content
+}
+
+/// Figma's clipboard HTML: the `text/html` flavour, else plain text that
+/// carries the same markup.
+fn pasteboard_figma_html() -> Option<String> {
+    clipboard_bytes(&["text/html"])
+        .map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned())
+        .filter(|html| html.contains("(figma)"))
+        .or_else(|| Some(paste_text()).filter(|text| text.contains("(figma)")))
 }
 
 pub fn pasteboard_figma() -> Option<(String, Option<Vec<u8>>)> {
-    let html = paste_text();
-    if !html.contains("(figma)") {
-        return None;
-    }
+    let html = pasteboard_figma_html()?;
     let png = clipboard_bytes(&["image/png"]).map(|(data, _)| data);
     Some((html, png))
 }
@@ -722,12 +769,7 @@ fn file_uri(path: &Path) -> Option<String> {
 /// Selects `path` in the desktop file manager when it implements
 /// org.freedesktop.FileManager1; otherwise opens its containing folder.
 pub fn reveal(path: &Path) {
-    let path = if path.is_dir() {
-        path.to_path_buf()
-    } else {
-        path.parent().unwrap_or(path).to_path_buf()
-    };
-    if let Some(uri) = file_uri(&path) {
+    if let Some(uri) = file_uri(path) {
         let sent = std::process::Command::new("dbus-send")
             .args([
                 "--session",
@@ -735,7 +777,7 @@ pub fn reveal(path: &Path) {
                 "--dest=org.freedesktop.FileManager1",
                 "/org/freedesktop/FileManager1",
                 "org.freedesktop.FileManager1.ShowItems",
-                &format!("array:string:{uri}"),
+                &format!("array:string:{}", dbus_array_item(&uri)),
                 "string:",
             ])
             .stdout(Stdio::null())
@@ -746,8 +788,25 @@ pub fn reveal(path: &Path) {
             return;
         }
     }
+    let folder = reveal_folder(path);
     let _ = command_exists("xdg-open")
-        && spawn_detached("xdg-open", &[path.to_string_lossy().into_owned()]);
+        && spawn_detached("xdg-open", &[folder.to_string_lossy().into_owned()]);
+}
+
+/// The folder shown when the file manager cannot select an item: a folder
+/// itself, else the item's parent.
+fn reveal_folder(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent().unwrap_or(path).to_path_buf()
+    }
+}
+
+/// dbus-send splits `array:string:` values at commas; a URI keeps its own
+/// percent-encoded.
+fn dbus_array_item(uri: &str) -> String {
+    uri.replace(',', "%2C")
 }
 
 pub fn history_labels(_undo: Option<&str>, _redo: Option<&str>) {}
@@ -884,6 +943,31 @@ mod open_url_tests {
 #[cfg(test)]
 mod chooser_tests {
     use std::path::PathBuf;
+
+    #[test]
+    fn reveal_selects_the_item_and_falls_back_to_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a, b.pmv");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(super::reveal_folder(&file), dir.path());
+        assert_eq!(super::reveal_folder(dir.path()), dir.path());
+        let uri = super::file_uri(&file).unwrap();
+        assert!(uri.ends_with("/a,%20b.pmv"), "{uri}");
+        assert!(!super::dbus_array_item(&uri).contains(','));
+    }
+
+    #[test]
+    fn the_per_frame_clipboard_answer_refreshes_only_when_stale() {
+        let now = std::time::Instant::now();
+        let mut known = super::PasteboardKnown::default();
+        assert!(super::pasteboard_stale(&known, now));
+        known.reading = true;
+        assert!(!super::pasteboard_stale(&known, now));
+        known.reading = false;
+        known.at = Some(now);
+        assert!(!super::pasteboard_stale(&known, now));
+        assert!(super::pasteboard_stale(&known, now + super::PASTEBOARD_FRESH));
+    }
 
     #[test]
     fn chosen_paths_keep_their_spaces() {

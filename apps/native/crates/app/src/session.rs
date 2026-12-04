@@ -3967,6 +3967,8 @@ impl Controller {
             {
                 #[cfg(target_os = "macos")]
                 gpui_macos::child_window::raise_if_active(&self.host.borrow().window);
+                #[cfg(not(target_os = "macos"))]
+                crate::entry::raise_if_active(key, cx);
             }
             return;
         }
@@ -3978,6 +3980,11 @@ impl Controller {
             {
                 #[cfg(target_os = "macos")]
                 gpui_macos::child_window::raise_if_active(&editor.read(cx).host.borrow().window);
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = editor;
+                    crate::entry::raise_if_active(key, cx);
+                }
             }
         }
     }
