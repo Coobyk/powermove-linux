@@ -293,6 +293,18 @@ pub fn session_path() -> Option<PathBuf> {
 }
 impl Editor {
     pub fn new(tokens: Tokens, host: Option<Rc<RefCell<Host>>>, cx: &mut Context<Self>) -> Self {
+        #[cfg(not(target_os = "macos"))]
+        if let Some(host) = &host {
+            let changes = host.borrow().viewer_overlay().changes();
+            cx.spawn(async move |this, cx| {
+                while changes.recv().await.is_ok() {
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         let session_path = if host.is_none() { None } else { session_path() };
         let workspaces = Rc::new(workspace::Store::local());
         let record = workspaces.active(None);
@@ -3777,13 +3789,14 @@ impl Editor {
                             if let Some(r) = canvas_viewer.filter(|_| native) {
                                 #[cfg(not(target_os = "macos"))]
                                 if let Some(host) = &host {
-                                    let (surround, image, dest, retired) = {
+                                    let (surround, image, dest, retired, overlay) = {
                                         let h = host.borrow();
                                         (
                                             h.tokens.viewer_surround(),
                                             h.viewer_raster(),
                                             h.viewer_image_bounds(r),
                                             h.take_retired_viewer_rasters(),
+                                            h.viewer_overlay(),
                                         )
                                     };
                                     for old in retired {
@@ -3796,6 +3809,42 @@ impl Editor {
                                     window.paint_quad(
                                         PaintQuad::new(slot_bounds).background(rgb(surround)),
                                     );
+                                    overlay.set_view(
+                                        window.scale_factor(),
+                                        [f64::from(r.w), f64::from(r.h)],
+                                    );
+                                    let now = std::time::Instant::now();
+                                    let glow = overlay.glow();
+                                    if let Some(glow) = &glow
+                                        && crate::viewer_overlay::paint_glow(
+                                            window,
+                                            slot_bounds,
+                                            glow,
+                                            now,
+                                        )
+                                    {
+                                        window.request_animation_frame();
+                                    }
+                                    // Under a glow the picture keeps the
+                                    // surround behind it: a transparent
+                                    // composition never shows the glow.
+                                    if glow.is_some() && dest.w > 0. && dest.h > 0. {
+                                        window.with_content_mask(
+                                            Some(ContentMask {
+                                                bounds: slot_bounds,
+                                                ..Default::default()
+                                            }),
+                                            |window| {
+                                                window.paint_quad(
+                                                    PaintQuad::new(Bounds::new(
+                                                        point(px(dest.x), px(dest.y)),
+                                                        gpui::size(px(dest.w), px(dest.h)),
+                                                    ))
+                                                    .background(rgb(surround)),
+                                                )
+                                            },
+                                        );
+                                    }
                                     if let Some(image) = image
                                         && dest.w > 0.
                                         && dest.h > 0.
@@ -3820,6 +3869,14 @@ impl Editor {
                                                     false,
                                                 );
                                             },
+                                        );
+                                    }
+                                    if let Some(scene) = overlay.scene() {
+                                        crate::viewer_overlay::paint_scene(
+                                            window,
+                                            &scene,
+                                            slot_bounds.origin,
+                                            slot_bounds,
                                         );
                                     }
                                 }

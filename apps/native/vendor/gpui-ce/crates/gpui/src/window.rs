@@ -4688,6 +4688,15 @@ impl Window {
         result
     }
 
+    /// Paints `paint` at `opacity` (a group: overlaps never double up).
+    pub fn with_opacity<R>(
+        &mut self,
+        opacity: Option<f32>,
+        paint: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.with_element_opacity(opacity, paint)
+    }
+
     pub(crate) fn with_element_opacity<R>(
         &mut self,
         opacity: Option<f32>,

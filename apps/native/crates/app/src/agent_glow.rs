@@ -309,8 +309,7 @@ impl Glow {
             CATransaction::commit();
         }
         #[cfg(not(target_os = "macos"))]
-        {
-            let _ = pixels;
+        if layers.image(texture, pixels) {
             layers.texture = Some(texture);
         }
     }
@@ -342,8 +341,8 @@ impl Glow {
         self.backed.push(picture.clone());
     }
 
-    /// Linux rendering has no Core Animation picture layer to recolour. The
-    /// method remains part of the portable glow lifecycle as a no-op.
+    /// Linux: the editor view puts the surround under the picture itself
+    /// whenever the overlay holds a glow.
     #[cfg(not(target_os = "macos"))]
     pub fn back<L>(&mut self, _picture: &L, _surround: u32) {}
     #[cfg(target_os = "macos")]
@@ -388,8 +387,7 @@ impl Glow {
 impl Glow {
     fn rest(&mut self) {
         if let Some(layers) = &mut self.layers {
-            layers.texture = None;
-            layers.drifting = false;
+            layers.rest();
         }
         self.look = None;
     }
@@ -614,12 +612,12 @@ fn image(pixels: &[u8], size: usize) -> Option<impl std::ops::Deref<Target = CGI
     CGBitmapContextCreateImage(Some(&context))
 }
 
-
-/// Linux has no CALayer overlay yet. This state keeps the portable trigger,
-/// sizing and texture lifecycle intact; painting the glow is an integration
-/// item for the WGPU viewer overlay.
+/// Linux: the corners live in the viewer's overlay, which the editor view
+/// paints under the picture (and, while the glow is up, the surround under
+/// the picture's own pixels, as macOS backs its picture layer).
 #[cfg(not(target_os = "macos"))]
 struct Layers {
+    overlay: pm_shell::viewer_overlay::ViewerOverlay,
     bounds: (f64, f64),
     texture: Option<Texture>,
     drifting: bool,
@@ -629,8 +627,8 @@ struct Layers {
 #[cfg(not(target_os = "macos"))]
 impl Layers {
     fn new(host: &pm_shell::Host) -> Option<Self> {
-        let _ = host;
         Some(Self {
+            overlay: host.viewer_overlay(),
             bounds: (0., 0.),
             texture: None,
             drifting: false,
@@ -640,28 +638,93 @@ impl Layers {
     fn wanted(&self) -> Option<Texture> {
         self.texture_for(self.bounds)
     }
+    fn side(&self) -> Option<f64> {
+        let glow = self.glow.get()?;
+        let (w, h) = self.bounds;
+        (w >= 1. && h >= 1.).then(|| corner_side(w, h, &glow))
+    }
     fn texture_for(&self, size: (f64, f64)) -> Option<Texture> {
         let glow = self.glow.get()?;
         if size.0 < 1. || size.1 < 1. {
             return None;
         }
         let side = corner_side(size.0, size.1, &glow);
-        let pixels = ((side * 2. / 16.).ceil() * 16.) as usize;
-        Some(Texture { pixels, color: glow.color, ember: glow.ember, peak: glow.peak })
+        let scale = self.overlay.scale().map_or(1., f64::from);
+        // Whole 16-pixel steps: a small resize keeps its texture.
+        let pixels = ((side * scale / 16.).ceil() * 16.) as usize;
+        Some(Texture {
+            pixels,
+            color: glow.color,
+            ember: glow.ember,
+            peak: glow.peak,
+        })
     }
+    /// The corners' side for the viewer's size; the texture that size wants.
     fn layout(&mut self, glow: &AgentGlow) -> Option<Texture> {
         self.glow.set(Some(*glow));
+        if let Some([w, h]) = self.overlay.size()
+            && (w, h) != self.bounds
+        {
+            self.bounds = (w, h);
+            if let Some(side) = self.side() {
+                self.overlay.update_glow(|g| g.side = side);
+            }
+        }
         self.texture_for(self.bounds)
     }
-    fn drift(&mut self, _glow: &AgentGlow, on: bool) {
-        self.drifting |= on;
+    /// A texture arrived: on the corners (shown at the opacity they have).
+    fn image(&mut self, texture: Texture, pixels: &[u8]) -> bool {
+        let (Some(image), Some(side)) = (
+            pm_shell::viewer_overlay::glow_image(pixels, texture.pixels),
+            self.side(),
+        ) else {
+            return false;
+        };
+        match self.overlay.glow() {
+            Some(_) => self.overlay.update_glow(|g| {
+                g.image = image;
+                g.side = side;
+            }),
+            None => self.overlay.set_glow(Some(pm_shell::viewer_overlay::Glow {
+                image,
+                side,
+                fade: pm_shell::viewer_overlay::Fade::settled(0.),
+                drift: None,
+            })),
+        }
+        true
     }
-    fn fade(&self, _to: f32, spring: Spring, reduced: Option<f64>) -> Duration {
-        Duration::from_secs_f64(reduced.unwrap_or_else(|| {
-            let stiffness = spring.stiffness.max(1.) as f64;
-            let damping = spring.damping.max(1.) as f64;
-            (2.0 * std::f64::consts::PI / (stiffness.sqrt() / damping)).clamp(0.05, 1.5)
-        }))
+    /// The slow drift: each corner wanders on its own path and breathes, at
+    /// unrelated periods, so the four never move as one.
+    fn drift(&mut self, glow: &AgentGlow, on: bool) {
+        if !on || self.drifting {
+            return;
+        }
+        self.drifting = true;
+        let reach = self.side().unwrap_or(0.) / 2. * glow.sway as f64;
+        let drift = (Instant::now(), glow.drift, reach);
+        self.overlay.update_glow(|g| g.drift = Some(drift));
+    }
+    /// Fades the corners to `to` from where they show now, on `spring`
+    /// (Reduce Motion: a plain fade of `reduced` s). Returns its length.
+    fn fade(&self, to: f32, spring: Spring, reduced: Option<f64>) -> Duration {
+        let now = Instant::now();
+        let from = self.overlay.glow().map_or(0., |g| g.fade.at(now));
+        let fade = pm_shell::viewer_overlay::Fade {
+            from,
+            to,
+            start: now,
+            stiffness: spring.stiffness as f64,
+            damping: spring.damping as f64,
+            reduced,
+        };
+        self.overlay.update_glow(|g| g.fade = fade);
+        fade.length()
+    }
+    fn rest(&mut self) {
+        self.overlay.set_glow(None);
+        self.texture = None;
+        self.drifting = false;
     }
 }
 

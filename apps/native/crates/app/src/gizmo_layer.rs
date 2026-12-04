@@ -463,12 +463,70 @@ impl Drop for GizmoLayer {
         self.root.removeFromSuperlayer();
     }
 }
+/// The outline and handles as the Linux viewer paints them: [`drawing`]'s
+/// shape layers turned top-left (the view's top-left points).
 #[cfg(not(target_os = "macos"))]
-pub struct GizmoLayer;
+pub fn scene(
+    lines: &[OverlayLine],
+    marks: &[Mark],
+    at: Placement,
+    scale: f64,
+) -> pm_shell::viewer_overlay::Scene {
+    use pm_shell::viewer_overlay::{Figure, Halo as Soft, Paint, Scene};
+    let h = at.view[1];
+    let rect = |r: NSRect| {
+        [
+            r.origin.x,
+            h - r.origin.y - r.size.height,
+            r.size.width,
+            r.size.height,
+        ]
+    };
+    let points = |q: &[f64]| {
+        q.chunks_exact(2)
+            .map(|p| [p[0], h - p[1]])
+            .collect::<Vec<_>>()
+    };
+    Scene {
+        view: at.view,
+        paints: drawing(lines, marks, at, scale)
+            .into_iter()
+            .map(|(look, draws)| Paint {
+                fill: look.fill,
+                stroke: look.stroke,
+                width: look.width,
+                halo: look.halo.map(|halo| Soft {
+                    opacity: halo.opacity,
+                    radius: halo.radius,
+                    offset: halo.offset,
+                }),
+                figures: draws
+                    .into_iter()
+                    .map(|draw| match draw {
+                        Draw::Rect(r) => Figure::Rect(rect(r)),
+                        Draw::Ellipse(r) => Figure::Ellipse(rect(r)),
+                        Draw::Line([x0, y0, x1, y1]) => Figure::Line([x0, h - y0, x1, h - y1]),
+                        Draw::Triangle(t) => Figure::Polygon(points(&t)),
+                        Draw::Quad(q) => Figure::Polygon(points(&q)),
+                        Draw::RoundQuad(q, round) => Figure::Rounded(points(&q), round),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+/// The Linux outline: drawn into the viewer's overlay, which the editor view
+/// paints over the picture.
+#[cfg(not(target_os = "macos"))]
+pub struct GizmoLayer(pm_shell::viewer_overlay::ViewerOverlay);
 #[cfg(not(target_os = "macos"))]
 impl GizmoLayer {
-    pub fn set(&mut self, _lines: &[OverlayLine], _marks: &[Mark], _at: Placement, _scale: f64) {}
-    pub fn clear(&mut self) {}
+    pub fn set(&mut self, lines: &[OverlayLine], marks: &[Mark], at: Placement, scale: f64) {
+        self.0.show(Some(scene(lines, marks, at, scale)));
+    }
+    pub fn clear(&mut self) {
+        self.0.show(None);
+    }
 }
 /// One drawing of the outline: what [`GizmoLayer::set`] takes, and the
 /// document revision it shows (`None`: no revision, shown at once).
@@ -575,12 +633,10 @@ impl Lock {
             l.layer = Some(GizmoLayer::new(parent));
         }
     }
+    /// Main thread: drawn into `overlay` (the viewer's can be replaced).
     #[cfg(not(target_os = "macos"))]
-    pub fn attach<P>(&self, _parent: P) {
-        let mut l = self.0.lock().unwrap();
-        if l.layer.is_none() {
-            l.layer = Some(GizmoLayer);
-        }
+    pub fn attach(&self, overlay: pm_shell::viewer_overlay::ViewerOverlay) {
+        self.0.lock().unwrap().layer = Some(GizmoLayer(overlay));
     }
     /// Main thread: shown now when its picture has already finished (or it
     /// names none), else with that picture.

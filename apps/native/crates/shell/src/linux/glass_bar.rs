@@ -1,8 +1,9 @@
 //! A floating pill of quiet actions over a panel (the timeline's change bar
 //! and the card under an opened cut). Linux has no system glass: GPUI draws
 //! the capsule on the floating surface with the menu elevation, a label (and
-//! a quieter second line), and the toolbar's quiet buttons. Text longer than
-//! its room is cut with an ellipsis.
+//! a quieter second line), and the toolbar's quiet buttons, the capsule's
+//! rim a hairline as the glass edge. Text longer than its room fades out
+//! over its last [`FADE`] points, as AppKit's masked label does.
 use crate::{kit::Recipes as _, symbol::Weight};
 use gpui::{prelude::*, *};
 use pm_design::{Elevation, Text, Tokens};
@@ -17,7 +18,8 @@ const INSET: f64 = 4.;
 const LEAD: f64 = 14.;
 /// A symbol button's width: the toolbar's tool segment.
 const SYMBOL_SEGMENT: f64 = 34.;
-/// The narrowest a cut line stands.
+/// A cut line's fade out at its end; the narrowest a cut line stands is
+/// three of these.
 const FADE: f64 = 20.;
 /// A two-line card's text block inset, top and bottom.
 const BLOCK_INSET: f64 = 7.;
@@ -45,6 +47,8 @@ pub struct GlassBar {
     room: f64,
     /// The text block's width as laid out.
     shown: f64,
+    /// Whether the label and the second line are cut (and fade out).
+    cut: (bool, bool),
     size: (f64, f64),
 }
 /// A button was pressed: its index.
@@ -68,6 +72,7 @@ impl GlassBar {
             text: Default::default(),
             room: f64::MAX,
             shown: 0.,
+            cut: (false, false),
             size: (0., 0.),
         };
         let label_role = t.text(Text::Label);
@@ -142,13 +147,17 @@ impl GlassBar {
         let t = &self.tokens;
         let label = t.text(Text::Label);
         let (label_h, detail_h) = self.line_heights();
-        let mut fitted = self.measure(&self.text.0, label.size, label.weight);
+        let first = self.measure(&self.text.0, label.size, label.weight);
+        let mut fitted = first;
+        let mut second = 0.;
         let mut block = label_h;
         if !self.text.1.is_empty() {
-            fitted = fitted.max(self.measure(&self.text.1, t.typography.minimum, label.weight));
+            second = self.measure(&self.text.1, t.typography.minimum, label.weight);
+            fitted = fitted.max(second);
             block += detail_h;
         }
         let room = fitted.min(self.room.max(FADE * 3.));
+        self.cut = (cut(first, room), cut(second, room));
         let controls: f64 = self.buttons.iter().map(|(_, w)| w).sum();
         let control_h = f64::from(t.metrics.control);
         let height = PILL
@@ -179,15 +188,28 @@ impl Render for GlassBar {
         let (w, h) = self.size();
         let (label_h, detail_h) = self.line_heights();
         let (label, detail, color) = self.text.clone();
-        let line = |text: String, height: f64| {
+        let floating = c.floating;
+        let line = |text: String, height: f64, cut: bool| {
             div()
+                .relative()
                 .h(px(height as f32))
                 .w_full()
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_ellipsis()
                 .child(SharedString::from(text))
+                .when(cut, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .h_full()
+                            .w(px(FADE as f32))
+                            .bg(fade_out(floating)),
+                    )
+                })
         };
+        let (label_cut, detail_cut) = self.cut;
         let text = div()
             .flex()
             .flex_col()
@@ -196,10 +218,10 @@ impl Render for GlassBar {
             .w(px(self.shown as f32))
             .text_role(&t, Text::Label)
             .text_color(rgb(c.text))
-            .child(line(label, label_h))
+            .child(line(label, label_h, label_cut))
             .when(!detail.is_empty(), |d| {
                 d.child(
-                    line(detail, detail_h)
+                    line(detail, detail_h, detail_cut)
                         .text_size(px(t.typography.minimum))
                         .text_color(rgb(color.unwrap_or(c.secondary))),
                 )
@@ -255,9 +277,49 @@ impl Render for GlassBar {
                     .gap(px((LEAD / 2.) as f32))
                     .bg(rgb(c.floating))
                     .rounded(px(self.size.1 as f32 / 2.))
+                    .border_1()
+                    .border_color(rgb(c.hairline))
                     .elevated(&t, Elevation::Menu)
                     .child(text)
                     .child(div().flex().flex_none().items_center().children(buttons)),
             )
+    }
+}
+
+/// A line `width` points wide is cut in `room`.
+fn cut(width: f64, room: f64) -> bool {
+    width > room + 0.5
+}
+/// The fade over a cut line's end: clear to the capsule's (opaque) fill,
+/// left to right.
+fn fade_out(fill: u32) -> Background {
+    linear_gradient(
+        90.,
+        linear_color_stop(crate::kit::ink(fill, 0.), 0.),
+        linear_color_stop(crate::kit::ink(fill, 1.), 1.),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cut, fade_out};
+    use gpui::{Background, linear_color_stop, linear_gradient, rgb};
+    #[test]
+    fn only_a_line_wider_than_its_room_is_cut() {
+        assert!(!cut(0., 60.));
+        assert!(!cut(60., 60.));
+        assert!(!cut(60.4, 60.));
+        assert!(cut(61., 60.));
+    }
+    #[test]
+    fn a_cut_line_fades_into_the_capsule_fill() {
+        let fade = fade_out(0x202020);
+        let expected = linear_gradient(
+            90.,
+            linear_color_stop(crate::kit::ink(0x202020, 0.), 0.),
+            linear_color_stop(crate::kit::ink(0x202020, 1.), 1.),
+        );
+        assert!(fade == expected);
+        assert!(fade != Background::from(rgb(0x202020)));
     }
 }
