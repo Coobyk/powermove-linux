@@ -1,16 +1,30 @@
 #!/usr/bin/env bash
 # Assemble a relocatable Powermove Linux bundle: an AppDir-style directory
-# packed as a .tar.gz. It carries powermove-native, pm-cli, any shared
-# libraries they need (with $ORIGIN rpaths so the tree can live anywhere),
+# packed as a .tar.gz. It carries powermove-native with its helpers
+# (pm-store-helper, pm-glsl-compiler), pm-cli, Powermove's FFmpeg (ffmpeg,
+# ffprobe and its shared libraries), any other shared libraries they need
+# (with $ORIGIN rpaths so the tree can live anywhere), the bundle resources,
 # the .desktop entry, AppStream metainfo and icons.
 #
 # Usage:
 #   package-linux.sh --native /path/to/powermove-native [--cli /path/to/pm-cli]
+#                    [--helpers DIR] [--ffmpeg DIR | --no-ffmpeg]
 #                    [--lib /path/to/libfoo.so | /dir/with/libs]...
 #                    [--version X.Y.Z] [--arch x86_64|aarch64]
-#                    [--icon icon.png]... [--out DIR]
+#                    [--icon icon.png]... [--out DIR | --dir APPDIR] [--dev]
 #
+# Helpers are taken from --helpers (default: next to --native) and are required.
+# --ffmpeg defaults to $PM_FFMPEG_DIR, then ~/.cache/powermove-engine/ffmpeg/out.
+# --dir writes the unpacked AppDir instead of a .tar.gz; --dev marks it a
+# development build that runs only with --profile (apps/native/scripts/bundle-dev.sh).
 # Shared libraries sitting next to --native/--cli are bundled automatically.
+#
+# Layout (mirrors Powermove.app/Contents/{MacOS,Resources} for the app's
+# exe-relative lookups):
+#   usr/bin/      powermove-native, pm-store-helper, pm-glsl-compiler, ffmpeg, ffprobe
+#   usr/lib/      FFmpeg (libav*, libsw*) and other bundled shared libraries
+#   usr/Resources/  notification sound, Credits.rtf, licences, transcribe/ (optional)
+#   usr/share/licenses/ffmpeg/   FFmpeg NOTICE.txt, manifest.json, component licences
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -23,10 +37,15 @@ VERSION=""
 ARCH="$(uname -m)"
 OUT_DIR="$ROOT/dist"
 SET_RPATH=1
+HELPERS_DIR=""
+FFMPEG_DIR="${PM_FFMPEG_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/powermove-engine/ffmpeg/out}"
+WITH_FFMPEG=1
+APPDIR_OUT=""
+DEV=0
 ICONS=()
 LIBS=()
 
-usage() { sed -n '2,14p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,29p' "$0"; exit "${1:-0}"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -37,6 +56,11 @@ while [ $# -gt 0 ]; do
     --arch) ARCH="$2"; shift 2 ;;
     --icon) ICONS+=("$2"); shift 2 ;;
     --out) OUT_DIR="$2"; shift 2 ;;
+    --dir) APPDIR_OUT="$2"; shift 2 ;;
+    --dev) DEV=1; shift ;;
+    --helpers) HELPERS_DIR="$2"; shift 2 ;;
+    --ffmpeg) FFMPEG_DIR="$2"; shift 2 ;;
+    --no-ffmpeg) WITH_FFMPEG=0; shift ;;
     --no-rpath) SET_RPATH=0; shift ;;
     -h|--help) usage 0 ;;
     *) echo "unknown argument: $1" >&2; usage 1 ;;
@@ -65,6 +89,16 @@ mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib" \
   "$STAGE/usr/share/icons/hicolor"
 
 install -m 0755 "$NATIVE_BIN" "$STAGE/usr/bin/powermove-native"
+# The app starts these by path beside itself; without the shader compiler no
+# effect draws, without the Store helper no Store extension runs.
+HELPERS_DIR="${HELPERS_DIR:-$(dirname "$NATIVE_BIN")}"
+for helper in pm-store-helper pm-glsl-compiler; do
+  if [ ! -x "$HELPERS_DIR/$helper" ]; then
+    echo "error: $helper is missing in $HELPERS_DIR (apps/native/scripts/linux-build.sh builds it beside powermove-native)" >&2
+    exit 1
+  fi
+  install -m 0755 "$HELPERS_DIR/$helper" "$STAGE/usr/bin/$helper"
+done
 if [ -n "$CLI_BIN" ]; then
   install -m 0755 "$CLI_BIN" "$STAGE/usr/bin/pm-cli"
 fi
@@ -88,6 +122,43 @@ collect_libs() {
   done
 }
 
+# Powermove's FFmpeg: staged and checked by engine/third_party/ffmpeg/package.sh
+# (license, linkage, checksums), then placed as usr/bin/ff{mpeg,probe}
+# (runpath $ORIGIN/../lib) and usr/lib/lib{av,sw}*.so.N (runpath $ORIGIN).
+# The app finds the executables beside itself and links the libraries.
+if [ "$WITH_FFMPEG" = 1 ]; then
+  "$ROOT/engine/third_party/ffmpeg/package.sh" "$FFMPEG_DIR" "$WORK/ffmpeg" >&2
+  install -m 0755 "$WORK/ffmpeg/bin/ffmpeg" "$WORK/ffmpeg/bin/ffprobe" "$STAGE/usr/bin/"
+  for lib in "$WORK/ffmpeg/lib"/*; do install -m 0755 "$lib" "$STAGE/usr/lib/"; done
+  mkdir -p "$STAGE/usr/share/licenses/ffmpeg"
+  cp -R "$WORK/ffmpeg/share/licenses/." "$STAGE/usr/share/licenses/ffmpeg/"
+  cp "$WORK/ffmpeg/NOTICE.txt" "$WORK/ffmpeg/manifest.json" "$STAGE/usr/share/licenses/ffmpeg/"
+fi
+
+# Bundle resources the app reads from <exe>/../Resources, like Contents/Resources.
+BUNDLE_RES="$ROOT/apps/native/bundle"
+mkdir -p "$STAGE/usr/Resources"
+cp "$BUNDLE_RES/little-victory-deep.wav" "$BUNDLE_RES/Credits.rtf" \
+  "$BUNDLE_RES/Distortion Waves License.txt" "$STAGE/usr/Resources/"
+cp "$ROOT/apps/native/crates/shell/icons/pierre/LICENSE" "$STAGE/usr/Resources/Pierre Icons License.txt"
+# Speech to text: the transcribe.cpp runtime folder, if PM_TRANSCRIBE_RUNTIME has one.
+if [ -n "${PM_TRANSCRIBE_RUNTIME:-}" ] && [ -f "$PM_TRANSCRIBE_RUNTIME/contract.json" ]; then
+  mkdir -p "$STAGE/usr/Resources/transcribe"
+  cp "$PM_TRANSCRIBE_RUNTIME/contract.json" "$STAGE/usr/Resources/transcribe/"
+  for lib in "$PM_TRANSCRIBE_RUNTIME"/*.so "$PM_TRANSCRIBE_RUNTIME"/*.so.*; do
+    [ -e "$lib" ] && cp "$lib" "$STAGE/usr/Resources/transcribe/"
+  done
+else
+  echo "note: PM_TRANSCRIBE_RUNTIME is unset; Generate Captions will say its runtime is missing." >&2
+fi
+# A development bundle runs only on a profile it is given (main.rs
+# `profile_refusal` reads <exe>/../Info.plist, as on macOS).
+if [ "$DEV" = 1 ]; then
+  sed 's|^</dict>|\t<key>PMRequireProfile</key>\n\t<true/>\n</dict>|' \
+    "$BUNDLE_RES/Info.plist" > "$STAGE/usr/Info.plist"
+  grep -q '<key>PMRequireProfile</key>' "$STAGE/usr/Info.plist"
+fi
+
 LIB_FILES="$(collect_libs "${LIBS[@]:-}" "$(dirname "$NATIVE_BIN")" \
   $( [ -n "$CLI_BIN" ] && dirname "$CLI_BIN" ))"
 # Drop duplicates and the binaries' own names (a bin named lib*.so is unlikely;
@@ -95,7 +166,7 @@ LIB_FILES="$(collect_libs "${LIBS[@]:-}" "$(dirname "$NATIVE_BIN")" \
 while IFS= read -r lib; do
   [ -n "$lib" ] || continue
   base="$(basename "$lib")"
-  case "$base" in powermove-native|pm-cli) continue ;; esac
+  case "$base" in powermove-native|pm-cli|pm-store-helper|pm-glsl-compiler) continue ;; esac
   install -m 0755 "$lib" "$STAGE/usr/lib/$base"
 done <<< "$(printf '%s\n' "$LIB_FILES" | sort -u)"
 
@@ -158,10 +229,19 @@ for icon in "${ICONS[@]:-}"; do
   cp "$icon" "$STAGE/powermove.png"
 done
 
+if [ -n "$APPDIR_OUT" ]; then
+  rm -rf "$APPDIR_OUT"
+  mkdir -p "$(dirname "$APPDIR_OUT")"
+  mv "$STAGE" "$APPDIR_OUT"
+  echo "wrote $APPDIR_OUT"
+  echo "run: '$APPDIR_OUT/AppRun'$( [ "$DEV" = 1 ] && echo " --profile \"\$HOME/Powermove Dev\"")"
+  exit 0
+fi
+
 mkdir -p "$OUT_DIR"
 ARCHIVE="$OUT_DIR/$BUNDLE.tar.gz"
 tar -czf "$ARCHIVE" -C "$WORK" "$BUNDLE"
 
 echo "wrote $ARCHIVE"
-echo "contents: usr/bin/powermove-native, $(ls "$STAGE/usr/lib" | wc -l) librar(y|ies) in usr/lib, AppRun, powermove.desktop, metainfo, icons"
+echo "contents: usr/bin/{powermove-native,pm-store-helper,pm-glsl-compiler$( [ "$WITH_FFMPEG" = 1 ] && echo ",ffmpeg,ffprobe")}, $(ls "$STAGE/usr/lib" | wc -l) librar(y|ies) in usr/lib, AppRun, powermove.desktop, metainfo, icons"
 echo "run: tar -xzf '$ARCHIVE' && ./$BUNDLE/AppRun"

@@ -2,9 +2,14 @@
 # Wraps a built powermove-native binary in a dev Powermove.app so AppKit reads
 # the bundle's name and AccentColor (Powermove orange) the way a release does.
 #   apps/native/scripts/bundle-dev.sh <binary> <out-dir>   → <out-dir>/Powermove.app
+# On Linux it assembles <out-dir>/Powermove, an AppDir with the helpers,
+# Powermove's FFmpeg and the bundle resources (packaging/linux/package-linux.sh).
 set -euo pipefail
 binary=$1
 out=$2
+if [ "$(uname -s)" = Linux ]; then
+  exec "$(dirname "$0")/../packaging/linux/package-linux.sh" --native "$binary" --dir "$out/Powermove" --dev
+fi
 here=$(cd "$(dirname "$0")/../bundle" && pwd)
 app="$out/Powermove.app"
 rm -rf "$app"
