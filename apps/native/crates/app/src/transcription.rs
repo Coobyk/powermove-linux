@@ -66,7 +66,8 @@ fn runtime_dir() -> Option<PathBuf> {
     // On Linux a runtime may also be installed beside the binary or in a
     // system or user lib folder (`pm_transcribe::runtime::candidate_dirs`).
     #[cfg(target_os = "linux")]
-    let dir = dir.or_else(pm_transcribe::runtime::discovered_dir);
+    return dir.or_else(pm_transcribe::runtime::discovered_dir);
+    #[cfg(not(target_os = "linux"))]
     dir
 }
 
