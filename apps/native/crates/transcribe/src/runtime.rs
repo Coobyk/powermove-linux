@@ -18,6 +18,21 @@ const ERR_OUTPUT_REPETITION: c_int = 19;
 const TIMESTAMPS_AUTO: c_int = 1;
 const BACKEND_AUTO: c_int = 0;
 
+/// The backend `PM_TRANSCRIBE_BACKEND` asks for (`auto`, `cpu`, `cpu-accel`,
+/// `vulkan`, `cuda`, `metal`, `rocm`); anything else, or unset, is auto, which
+/// takes the first GPU that initialises and otherwise the CPU.
+pub fn backend_request(value: Option<&str>) -> c_int {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("cpu") => 1,
+        Some("metal") => 2,
+        Some("vulkan") => 3,
+        Some("cpu-accel" | "cpu_accel") => 4,
+        Some("cuda") => 5,
+        Some("rocm") => 6,
+        _ => BACKEND_AUTO,
+    }
+}
+
 #[repr(C)]
 struct ModelLoadParams {
     struct_size: u64,
@@ -243,6 +258,10 @@ pub fn candidate_dirs() -> Vec<PathBuf> {
         std::env::var_os("LD_LIBRARY_PATH").as_deref(),
     )
 }
+/// The first complete runtime folder of [`candidate_dirs`].
+pub fn discovered_dir() -> Option<PathBuf> {
+    candidate_dirs().into_iter().find(|d| complete(d))
+}
 impl Runtime {
     /// Load the first complete discovered runtime folder.
     pub fn load_discovered() -> Result<Self> {
@@ -350,21 +369,30 @@ impl Runtime {
         let load: Symbol<
             unsafe extern "C" fn(*const c_char, *const ModelLoadParams, *mut *mut c_void) -> c_int,
         > = self.symbol("transcribe_model_load_file")?;
-        let mut params = ModelLoadParams {
-            struct_size: 0,
-            backend: 0,
-            device: std::ptr::null_mut(),
-        };
+        let requested =
+            backend_request(std::env::var("PM_TRANSCRIBE_BACKEND").ok().as_deref());
         let mut handle = std::ptr::null_mut();
-        // SAFETY: the init fills our checked-size struct; load reads it and the path.
-        unsafe {
-            init(&mut params);
-            params.backend = BACKEND_AUTO;
-            self.check(
-                load(path.as_ptr(), &params, &mut handle),
-                "loading the model",
-            )?;
+        let mut status = 0;
+        // A backend asked for by name that this machine lacks (no CUDA
+        // driver, no Vulkan device) falls back to auto rather than failing.
+        for backend in [requested, BACKEND_AUTO] {
+            let mut params = ModelLoadParams {
+                struct_size: 0,
+                backend: 0,
+                device: std::ptr::null_mut(),
+            };
+            handle = std::ptr::null_mut();
+            // SAFETY: the init fills our checked-size struct; load reads it and the path.
+            status = unsafe {
+                init(&mut params);
+                params.backend = backend;
+                load(path.as_ptr(), &params, &mut handle)
+            };
+            if status == 0 || backend == BACKEND_AUTO {
+                break;
+            }
         }
+        self.check(status, "loading the model")?;
         let mut model = Model {
             runtime: self,
             handle,
@@ -419,6 +447,13 @@ extern "C" fn abort_requested(flag: *mut c_void) -> bool {
     unsafe { &*(flag as *const AtomicBool) }.load(Ordering::Relaxed)
 }
 impl Model<'_> {
+    /// The backend the model landed on (`CPU`, `Vulkan0`, `CUDA0`, `Metal`...).
+    pub fn backend(&self) -> Option<String> {
+        let name: Symbol<unsafe extern "C" fn(*mut c_void) -> *const c_char> =
+            self.runtime.symbol("transcribe_model_backend").ok()?;
+        // SAFETY: the handle is live; the name is owned by the model.
+        Some(unsafe { owned(name(self.handle)) }).filter(|n| !n.is_empty())
+    }
     fn capabilities(&self) -> Result<Vec<String>> {
         let rt = self.runtime;
         let init: Symbol<unsafe extern "C" fn(*mut Capabilities)> =
@@ -607,6 +642,35 @@ mod tests {
                 "{expected}: {dirs:?}"
             );
         }
+    }
+    #[test]
+    fn a_named_backend_maps_to_its_request_and_the_rest_to_auto() {
+        assert_eq!(backend_request(None), BACKEND_AUTO);
+        assert_eq!(backend_request(Some("")), BACKEND_AUTO);
+        assert_eq!(backend_request(Some("gpu")), BACKEND_AUTO);
+        assert_eq!(backend_request(Some(" CPU ")), 1);
+        assert_eq!(backend_request(Some("vulkan")), 3);
+        assert_eq!(backend_request(Some("cpu-accel")), 4);
+        assert_eq!(backend_request(Some("cuda")), 5);
+    }
+    #[test]
+    fn discovery_takes_the_first_complete_folder() {
+        let root = std::env::temp_dir().join(format!("pm-transcribe-find-{}", std::process::id()));
+        let (bin, lib) = (root.join("bin"), root.join("lib"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(lib.join("transcribe")).unwrap();
+        // Only a contract beside the executable: incomplete, skipped.
+        std::fs::write(bin.join("contract.json"), "{}").unwrap();
+        std::fs::write(lib.join("transcribe/contract.json"), "{}").unwrap();
+        std::fs::write(lib.join("transcribe").join(library_name()), "").unwrap();
+        let found = candidate_dirs_from(Some(&bin.join("powermove-native")), None, None)
+            .into_iter()
+            .find(|d| complete(d));
+        #[cfg(target_os = "linux")]
+        assert_eq!(found, Some(lib.join("transcribe")));
+        #[cfg(not(target_os = "linux"))]
+        let _ = found;
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn a_missing_or_drifted_runtime_refuses_with_a_reason() {

@@ -50,7 +50,7 @@ pub fn store() -> Option<&'static Store> {
     pm_builtins::speech::store()
 }
 /// The runtime folder: the bundle's `Resources/transcribe`, else
-/// `PM_TRANSCRIBE_RUNTIME` (development).
+/// `PM_TRANSCRIBE_RUNTIME` (development), else on Linux an installed one.
 fn runtime_dir() -> Option<PathBuf> {
     let bundled = std::env::current_exe()
         .ok()?
@@ -58,11 +58,16 @@ fn runtime_dir() -> Option<PathBuf> {
         .parent()
         .map(|c| c.join("Resources").join("transcribe"))
         .filter(|d| d.join("contract.json").is_file());
-    bundled.or_else(|| {
+    let dir = bundled.or_else(|| {
         std::env::var_os("PM_TRANSCRIBE_RUNTIME")
             .map(PathBuf::from)
             .filter(|d| d.join("contract.json").is_file())
-    })
+    });
+    // On Linux a runtime may also be installed beside the binary or in a
+    // system or user lib folder (`pm_transcribe::runtime::candidate_dirs`).
+    #[cfg(target_os = "linux")]
+    let dir = dir.or_else(pm_transcribe::runtime::discovered_dir);
+    dir
 }
 
 #[derive(Clone, Debug, Default)]

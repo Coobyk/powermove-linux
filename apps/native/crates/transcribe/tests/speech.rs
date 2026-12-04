@@ -35,8 +35,11 @@ fn spoken_words_come_back_with_their_times() {
         PathBuf::from(std::env::var_os("PM_TRANSCRIBE_MODEL").expect("set PM_TRANSCRIBE_MODEL"));
     let runtime = Runtime::load(&runtime).unwrap();
     let mut model = runtime.model(&model, 4).unwrap();
+    eprintln!("backend: {:?}", model.backend());
     let audio = samples("The quick brown fox jumps over the lazy dog.");
-    let result = model.run(&audio, None, &AtomicBool::new(false)).unwrap();
+    let result = model
+        .run(&audio, model.language(Some("en")).as_deref(), &AtomicBool::new(false))
+        .unwrap();
     eprintln!("heard: {:?} ({} words)", result.text, result.words.len());
     let text = result.text.to_lowercase();
     assert!(text.contains("quick brown fox"), "{result:?}");
@@ -82,4 +85,16 @@ fn samples(text: &str) -> Vec<f32> {
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
+}
+
+#[test]
+#[ignore = "needs PM_TRANSCRIBE_RUNTIME (a runtime folder)"]
+fn the_runtime_loads_and_refuses_a_missing_model() {
+    let runtime = PathBuf::from(
+        std::env::var_os("PM_TRANSCRIBE_RUNTIME").expect("set PM_TRANSCRIBE_RUNTIME"),
+    );
+    let runtime = Runtime::load(&runtime).unwrap();
+    let missing = std::env::temp_dir().join("pm-transcribe-no-such-model.gguf");
+    let err = runtime.model(&missing, 1).err().expect("no model, no load").to_string();
+    assert!(err.starts_with("loading the model:"), "{err}");
 }

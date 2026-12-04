@@ -48,6 +48,15 @@ jobs:
             -p pm-transcribe \
             -p pm-aero-core \
             -p pm-aero-eval
+      - name: Speech to text runtime and aligner on Linux
+        working-directory: apps/native
+        run: |
+          set -euo pipefail
+          rt="$RUNNER_TEMP/transcribe-0.3.1-cpu-vulkan"
+          scripts/linux-transcribe-runtime.sh "$rt"
+          cargo test --locked -p pm-transcribe --lib
+          PM_TRANSCRIBE_RUNTIME="$rt" cargo test --locked -p pm-transcribe --test speech \
+            -- --ignored the_runtime_loads_and_refuses_a_missing_model
       - name: macos-haptics is a no-op off macOS
         run: |
           node -e '

@@ -114,12 +114,52 @@ build/dev/Powermove/
 app looks for them relative to its executable (`<exe>/../Resources`,
 `<exe>/../Info.plist`). FFmpeg is staged through
 `engine/third_party/ffmpeg/package.sh`, which verifies the build (licence,
-linkage, checksums) first. The speech-to-text runtime is copied into
-`usr/Resources/transcribe` when `PM_TRANSCRIBE_RUNTIME` points at one.
+linkage, checksums) first. The speech-to-text runtime goes into
+`usr/Resources/transcribe` (see Speech to text below); `--no-transcribe`
+leaves it out.
 
 Without `--dir`, `package-linux.sh --native <binary>` writes
 `dist/powermove-<version>-linux-<arch>.tar.gz` with the same tree and no
 development marker. It is not signed or published.
+
+## Speech to text
+
+Generate Captions runs transcribe.cpp 0.3.1 (header `57b1af43650f195d`, the
+version `crates/transcribe/src/runtime.rs` binds) and the wav2vec2 word
+aligner locally, as on macOS. The models download from Settings ›
+Transcription into the same store, resumable and SHA-256 checked.
+
+- **Runtime.** `packaging/linux/transcribe-runtime.json` pins the project's own
+  Linux release archives by SHA-256: `x86_64-cpu-vulkan`, `aarch64-cpu-vulkan`
+  and `x86_64-cuda`. `scripts/linux-transcribe-runtime.sh <dest> [lane]`
+  downloads one, checks the digest, unpacks it and checks its
+  `contract.json` against the pinned version and header. `linux-build.sh`
+  fetches `cpu-vulkan` into `$PM_TRANSCRIBE_RUNTIME` (default
+  `~/.cache/powermove-engine/transcribe/0.3.1-cpu-vulkan`, `--skip-transcribe`
+  to skip), `linux-run.sh` passes it to the app, and `package-linux.sh` bundles
+  it by default (`--transcribe DIR`, `--transcribe-lane cuda`, `--no-transcribe`).
+- **Where the app looks.** `<exe>/../Resources/transcribe`, then
+  `PM_TRANSCRIBE_RUNTIME`, then an installed runtime: beside the binary,
+  `<prefix>/lib[/powermove]`, `LD_LIBRARY_PATH`, `~/.local/share/powermove`,
+  `/usr/local/lib/powermove`, `/usr/lib/powermove`, `/opt/powermove/lib`
+  (each also with a `transcribe/` subfolder).
+- **CPU and GPU.** The `cpu-vulkan` runtime picks its CPU kernels at load time
+  (SSE4.2 up to AVX-512/Zen 4; Armv8.0 up to Armv9.2) and uses a Vulkan GPU
+  when one initialises; a missing loader or driver just leaves the CPU. The
+  `cuda` lane also needs the CUDA 12 runtime (`libcudart.so.12`,
+  `libcublas.so.12`) and an NVIDIA driver; without them its CUDA module is
+  skipped and it runs on Vulkan or the CPU with the generic CPU kernels.
+  `PM_TRANSCRIBE_BACKEND=cpu|vulkan|cuda|cpu-accel` asks for one backend; one
+  that doesn't initialise falls back to auto.
+- **Aligner.** macOS multiplies with Accelerate; Linux uses the
+  `matrixmultiply` packed SIMD (AVX/FMA, NEON) kernels with rows split across
+  up to eight cores. Each row is summed the same way however the rows are
+  split, so streamed and whole-file emissions match bit for bit. On an 8-core
+  x86_64 VM, 9.9 s of speech aligns in 1.5 s (the old scalar loops took 39 s).
+- **Checks.** `cargo test -p pm-transcribe --lib` is deterministic. With a
+  runtime and models, `tests/speech.rs` and `tests/aligned.rs`
+  (`--ignored`) speak with espeak-ng and resample with ffmpeg on Linux
+  (`/usr/bin/say` on macOS).
 
 ## GPU acceleration
 

@@ -12,18 +12,23 @@
 #                    [--lib /path/to/libfoo.so | /dir/with/libs]...
 #                    [--version X.Y.Z] [--arch x86_64|aarch64]
 #                    [--icon icon.png]... [--out DIR | --dir APPDIR] [--dev]
+#                    [--transcribe DIR | --transcribe-lane cpu-vulkan|cuda | --no-transcribe]
 #
 # Helpers are taken from --helpers (default: next to --native) and are required.
 # --ffmpeg defaults to $PM_FFMPEG_DIR, then ~/.cache/powermove-engine/ffmpeg/out.
 # --dir writes the unpacked AppDir instead of a .tar.gz; --dev marks it a
 # development build that runs only with --profile (apps/native/scripts/bundle-dev.sh).
 # Shared libraries sitting next to --native/--cli are bundled automatically.
+# --transcribe defaults to $PM_TRANSCRIBE_RUNTIME, else the pinned transcribe.cpp
+# runtime (packaging/linux/transcribe-runtime.json, lane cpu-vulkan) fetched
+# digest-checked into ~/.cache/powermove-engine/transcribe by
+# apps/native/scripts/linux-transcribe-runtime.sh.
 #
 # Layout (mirrors Powermove.app/Contents/{MacOS,Resources} for the app's
 # exe-relative lookups):
 #   usr/bin/      powermove-native, pm-store-helper, pm-glsl-compiler, ffmpeg, ffprobe
 #   usr/lib/      FFmpeg (libav*, libsw*) and other bundled shared libraries
-#   usr/Resources/  notification sound, Credits.rtf, licences, transcribe/ (optional)
+#   usr/Resources/  notification sound, Credits.rtf, licences, transcribe/ (speech to text)
 #   usr/share/licenses/ffmpeg/   FFmpeg NOTICE.txt, manifest.json, component licences
 set -euo pipefail
 
@@ -44,8 +49,11 @@ APPDIR_OUT=""
 DEV=0
 ICONS=()
 LIBS=()
+TRANSCRIBE_DIR="${PM_TRANSCRIBE_RUNTIME:-}"
+TRANSCRIBE_LANE="cpu-vulkan"
+WITH_TRANSCRIBE=1
 
-usage() { sed -n '2,29p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,34p' "$0"; exit "${1:-0}"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -61,6 +69,9 @@ while [ $# -gt 0 ]; do
     --helpers) HELPERS_DIR="$2"; shift 2 ;;
     --ffmpeg) FFMPEG_DIR="$2"; shift 2 ;;
     --no-ffmpeg) WITH_FFMPEG=0; shift ;;
+    --transcribe) TRANSCRIBE_DIR="$2"; shift 2 ;;
+    --transcribe-lane) TRANSCRIBE_LANE="$2"; shift 2 ;;
+    --no-transcribe) WITH_TRANSCRIBE=0; shift ;;
     --no-rpath) SET_RPATH=0; shift ;;
     -h|--help) usage 0 ;;
     *) echo "unknown argument: $1" >&2; usage 1 ;;
@@ -141,15 +152,27 @@ mkdir -p "$STAGE/usr/Resources"
 cp "$BUNDLE_RES/little-victory-deep.wav" "$BUNDLE_RES/Credits.rtf" \
   "$BUNDLE_RES/Distortion Waves License.txt" "$STAGE/usr/Resources/"
 cp "$ROOT/apps/native/crates/shell/icons/pierre/LICENSE" "$STAGE/usr/Resources/Pierre Icons License.txt"
-# Speech to text: the transcribe.cpp runtime folder, if PM_TRANSCRIBE_RUNTIME has one.
-if [ -n "${PM_TRANSCRIBE_RUNTIME:-}" ] && [ -f "$PM_TRANSCRIBE_RUNTIME/contract.json" ]; then
+# Speech to text: the transcribe.cpp runtime folder (contract.json,
+# libtranscribe.so, the ggml backend modules it loads from beside itself, and
+# their licences), which the app finds at <exe>/../Resources/transcribe.
+if [ "$WITH_TRANSCRIBE" = 1 ]; then
+  if [ -z "$TRANSCRIBE_DIR" ]; then
+    TRANSCRIBE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/powermove-engine/transcribe/0.3.1-$TRANSCRIBE_LANE-$ARCH"
+    PM_TRANSCRIBE_ARCH="$ARCH" "$ROOT/apps/native/scripts/linux-transcribe-runtime.sh" \
+      "$TRANSCRIBE_DIR" "$TRANSCRIBE_LANE" >/dev/null
+  fi
+  if [ ! -f "$TRANSCRIBE_DIR/contract.json" ] || [ ! -f "$TRANSCRIBE_DIR/libtranscribe.so" ]; then
+    echo "error: no transcribe.cpp runtime in $TRANSCRIBE_DIR (pass --no-transcribe to build without speech to text)" >&2
+    exit 1
+  fi
   mkdir -p "$STAGE/usr/Resources/transcribe"
-  cp "$PM_TRANSCRIBE_RUNTIME/contract.json" "$STAGE/usr/Resources/transcribe/"
-  for lib in "$PM_TRANSCRIBE_RUNTIME"/*.so "$PM_TRANSCRIBE_RUNTIME"/*.so.*; do
+  cp "$TRANSCRIBE_DIR/contract.json" "$STAGE/usr/Resources/transcribe/"
+  for lib in "$TRANSCRIBE_DIR"/*.so "$TRANSCRIBE_DIR"/*.so.*; do
     [ -e "$lib" ] && cp "$lib" "$STAGE/usr/Resources/transcribe/"
   done
+  [ -d "$TRANSCRIBE_DIR/licenses" ] && cp -R "$TRANSCRIBE_DIR/licenses" "$STAGE/usr/Resources/transcribe/"
 else
-  echo "note: PM_TRANSCRIBE_RUNTIME is unset; Generate Captions will say its runtime is missing." >&2
+  echo "note: --no-transcribe; Generate Captions will say its runtime is missing." >&2
 fi
 # A development bundle runs only on a profile it is given (main.rs
 # `profile_refusal` reads <exe>/../Info.plist, as on macOS).

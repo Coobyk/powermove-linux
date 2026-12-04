@@ -5,13 +5,14 @@
 # and the unpacked contract against the binding's version and header.
 #   apps/native/scripts/linux-transcribe-runtime.sh <dest> [cpu-vulkan|cuda]
 # An existing <dest> holding the pinned contract is kept as it is.
-# PM_TRANSCRIBE_ARCHIVE=<file> uses an archive already on disk (offline builds).
+# PM_TRANSCRIBE_ARCHIVE=<file> uses an archive already on disk (offline builds);
+# PM_TRANSCRIBE_ARCH=x86_64|aarch64 fetches another architecture's runtime.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 pins="$here/../packaging/linux/transcribe-runtime.json"
 dest=${1:?destination folder}
 lane=${2:-cpu-vulkan}
-arch=$(uname -m)
+arch=${PM_TRANSCRIBE_ARCH:-$(uname -m)}
 case "$arch" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; esac
 pin() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))
 for k in sys.argv[2:]: d=d[k]
