@@ -46,7 +46,12 @@ test("all tagged public controls and new compositional controls export native se
     </div>,
   );
   const kinds = [...root.host.nodes.values()]
-    .map((n) => n.props.control)
+    // UI.Segmented is the kit's one segmented control (PM-409).
+    .map((n) =>
+      n.props["data-pm-component"] === "segmented-control"
+        ? "segmented"
+        : n.props.control,
+    )
     .filter(Boolean);
   for (const kind of [
     "back-title",

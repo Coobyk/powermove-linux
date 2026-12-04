@@ -23,6 +23,10 @@ test("candidate eval resolves from paths with spaces and URL delimiters", () => 
       const child = Bun.spawnSync(
         [
           process.execPath,
+          // Outside the package Bun (Linux) applies the override's paths but
+          // not its JSX import source, so name it explicitly.
+          "--jsx-import-source",
+          "powermove-v4",
           "--tsconfig-override",
           fileURLToPath(new URL("../tsconfig.json", import.meta.url)),
           // Bun 1.3.14 on Linux drops the override ("directory mismatch for
