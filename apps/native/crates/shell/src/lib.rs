@@ -99,6 +99,15 @@ pub use linux::{
     Finish, Gate, OpenUrls, left_button_held, open_editor, run, run_gated, run_integrated, smoke,
     tokens,
 };
+#[cfg(target_os = "linux")]
+pub use linux::appearance::{appearance_override, scheme_of, set_appearance_override};
+#[cfg(target_os = "linux")]
+pub use linux::colour_sample::sample_screen_colour;
+#[cfg(target_os = "linux")]
+pub use linux::quick_look::{
+    Preview, QuickLookItem, Resolve, quick_look_install, quick_look_show_at, quick_look_showing,
+    quick_look_toggle,
+};
 #[cfg(all(debug_assertions, target_os = "macos"))]
 pub use macos::capture_app;
 #[cfg(target_os = "macos")]

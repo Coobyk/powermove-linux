@@ -475,15 +475,15 @@ impl Editor {
     }
     pub fn follow_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::env::var_os("PM_NATIVE_APPEARANCE").is_none() {
-            let tokens = crate::theme::tokens(
-                match window.appearance() {
-                    WindowAppearance::Dark | WindowAppearance::VibrantDark => {
-                        pm_design::Scheme::Dark
-                    }
-                    _ => pm_design::Scheme::Light,
-                },
-                crate::native::settings(),
-            );
+            #[cfg(target_os = "macos")]
+            let scheme = match window.appearance() {
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => pm_design::Scheme::Dark,
+                _ => pm_design::Scheme::Light,
+            };
+            // Linux: Settings › Appearance overrides the desktop's look.
+            #[cfg(not(target_os = "macos"))]
+            let scheme = crate::linux::appearance::scheme_of(window.appearance());
+            let tokens = crate::theme::tokens(scheme, crate::native::settings());
             // A window's appearance is reported more often than it changes:
             // the same look rebuilds nothing (PM-400).
             if tokens == self.tokens {

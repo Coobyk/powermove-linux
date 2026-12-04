@@ -1,7 +1,7 @@
 //! Linux application host. Uses GPUI's Linux platform and portable shell chrome.
 use crate::{integration, native, session, theme, view};
 use gpui::{prelude::*, *};
-use pm_design::{Scheme, Tokens};
+use pm_design::Tokens;
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -9,7 +9,10 @@ use std::{
     rc::{Rc, Weak},
 };
 
+pub(crate) mod appearance;
+pub(crate) mod colour_sample;
 pub(crate) mod keys;
+pub(crate) mod quick_look;
 pub(crate) mod menu_overlay;
 
 /// The key context a text field holds while it edits: its keys are typing.
@@ -195,6 +198,7 @@ fn launch(
             cx.set_global(integration::AppIntegration(factory));
         }
         native::install_menus();
+        appearance::install(cx);
         intercept_keys(cx);
         if !smoke {
             // Linux has no Dock to keep an app without windows: the last
@@ -238,10 +242,7 @@ pub fn left_button_held() -> bool {
     gpui::left_mouse_button_held()
 }
 pub fn tokens() -> Tokens {
-    let scheme = match system_dark_mode() {
-        true => Scheme::Dark,
-        false => Scheme::Light,
-    };
+    let scheme = appearance::scheme_or(system_dark_mode);
     let accessibility = native::settings();
     theme::tokens(scheme, accessibility)
 }
