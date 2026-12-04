@@ -35,7 +35,7 @@ use webkit2gtk::{
     ResponsePolicyDecisionExt, ScriptDialog, ScriptDialogType, SecurityManagerExt, Settings,
     SettingsExt, SnapshotOptions, SnapshotRegion, URIRequestExt, URISchemeRequest,
     URISchemeRequestExt, URISchemeResponse, URISchemeResponseExt, WebContext, WebContextExt,
-    WebView, WebViewExt,
+    WebProcessTerminationReason, WebView, WebViewExt,
 };
 
 /// A deferred platform-window call. Linux shows modal sheets as GTK windows;
@@ -56,6 +56,10 @@ const SCHEME: &str = "pmcompat";
 /// change keeps refreshing (transitions, late layout, image decode).
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const FRAME_SETTLE: Duration = Duration::from_millis(400);
+/// How long a page's web process may stop answering before it is ended.
+const HUNG_PROCESS: Duration = Duration::from_secs(10);
+/// How many times a capture snapshots again while a resize lands.
+const CAPTURE_RETRIES: u32 = 60;
 
 thread_local! {
     static GTK: Cell<Option<bool>> = const { Cell::new(None) };
@@ -97,6 +101,7 @@ pub fn pump() -> bool {
         routes.values().filter_map(Weak::upgrade).collect()
     });
     for page in live {
+        page.check_responsive();
         worked |= page.refresh_frame();
     }
     worked
@@ -203,6 +208,14 @@ pub struct LinuxPanelImage {
 }
 impl LinuxPanelImage {
     fn from_surface(surface: cairo::Surface, scale: f64) -> Option<Self> {
+        // GDK's window scale (`GDK_SCALE`) multiplies the surface's pixels.
+        let (device, _) = surface.device_scale();
+        let scale = scale
+            * if device.is_finite() && device > 0. {
+                device
+            } else {
+                1.
+            };
         let image = cairo::ImageSurface::try_from(surface).ok()?;
         image.flush();
         let format = image.format();
@@ -401,6 +414,10 @@ struct Shared {
     size: Cell<(i32, i32)>,
     scale: Cell<f64>,
     cursor: Cell<PageCursor>,
+    /// The page's web process ended (crash, memory limit or a hang this host
+    /// ended); the document is gone until the app makes a new host.
+    crashed: Cell<bool>,
+    unresponsive_since: Cell<Option<Instant>>,
 }
 
 impl Shared {
@@ -411,8 +428,59 @@ impl Shared {
         self.settle_until.set(Some(Instant::now() + FRAME_SETTLE));
     }
 
+    /// GTK units per page point: the backing scale over GDK's own window
+    /// scale (`GDK_SCALE`), so a page is rendered once at the backing scale.
+    fn zoom(&self) -> f64 {
+        self.scale.get() / f64::from(self.window.scale_factor().max(1))
+    }
+
+    /// Device pixels the page's frames have at its current size.
+    fn frame_size(&self) -> (u32, u32) {
+        let (w, h) = self.size.get();
+        let factor = self.window.scale_factor().max(1);
+        ((w.max(0) * factor) as u32, (h.max(0) * factor) as u32)
+    }
+
+    /// The web process went: no frame, no channel, no captures; the app is
+    /// told once and makes a new page (`ProcessTerminated`).
+    fn process_ended(&self, why: &str) {
+        if self.closed.get() || self.crashed.replace(true) {
+            return;
+        }
+        eprintln!("extension page: web process ended ({why})");
+        self.ready.set(false);
+        self.snapshot_busy.set(false);
+        self.frame.replace(None);
+        self.unresponsive_since.set(None);
+        if let Some((request, _)) = self.pending.borrow_mut().take() {
+            fail(&request);
+        }
+        self.geometry_dirty.set(true);
+        self.handler.event(HostEvent::ProcessTerminated);
+    }
+
+    /// A web process that stopped answering for [`HUNG_PROCESS`] is ended and
+    /// reported as a crash, so its panel is made again rather than frozen.
+    fn check_responsive(&self) {
+        if self.closed.get() || self.crashed.get() {
+            return;
+        }
+        if self.web.is_web_process_responsive() {
+            self.unresponsive_since.set(None);
+            return;
+        }
+        let now = Instant::now();
+        let since = *self.unresponsive_since.get().get_or_insert(now);
+        self.unresponsive_since.set(Some(since));
+        if now.duration_since(since) >= HUNG_PROCESS {
+            self.process_ended("not responding");
+            self.web.terminate_web_process();
+        }
+    }
+
     fn refresh_frame(self: &Rc<Self>) -> bool {
-        if self.closed.get() || self.snapshot_busy.get() || !self.ready.get() {
+        if self.closed.get() || self.crashed.get() || self.snapshot_busy.get() || !self.ready.get()
+        {
             return false;
         }
         let now = Instant::now();
@@ -436,6 +504,7 @@ impl Shared {
         self.last_snapshot.set(Some(now));
         let page = Rc::downgrade(self);
         let scale = self.scale.get();
+        let expected = self.frame_size();
         self.web.snapshot(
             SnapshotRegion::Visible,
             SnapshotOptions::TRANSPARENT_BACKGROUND,
@@ -443,7 +512,7 @@ impl Shared {
             move |result| {
                 let Some(page) = page.upgrade() else { return };
                 page.snapshot_busy.set(false);
-                if page.closed.get() {
+                if page.closed.get() || page.crashed.get() {
                     return;
                 }
                 let Some(image) = result
@@ -452,6 +521,10 @@ impl Shared {
                 else {
                     return;
                 };
+                // A frame from before the last resize: show it, take another.
+                if (image.width, image.height) != expected || page.frame_size() != expected {
+                    page.mark_paint();
+                }
                 let same = page.frame.borrow().as_ref().is_some_and(|old| {
                     old.width == image.width && old.height == image.height && old.bgra == image.bgra
                 });
@@ -474,7 +547,7 @@ impl Shared {
     }
 
     fn resize(&self, w: f64, h: f64) {
-        let scale = self.scale.get();
+        let scale = self.zoom();
         let size = (
             (w * scale).round().clamp(1., 16384.) as i32,
             (h * scale).round().clamp(1., 16384.) as i32,
@@ -522,7 +595,24 @@ impl Shared {
         Ok(())
     }
 
+    /// Whether a channel request comes from this page (or one of its sheets)
+    /// as a plain GET: a capability seen by another page is useless to it.
+    fn owns_request(&self, request: &URISchemeRequest) -> bool {
+        let from_page = request.web_view().is_some_and(|view| {
+            view == self.web || self.sheets.borrow().iter().any(|(_, sheet)| *sheet == view)
+        });
+        let method = request.http_method();
+        from_page
+            && method
+                .as_deref()
+                .is_none_or(|m| m.eq_ignore_ascii_case("GET"))
+    }
+
     fn serve(self: &Rc<Self>, request: &URISchemeRequest) {
+        if self.closed.get() || self.crashed.get() || !self.owns_request(request) {
+            fail(request);
+            return;
+        }
         let raw = request.uri().map(|u| u.to_string()).unwrap_or_default();
         let route = self.channel.borrow().route(&raw);
         match route {
@@ -857,6 +947,7 @@ impl Shared {
                 glib::Propagation::Stop
             });
         }
+        deny_page_prompts(&child, true);
         let weak = Rc::downgrade(self);
         child.connect_decide_policy(|_, decision, kind| {
             if kind == PolicyDecisionType::NavigationAction {
@@ -913,6 +1004,30 @@ impl Shared {
         self.sheets.borrow_mut().push((window, child.clone()));
         Some(child)
     }
+}
+
+/// Every page and sheet: alert/confirm/prompt answer at once (confirm is
+/// false), browser permissions and the context menu are refused, and a
+/// Store page (`no_files`) gets no file chooser.
+fn deny_page_prompts(web: &WebView, no_files: bool) {
+    web.connect_script_dialog(|_, dialog: &ScriptDialog| {
+        if dialog.dialog_type() == ScriptDialogType::Confirm {
+            dialog.confirm_set_confirmed(false);
+        }
+        true
+    });
+    web.connect_permission_request(|_, request| {
+        request.deny();
+        true
+    });
+    web.connect_context_menu(|_, _: &ContextMenu, _, _| true);
+    web.connect_run_file_chooser(move |_, request| {
+        if no_files {
+            request.cancel();
+            return true;
+        }
+        false
+    });
 }
 
 fn navigation_uri(decision: &PolicyDecision) -> String {
@@ -1051,6 +1166,9 @@ pub struct LinuxDomHost {
     grab: Option<Target>,
     keyboard: Option<Target>,
     hover: Option<Target>,
+    /// Keys whose press a page took, and which page: each release goes
+    /// where its press went, and only there.
+    pressed: BTreeMap<String, Target>,
 }
 
 impl LinuxDomHost {
@@ -1142,6 +1260,18 @@ impl LinuxDomHost {
         settings.set_enable_fullscreen(false);
         settings.set_enable_webaudio(false);
         settings.set_enable_media_stream(false);
+        // No origin storage, prefetch, back-forward cache or encrypted
+        // media: durable extension storage is the kernel's, and Store pages
+        // load with an opaque origin.
+        settings.set_enable_html5_local_storage(false);
+        settings.set_enable_html5_database(false);
+        settings.set_enable_page_cache(false);
+        settings.set_enable_dns_prefetching(false);
+        settings.set_enable_encrypted_media(false);
+        settings.set_allow_top_navigation_to_data_urls(false);
+        settings.set_allow_file_access_from_file_urls(false);
+        settings.set_allow_universal_access_from_file_urls(false);
+        settings.set_media_playback_requires_user_gesture(true);
         let web = WebView::builder()
             .web_context(&context)
             .settings(&settings)
@@ -1188,7 +1318,10 @@ impl LinuxDomHost {
             size: Cell::new((1, 1)),
             scale: Cell::new(1.),
             cursor: Cell::default(),
+            crashed: Cell::new(false),
+            unresponsive_since: Cell::new(None),
         });
+        shared.web.set_zoom_level(shared.zoom());
         ROUTES.with_borrow_mut(|routes| routes.insert(token, Rc::downgrade(&shared)));
         Self::connect(&shared);
         Ok(Self {
@@ -1211,6 +1344,7 @@ impl LinuxDomHost {
             grab: None,
             keyboard: None,
             hover: None,
+            pressed: BTreeMap::new(),
         })
     }
 
@@ -1268,30 +1402,19 @@ impl LinuxDomHost {
             let frame = uri.strip_prefix("about:blank#pm-modal=")?;
             page.make_modal(web, frame).map(|child| child.upcast())
         });
-        web.connect_script_dialog(|_, dialog: &ScriptDialog| {
-            if dialog.dialog_type() == ScriptDialogType::Confirm {
-                dialog.confirm_set_confirmed(false);
-            }
-            true
-        });
-        web.connect_permission_request(|_, request| {
-            request.deny();
-            true
-        });
-        web.connect_context_menu(|_, _: &ContextMenu, _, _| true);
+        deny_page_prompts(web, shared.trust.is_store());
         let weak = Rc::downgrade(shared);
-        web.connect_run_file_chooser(move |_, request| {
-            if weak.upgrade().is_none_or(|page| page.trust.is_store()) {
-                request.cancel();
-                return true;
+        web.connect_web_process_terminated(move |_, reason| {
+            let Some(page) = weak.upgrade() else { return };
+            // This host's own teardown ends its process too.
+            if page.closed.get() {
+                return;
             }
-            false
-        });
-        let weak = Rc::downgrade(shared);
-        web.connect_web_process_terminated(move |_, _| {
-            if let Some(page) = weak.upgrade() {
-                page.handler.event(HostEvent::ProcessTerminated);
-            }
+            page.process_ended(match reason {
+                WebProcessTerminationReason::ExceededMemoryLimit => "memory limit",
+                WebProcessTerminationReason::TerminatedByApi => "ended by the host",
+                _ => "crashed",
+            });
         });
         let weak = Rc::downgrade(shared);
         web.connect_mouse_target_changed(move |_, hit: &HitTestResult, _| {
@@ -1358,7 +1481,7 @@ impl LinuxDomHost {
         for page in pages {
             if page.scale.get() != scale {
                 page.scale.set(scale);
-                page.web.set_zoom_level(scale);
+                page.web.set_zoom_level(page.zoom());
                 page.size.set((0, 0));
                 page.geometry_dirty.set(true);
             }
@@ -1487,6 +1610,41 @@ impl LinuxDomHost {
         );
         ticket
     }
+    /// Test probe: an async function body run in the page's realm (the
+    /// realm's own CSP applies to what it loads), its result as a string.
+    #[doc(hidden)]
+    pub fn probe_page_script(&self, body: &str) -> CaptureTicket<String> {
+        let (sender, ticket) = crate::capture::ticket();
+        self.shared.web.call_async_javascript_function(
+            body,
+            None,
+            None,
+            None,
+            None::<&gio::Cancellable>,
+            move |result| {
+                let _ = sender.try_send(
+                    result
+                        .map(|value| value.to_str().to_string())
+                        .map_err(|_| Error::InvalidRequest),
+                );
+            },
+        );
+        ticket
+    }
+    /// Test probe: this page's channel base (`pmcompat://host/<token>/`).
+    #[doc(hidden)]
+    pub fn probe_channel_base(&self) -> String {
+        self.shared.channel.borrow().base()
+    }
+    /// Test probe: end this page's web process as a crash would.
+    #[doc(hidden)]
+    pub fn probe_end_web_process(&self) {
+        self.shared.web.terminate_web_process();
+    }
+    /// Whether the page's web process ended; the app makes a new host.
+    pub fn process_ended(&self) -> bool {
+        self.shared.crashed.get()
+    }
     /// A real WebKit snapshot of this document.
     pub fn capture_png(&self, generation: Generation) -> Result<CaptureTicket<Vec<u8>>> {
         if generation != self.generation() {
@@ -1544,40 +1702,11 @@ impl LinuxDomHost {
         generation: Generation,
         crop: Option<Rect>,
     ) -> Result<CaptureTicket<Vec<u8>>> {
-        if !self.shared.ready.get() {
+        if !self.shared.ready.get() || self.shared.crashed.get() {
             return Err(Error::Backpressure);
         }
         let (sender, ticket) = crate::capture::ticket();
-        let shared = Rc::downgrade(&self.shared);
-        let scale = self.shared.scale.get();
-        self.shared.web.snapshot(
-            SnapshotRegion::Visible,
-            SnapshotOptions::TRANSPARENT_BACKGROUND,
-            None::<&gio::Cancellable>,
-            move |result| {
-                let result = match shared.upgrade() {
-                    Some(page)
-                        if !page.closed.get() && page.channel.borrow().generation == generation =>
-                    {
-                        result
-                            .map_err(|_| Error::Unsupported("WebKit snapshot failed"))
-                            .and_then(|surface| {
-                                LinuxPanelImage::from_surface(surface, scale)
-                                    .ok_or(Error::Unsupported("WebKit snapshot failed"))
-                            })
-                            .and_then(|image| match crop {
-                                Some(rect) => image
-                                    .crop(rect)
-                                    .ok_or(Error::Unsupported("WebKit snapshot failed")),
-                                None => Ok(image),
-                            })
-                            .and_then(|image| image.png())
-                    }
-                    _ => Err(Error::StaleGeneration),
-                };
-                let _ = sender.try_send(result);
-            },
-        );
+        capture_snapshot(Rc::downgrade(&self.shared), generation, crop, sender, 0);
         Ok(ticket)
     }
     /// Faces for the page's text layout, served by the `font` route.
@@ -1774,6 +1903,31 @@ impl LinuxDomHost {
             return;
         };
         renderers.warm.expire(Instant::now());
+        // A renderer whose web process went is made again from the document.
+        let crashed: Vec<String> = renderers
+            .views
+            .iter()
+            .filter(|(_, mirror)| mirror.page.shared.crashed.get())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in crashed {
+            renderers.views.remove(&id);
+            renderers.feedback.retired(&id);
+            for target in [&mut self.grab, &mut self.keyboard, &mut self.hover] {
+                if *target == Some(Target::Panel(id.clone())) {
+                    *target = None;
+                }
+            }
+        }
+        let warm_crashed: Vec<String> = renderers
+            .warm
+            .panes()
+            .filter(|(_, mirror)| mirror.page.shared.crashed.get())
+            .map(|(id, _)| id.to_owned())
+            .collect();
+        for id in warm_crashed {
+            renderers.warm.remove(&id);
+        }
         let mut seed = None;
         let fonts: Vec<_> = renderers.fonts.values().cloned().collect();
         let scale = self.shared.scale.get();
@@ -1800,7 +1954,7 @@ impl LinuxDomHost {
             page.panel_mode = true;
             page.data_store = self.data_store.clone();
             page.shared.scale.set(scale);
-            page.shared.web.set_zoom_level(scale);
+            page.shared.web.set_zoom_level(page.shared.zoom());
             if page
                 .create(PanelSpec {
                     id: 1,
@@ -2357,6 +2511,45 @@ impl LinuxDomHost {
         self.set_keyboard(None);
     }
 
+    /// Ends every press, hover and keyboard hold (window deactivated, page
+    /// gone): held keys are released in the page that took them.
+    pub fn release_input(&mut self) {
+        for (key, target) in std::mem::take(&mut self.pressed) {
+            if let Some((page, _)) = self.target_page(&target)
+                && page.shared.ready.get()
+            {
+                crate::linux_input::dispatch(
+                    page.shared.window.upcast_ref(),
+                    &page.shared.web,
+                    &PageInput::Key {
+                        down: false,
+                        key,
+                        text: None,
+                        modifiers: Default::default(),
+                    },
+                );
+            }
+        }
+        if let Some(old) = self.hover.take()
+            && let Some((page, _)) = self.target_page(&old)
+        {
+            crate::linux_input::leave(&page.shared.web);
+            page.shared.cursor.set(PageCursor::Arrow);
+        }
+        self.grab = None;
+        self.release_keyboard();
+    }
+
+    /// Whether `target`'s page can take input now.
+    fn live_target(&self, target: &Target) -> bool {
+        self.target_page(target).is_some_and(|(page, _)| {
+            page.shared.ready.get() && !page.shared.crashed.get() && !page.shared.closed.get()
+        }) && match target {
+            Target::Stage => !self.panel_mode,
+            Target::Panel(_) => true,
+        }
+    }
+
     /// Whether a page of this realm holds the keyboard (after a press in it).
     pub fn holds_keyboard(&self) -> bool {
         self.keyboard.is_some()
@@ -2369,18 +2562,54 @@ impl LinuxDomHost {
         if self.shared.closed.get() {
             return false;
         }
+        // Holds on a page that went (crashed, retired, closed) end here.
+        let stale: Vec<Target> = [&self.grab, &self.keyboard, &self.hover]
+            .into_iter()
+            .flatten()
+            .filter(|t| !self.live_target(t))
+            .cloned()
+            .collect();
+        for target in stale {
+            for held in [&mut self.grab, &mut self.keyboard, &mut self.hover] {
+                if held.as_ref() == Some(&target) {
+                    *held = None;
+                }
+            }
+        }
+        let gone: Vec<String> = self
+            .pressed
+            .iter()
+            .filter(|(_, target)| !self.live_target(target))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in gone {
+            self.pressed.remove(&key);
+        }
         let target = match input {
-            PageInput::Key { key, modifiers, .. } => {
+            PageInput::Key {
+                down: true,
+                key,
+                modifiers,
+                ..
+            } => {
                 if !crate::page_takes_key(key, *modifiers) {
                     return false;
                 }
                 self.keyboard.clone()
             }
+            // A release goes where its press went; one the page never saw
+            // stays with the app.
+            PageInput::Key {
+                down: false, key, ..
+            } => self.pressed.remove(key),
             _ => {
                 let (x, y) = input.position().unwrap_or_default();
                 self.grab.clone().or_else(|| self.target_at(x, y))
             }
         };
+        if let PageInput::Up { .. } = input {
+            self.grab = None;
+        }
         if let PageInput::Down { .. } = input {
             self.set_keyboard(target.clone());
         }
@@ -2400,12 +2629,16 @@ impl LinuxDomHost {
         let Some((page, [ox, oy])) = self.target_page(&target) else {
             return false;
         };
-        let local = input.offset(ox, oy, page.shared.scale.get());
+        let local = input.offset(ox, oy, page.shared.zoom());
         crate::linux_input::dispatch(page.shared.window.upcast_ref(), &page.shared.web, &local);
         page.shared.mark_paint();
         match input {
             PageInput::Down { .. } => self.grab = Some(target),
-            PageInput::Up { .. } => self.grab = None,
+            PageInput::Key {
+                down: true, key, ..
+            } => {
+                self.pressed.insert(key.clone(), target);
+            }
             _ => {}
         }
         true
@@ -2423,6 +2656,61 @@ impl LinuxDomHost {
             unsafe { window.destroy() };
         }
     }
+}
+
+/// One capture: a WebKit snapshot at the page's current size. A snapshot
+/// taken before the last resize reached the page is taken again (bounded).
+fn capture_snapshot(
+    page: Weak<Shared>,
+    generation: Generation,
+    crop: Option<Rect>,
+    sender: std::sync::mpsc::SyncSender<Result<Vec<u8>>>,
+    attempt: u32,
+) {
+    let Some(shared) = page.upgrade() else {
+        let _ = sender.try_send(Err(Error::StaleGeneration));
+        return;
+    };
+    let scale = shared.scale.get();
+    let expected = shared.frame_size();
+    shared.web.snapshot(
+        SnapshotRegion::Visible,
+        SnapshotOptions::TRANSPARENT_BACKGROUND,
+        None::<&gio::Cancellable>,
+        move |result| {
+            let live = page.upgrade().filter(|p| {
+                !p.closed.get() && !p.crashed.get() && p.channel.borrow().generation == generation
+            });
+            let Some(live) = live else {
+                let _ = sender.try_send(Err(Error::StaleGeneration));
+                return;
+            };
+            let failed = Error::Unsupported("WebKit snapshot failed");
+            let image = result
+                .ok()
+                .and_then(|surface| LinuxPanelImage::from_surface(surface, scale));
+            let current = live.frame_size();
+            let stale = image
+                .as_ref()
+                .is_none_or(|i| (i.width, i.height) != expected || current != expected);
+            if stale && attempt < CAPTURE_RETRIES {
+                glib::timeout_add_local_once(FRAME_INTERVAL, move || {
+                    capture_snapshot(page, generation, crop, sender, attempt + 1)
+                });
+                return;
+            }
+            let result = image
+                .ok_or(failed)
+                .and_then(|image| match crop {
+                    Some(rect) => image
+                        .crop(rect)
+                        .ok_or(Error::Unsupported("WebKit snapshot failed")),
+                    None => Ok(image),
+                })
+                .and_then(|image| image.png());
+            let _ = sender.try_send(result);
+        },
+    );
 }
 
 fn subtract(r: Rect, cut: Rect) -> Vec<Rect> {

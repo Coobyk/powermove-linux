@@ -77,7 +77,10 @@ executable (`std::env::current_exe()`):
 
 Extension panels and pages render with the system WebKitGTK 4.1
 (`libwebkit2gtk-4.1-0`, sandboxed with `bubblewrap` and `xdg-dbus-proxy`);
-`linux-deps.sh` installs the development packages.
+`linux-deps.sh` installs the development packages. Without a working
+`bwrap --unshare-all` the pages run unsandboxed; `PM_WEBKIT_SANDBOX=0|1`
+overrides the probe. The runtime contract (scale, channel, captures, input and
+web process ends) is in `compat-host.md` (Linux runtime interface).
 
 `linux-build.sh` builds both into the same `$CARGO_TARGET_DIR/<profile>/` as
 `powermove-native` (the `apps/native` and `engine` workspaces share the target
