@@ -1784,10 +1784,14 @@ impl MediaCache {
                         .map(|still| (still, Some(edge)))
                 });
                 #[cfg(not(target_os = "macos"))]
-                let thumbnail: Option<(pm_media::image::StillImage, Option<u32>)> = {
-                    let _ = preview;
-                    None
-                };
+                let thumbnail = preview.and_then(|edge| {
+                    match &whole {
+                        Some(whole) => pm_media::image::imageio::preview_of(whole, &self.pool, edge),
+                        None => pm_media::image::imageio::read_preview(path, &self.pool, edge),
+                    }
+                    .ok()
+                    .map(|still| (still, Some(edge)))
+                });
                 match (thumbnail, whole) {
                     (Some(decoded), _) => decoded,
                     (None, Some(whole)) => (whole, None),
@@ -3260,6 +3264,8 @@ mod stamp_frame_tests {
         std::fs::write(&path, b"one").unwrap();
         let before = stamp(&path).unwrap();
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        // The status-change time has the file system's resolution.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(&path, b"two").unwrap();
         std::fs::File::options()
             .write(true)

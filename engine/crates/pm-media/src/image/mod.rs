@@ -29,15 +29,41 @@ pub mod imageio {
     use pm_protocol::color::{AlphaMode, Transfer};
     use std::path::Path;
 
+    /// The oriented size and bytes per sample of the RGBA frame the image
+    /// crate's reader ([`raster::read`]) gives, read from the header.
+    fn header(path: &Path) -> Result<((u32, u32), usize)> {
+        use image::ImageDecoder;
+        let err = |e: image::ImageError| {
+            MediaError::Image(format!("cannot read the header of {}: {e}", path.display()))
+        };
+        let reader = image::ImageReader::open(path)?.with_guessed_format()?;
+        let webp = reader.format() == Some(image::ImageFormat::WebP);
+        let mut decoder = reader.into_decoder().map_err(err)?;
+        let (w, h) = decoder.dimensions();
+        let turned = !webp
+            && decoder.orientation().is_ok_and(|o| {
+                matches!(
+                    o,
+                    image::metadata::Orientation::Rotate90
+                        | image::metadata::Orientation::Rotate270
+                        | image::metadata::Orientation::Rotate90FlipH
+                        | image::metadata::Orientation::Rotate270FlipH
+                )
+            });
+        let color = decoder.color_type();
+        let sample = usize::from(color.bytes_per_pixel() / color.channel_count().max(1));
+        Ok((if turned { (h, w) } else { (w, h) }, sample))
+    }
+
     pub fn pixel_size(path: &Path) -> Result<(u32, u32)> {
-        image::image_dimensions(path).map_err(|e| {
-            MediaError::Image(format!("cannot read dimensions of {}: {e}", path.display()))
-        })
+        header(path).map(|(size, _)| size)
     }
 
     pub fn decoded_bytes_estimate(path: &Path) -> Result<usize> {
-        let (w, h) = pixel_size(path)?;
-        Ok((w as usize).saturating_mul(h as usize).saturating_mul(4))
+        let ((w, h), sample) = header(path)?;
+        Ok((w as usize)
+            .saturating_mul(h as usize)
+            .saturating_mul(4 * sample))
     }
 
     pub fn preview_bytes_estimate(path: &Path, edge: u32) -> Result<usize> {
@@ -79,8 +105,90 @@ pub mod imageio {
         raster::read(path, pool, format).or_else(|_| ffmpeg_still(path, pool))
     }
 
-    pub fn read_preview(path: &Path, pool: &FramePool, _max_edge: u32) -> Result<StillImage> {
-        super::read(path, pool)
+    pub fn read_preview(path: &Path, pool: &FramePool, max_edge: u32) -> Result<StillImage> {
+        preview_of(&super::read(path, pool)?, pool, max_edge)
+    }
+
+    /// A packed RGBA still scaled down (box filter) so its longest edge is
+    /// at most `max_edge`, at the depth it was decoded at; the stand-in for
+    /// ImageIO's thumbnails. Planar stills are refused.
+    pub fn preview_of(still: &StillImage, pool: &FramePool, max_edge: u32) -> Result<StillImage> {
+        use crate::frame::{Layout, PlaneFormat};
+        let format = &still.frame.format;
+        if format.layout != Layout::Rgba || !still.oriented {
+            return Err(MediaError::Image("preview of a planar still".into()));
+        }
+        let (w, h) = (format.width, format.height);
+        let edge = (max_edge.max(1) as usize).min(w.max(h).max(1));
+        let (pw, ph) = if w >= h {
+            (edge, (h * edge).div_ceil(w.max(1)).max(1))
+        } else {
+            ((w * edge).div_ceil(h.max(1)).max(1), edge)
+        };
+        let unit = rgba_unit(&still.frame)?;
+        let straight = !format.rgba_premultiplied
+            && !matches!(
+                still.color.alpha,
+                AlphaMode::Opaque | AlphaMode::Premultiplied
+            );
+        let mut out = vec![0f32; pw * ph * 4];
+        for py in 0..ph {
+            let (y0, y1) = (py * h / ph, ((py + 1) * h / ph).max(py * h / ph + 1));
+            for px in 0..pw {
+                let (x0, x1) = (px * w / pw, ((px + 1) * w / pw).max(px * w / pw + 1));
+                let mut sum = [0f64; 4];
+                for y in y0..y1.min(h) {
+                    for x in x0..x1.min(w) {
+                        let p = &unit[(y * w + x) * 4..][..4];
+                        let a = f64::from(p[3]);
+                        let k = if straight { a } else { 1.0 };
+                        for c in 0..3 {
+                            sum[c] += f64::from(p[c]) * k;
+                        }
+                        sum[3] += a;
+                    }
+                }
+                let n = ((y1.min(h) - y0) * (x1.min(w) - x0)).max(1) as f64;
+                let o = &mut out[(py * pw + px) * 4..][..4];
+                let d = if straight { sum[3] } else { n };
+                for c in 0..3 {
+                    o[c] = if d > 0.0 { (sum[c] / d) as f32 } else { 0.0 };
+                }
+                o[3] = (sum[3] / n) as f32;
+            }
+        }
+        let premultiplied = format.rgba_premultiplied;
+        let label = "preview".to_string();
+        let frame = match format.planes[0].format {
+            PlaneFormat::Rgba8 => {
+                let v: Vec<u8> = out
+                    .iter()
+                    .map(|&c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)
+                    .collect();
+                pool_rgba(pool, pw, ph, Rgba::U8(&v), premultiplied, 8, label)?
+            }
+            PlaneFormat::Rgba16 => {
+                let bits = format.bits.clamp(1, 16);
+                let max = ((1u32 << bits) - 1) as f32;
+                let v: Vec<u16> = out
+                    .iter()
+                    .map(|&c| (c.clamp(0.0, 1.0) * max).round() as u16)
+                    .collect();
+                pool_rgba(pool, pw, ph, Rgba::U16(&v), premultiplied, bits, label)?
+            }
+            PlaneFormat::Rgba16Float => {
+                let v: Vec<u16> = out
+                    .iter()
+                    .map(|&c| half::f16::from_f32(c).to_bits())
+                    .collect();
+                pool_rgba(pool, pw, ph, Rgba::F16(&v), premultiplied, 16, label)?
+            }
+            _ => pool_rgba(pool, pw, ph, Rgba::F32(&out), premultiplied, 32, label)?,
+        };
+        Ok(StillImage {
+            frame,
+            ..still.clone()
+        })
     }
 
     pub fn convert_to_linear_srgb(
