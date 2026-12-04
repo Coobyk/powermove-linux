@@ -27,7 +27,11 @@ pub mod agent;
 fn feel_now() -> f64 {
     feel_now()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn feel_now() -> f64 {
+    gpui_linux::feel::now()
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn feel_now() -> f64 {
     0.
 }
@@ -35,7 +39,11 @@ fn feel_now() -> f64 {
 fn feel_note_now(kind: &str) {
     gpui_macos::feel::note_now(kind);
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn feel_note_now(kind: &'static str) {
+    gpui_linux::feel::note_now(kind);
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn feel_note_now(_kind: &str) {}
 
 #[derive(Clone, Default)]

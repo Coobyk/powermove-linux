@@ -5790,6 +5790,8 @@ impl Controller {
                 if self.session.is_some() {
                     #[cfg(target_os = "macos")]
                     gpui_macos::feel::note_now("tab.close");
+                    #[cfg(target_os = "linux")]
+                    gpui_linux::feel::note_now("tab.close");
                     self.request_close(crate::lifecycle::Intent::Project, cx);
                 }
             }
@@ -5807,17 +5809,23 @@ impl Controller {
                 CloseTab::Project => {
                     #[cfg(target_os = "macos")]
                     gpui_macos::feel::note_now("tab.close");
+                    #[cfg(target_os = "linux")]
+                    gpui_linux::feel::note_now("tab.close");
                     self.request_close(crate::lifecycle::Intent::Project, cx)
                 }
                 CloseTab::Window => {
                     #[cfg(target_os = "macos")]
                     gpui_macos::feel::note_now("tab.close");
+                    #[cfg(target_os = "linux")]
+                    gpui_linux::feel::note_now("tab.close");
                     self.request_close(crate::lifecycle::Intent::Window, cx)
                 }
             },
             "closeWindow" => {
                 #[cfg(target_os = "macos")]
                     gpui_macos::feel::note_now("tab.close");
+                #[cfg(target_os = "linux")]
+                gpui_linux::feel::note_now("tab.close");
                 self.request_close(crate::lifecycle::Intent::Window, cx)
             }
             // The project name's menu.
