@@ -333,6 +333,8 @@ glibc_min="$(for f in "$STAGE"/usr/bin/* "$STAGE"/usr/lib/*; do
   echo "commit=$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
   echo "glibc_min=${glibc_min:-unknown}"
   echo "ffmpeg=$( [ "$WITH_FFMPEG" = 1 ] && echo bundled || echo system )"
+  # Extension pages: the system's WebKitGTK when the app links it.
+  echo "webview=$(readelf -d "$STAGE/usr/bin/powermove-native" 2>/dev/null | grep -o 'libwebkit2gtk-[0-9.]*\.so\.[0-9]*' | head -n1 | grep . || echo none)"
   echo "signed=no"
 } > "$STAGE/usr/share/powermove/build-info"
 

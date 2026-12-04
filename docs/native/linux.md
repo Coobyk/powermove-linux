@@ -57,6 +57,7 @@ without `--features macos-sandbox`: V8 comes from the upstream prebuilt archive
 - GPUI windowing and text: `libx11-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libfreetype-dev libzstd-dev libssl-dev`
 - GPU: `libvulkan-dev mesa-vulkan-drivers vulkan-tools`
 - audio: `libasound2-dev`
+- extension pages: `libwebkit2gtk-4.1-dev bubblewrap xdg-dbus-proxy`
 - bundling: `patchelf`
 - run time: `ffmpeg` (software H.264/HEVC export), `tesseract-ocr tesseract-ocr-eng`
   (text detection in frames runs the `tesseract` command; without it nothing is found)
@@ -187,6 +188,14 @@ The host supplies (Ubuntu package names):
 - linked libraries (the packaging audit prints the exact list): `libxcb1`,
   `libxcb-xkb1`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libasound2`,
   `libfontconfig1`, `libfreetype6`, `libstdc++6`, `zlib1g`
+- `libwebkit2gtk-4.1-0` (with GTK 3) when the app is built with WebKitGTK
+  extension panels (`webview=` in `build-info`). It is required to start and is
+  never bundled: WebKitGTK starts its page processes by absolute path, so a
+  copy inside a bundle or AppImage cannot work. Ubuntu 22.04 and later and
+  Debian 12 and later ship it.
+- `bubblewrap` and `xdg-dbus-proxy`, with unprivileged user namespaces
+  allowed, for WebKit's page sandbox. Without them (or with
+  `PM_WEBKIT_SANDBOX=0`) extension pages run unsandboxed
 - `libwayland-client0` on Wayland (loaded at run time)
 - `libva2`, `libva-drm2`, `libdrm2` when the FFmpeg build had VAAPI enabled
 - file dialogs: `zenity` or `kdialog`

@@ -80,6 +80,7 @@ class LinuxBundle(unittest.TestCase):
         self.assertIn("version=9.8.7\n", info)
         self.assertIn("channel=local\n", info)
         self.assertIn("signed=no\n", info)
+        self.assertIn("webview=none\n", info)
         self.assertEqual(audit.runpaths(a / "usr/bin/pm-store-helper"), ["$ORIGIN/../lib"])
 
     def test_apprun_passes_arguments_and_leaves_the_library_path_alone(self):
@@ -115,10 +116,12 @@ class LinuxBundle(unittest.TestCase):
         subprocess.run(["patchelf", "--set-rpath", "/home/builder/lib", a / "usr/bin/pm-glsl-compiler"], check=True)
         (a / f"{APP_ID}.desktop").write_text("[Desktop Entry]\nType=Application\nName=P\nExec=other %f\nIcon=x\n")
         (a / "usr/Resources/Credits.rtf").unlink()
+        (a / "usr/lib").mkdir(exist_ok=True)
+        (a / "usr/lib/libwebkit2gtk-4.1.so.0").write_bytes(b"")
         text = "\n".join(self.problems(a))
         for expected in ("usr/bin/pm-store-helper", "runpath /home/builder/lib points outside",
                          "Exec=other is not in usr/bin", f"Icon must be {APP_ID}",
-                         "MimeType must include", "Credits.rtf", "root desktop entry differs"):
+                         "MimeType must include", "libwebkit2gtk-4.1.so.0 must come from the system", "Credits.rtf", "root desktop entry differs"):
             self.assertIn(expected, text)
 
     def test_archive_and_checksums(self):
