@@ -6,7 +6,15 @@ import { expect, test } from "bun:test";
 test("tsc --noEmit finds no errors", () => {
   const root = `${import.meta.dir}/..`;
   const run = Bun.spawnSync(
-    [`${root}/node_modules/.bin/tsc`, "--noEmit", "-p", root],
+    // Under Bun itself: the `.bin/tsc` shim's `#!/usr/bin/env node` needs a
+    // Node install the rest of this suite does not.
+    [
+      process.execPath,
+      `${root}/node_modules/typescript/bin/tsc`,
+      "--noEmit",
+      "-p",
+      root,
+    ],
     {
       stdout: "pipe",
       stderr: "pipe",

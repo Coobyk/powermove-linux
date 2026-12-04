@@ -487,7 +487,7 @@ test("an extension's row turns it on or off with its own switch, without opening
   f.model.dispose();
 });
 test("AX contract has labelled groups, native sidebar, search/list first focus and no secrets", async () => {
-  const f = fixture();
+  const f = fixture({ extensions: [{ ...extension(0), type: "Effects" }] });
   f.model.show();
   const { root, commits } = recorder();
   await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
@@ -499,7 +499,15 @@ test("AX contract has labelled groups, native sidebar, search/list first focus a
   // The sections and the search field are AppKit's, beside the page.
   expect(nodes.some((n) => n.props.label === "Settings sections")).toBe(false);
   expect(find(root, "General").props.role).toBe("group");
-  expect(row.focusOrder.length).toBeGreaterThan(0);
+  // General's controls are AppKit's since the workspace import left it, so
+  // the page's own focus order is read where it has controls: Extensions.
+  expect(row.focusOrder).toEqual([]);
+  f.model.select("extensions");
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  const extensions = replay(commits);
+  expect(extensions.nodes[extensions.focusOrder[0]].props.label).toBe(
+    "Search extensions",
+  );
   expect(
     nodes
       .filter((n) => n.props["data-pm-component"] === "text-field")
@@ -605,7 +613,7 @@ test("panel browser bundle mounts without Node, Chromium or DOM globals", async 
 });
 
 test("actual AccessKit projection contains every node, group labels, selection and ordered focus", async () => {
-  const f = fixture();
+  const f = fixture({ extensions: [{ ...extension(0), type: "Effects" }] });
   f.model.show();
   const { root, commits } = recorder();
   await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
@@ -618,7 +626,15 @@ test("actual AccessKit projection contains every node, group labels, selection a
   expect(
     ax.find((n) => n.label === "Appearance" && n.role === "Group"),
   ).toBeDefined();
-  expect(focusOrder.length).toBeGreaterThan(0);
+  expect(focusOrder).toEqual([]);
+  f.model.select("extensions");
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  const extensions = accessibility(commits);
+  expect(extensions.ax).toHaveLength(root.inspect().nodes.length);
+  expect(extensions.focusOrder.length).toBeGreaterThan(1);
+  expect(new Set(extensions.focusOrder).size).toBe(
+    extensions.focusOrder.length,
+  );
   root.dispose();
   f.model.dispose();
 });

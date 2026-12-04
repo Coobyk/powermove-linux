@@ -1,5 +1,3 @@
-#![cfg(target_os = "macos")]
-
 //! Keymap and menu commands: real chords through the shipped resolver, into the
 //! same route the session runs, into the real kernel. Undo reverts each edit.
 use super::*;
