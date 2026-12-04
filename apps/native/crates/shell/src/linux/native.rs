@@ -646,6 +646,12 @@ pub struct Host {
     pub native_pending: Option<Rc<dyn Fn() -> bool>>,
     pub native_present: Option<Rc<dyn Fn(f64, f64) -> bool>>,
     pub native_accessibility: Vec<NativeView>,
+    /// The extension pages' pixels (WebKitGTK frames) the editor draws in
+    /// their panel bodies and stage, and where their input goes.
+    pub native_layers: Option<Rc<dyn Fn() -> Vec<pm_compat_host::PageLayer>>>,
+    pub native_input: Option<Rc<dyn Fn(&pm_compat_host::PageInput) -> bool>>,
+    native_images: RefCell<HashMap<u64, std::sync::Arc<gpui::RenderImage>>>,
+    native_grab: Cell<bool>,
     pub restored_project: Option<(String, bool)>,
     pub restored_front: bool,
     pub restored_pages: Vec<String>,
@@ -727,6 +733,10 @@ impl Host {
             native_pending: None,
             native_present: None,
             native_accessibility: vec![],
+            native_layers: None,
+            native_input: None,
+            native_images: Default::default(),
+            native_grab: Cell::new(false),
             restored_project: None,
             restored_front: false,
             restored_pages: vec![],
@@ -1656,4 +1666,259 @@ pub fn viewer_window(
             [left, top, width, height]
         }),
     )
+}
+
+fn page_modifiers(m: &gpui::Modifiers) -> pm_compat_host::Modifiers {
+    pm_compat_host::Modifiers {
+        shift: m.shift,
+        control: m.control,
+        alt: m.alt,
+        platform: m.platform,
+    }
+}
+fn page_button(button: gpui::MouseButton) -> u32 {
+    match button {
+        gpui::MouseButton::Middle => 2,
+        gpui::MouseButton::Right => 3,
+        _ => 1,
+    }
+}
+fn page_rect(r: &pm_compat_host::Rect) -> gpui::Bounds<gpui::Pixels> {
+    gpui::Bounds::new(
+        gpui::point(gpui::px(r.x as f32), gpui::px(r.y as f32)),
+        gpui::size(gpui::px(r.w as f32), gpui::px(r.h as f32)),
+    )
+}
+
+impl Host {
+    /// Hitboxes over the extension pages' clips, so a page only takes the
+    /// pointer where no GPUI view above it does. Call in prepaint.
+    pub fn native_page_hitboxes(
+        host: &Rc<RefCell<Self>>,
+        window: &mut Window,
+    ) -> Vec<(gpui::Hitbox, pm_compat_host::PageCursor)> {
+        let layers = host.borrow().native_layers.clone();
+        let Some(layers) = layers else {
+            return vec![];
+        };
+        layers()
+            .iter()
+            .flat_map(|layer| layer.clips.iter().map(move |clip| (*clip, layer.cursor)))
+            .map(|(clip, cursor)| {
+                (
+                    window.insert_hitbox(page_rect(&clip), gpui::HitboxBehavior::Normal),
+                    cursor,
+                )
+            })
+            .collect()
+    }
+
+    /// Presents the extension pages for this frame's panel geometry, paints
+    /// their latest WebKit frames into their clips over the panels' ground,
+    /// and routes pointer input over them to the pages. Call in paint.
+    pub(crate) fn paint_native_pages(
+        host: &Rc<RefCell<Self>>,
+        window: &mut Window,
+        panels: &NativePanelGeometry,
+        viewport: (f32, f32),
+        hitboxes: Vec<(gpui::Hitbox, pm_compat_host::PageCursor)>,
+    ) {
+        use gpui::*;
+        host.borrow().stage_native_panels(panels);
+        host.borrow_mut().sync_native_panels();
+        let present = host.borrow().native_present.clone();
+        if let Some(present) = present {
+            present(viewport.0 as f64, viewport.1 as f64);
+        }
+        let layers = host
+            .borrow()
+            .native_layers
+            .clone()
+            .map(|f| f())
+            .unwrap_or_default();
+        let mut images = std::mem::take(&mut *host.borrow().native_images.borrow_mut());
+        let mut kept = HashMap::new();
+        for layer in &layers {
+            let serial = layer.image.serial;
+            let image = images.remove(&serial).or_else(|| {
+                let buffer = image::RgbaImage::from_raw(
+                    layer.image.width,
+                    layer.image.height,
+                    layer.image.bgra.to_vec(),
+                )?;
+                Some(std::sync::Arc::new(RenderImage::new([image::Frame::new(
+                    buffer,
+                )])))
+            });
+            let Some(image) = image else { continue };
+            let bounds = page_rect(&pm_compat_host::Rect::new(
+                layer.origin[0],
+                layer.origin[1],
+                layer.size[0],
+                layer.size[1],
+            ));
+            for clip in &layer.clips {
+                let clip_bounds = page_rect(clip);
+                let bottom = clip.y + clip.h >= layer.origin[1] + layer.size[1] - 0.5;
+                let r = px(if bottom { layer.radius as f32 } else { 0. });
+                let corners = Corners {
+                    top_left: px(0.),
+                    top_right: px(0.),
+                    bottom_left: r,
+                    bottom_right: r,
+                };
+                if let Some([red, green, blue, alpha]) = layer.fill {
+                    window.paint_quad(
+                        PaintQuad::new(clip_bounds)
+                            .corner_radii(corners)
+                            .background(gpui::Rgba::new(
+                                red as f32,
+                                green as f32,
+                                blue as f32,
+                                alpha as f32,
+                            )),
+                    );
+                }
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: clip_bounds,
+                        ..Default::default()
+                    }),
+                    |window| {
+                        let _ = window.paint_image(
+                            bounds,
+                            bounds,
+                            corners,
+                            0.,
+                            image.clone(),
+                            0,
+                            false,
+                        );
+                    },
+                );
+            }
+            kept.insert(serial, image);
+        }
+        for (_, old) in images {
+            let _ = window.drop_image(old);
+        }
+        *host.borrow().native_images.borrow_mut() = kept;
+        for (hitbox, cursor) in &hitboxes {
+            let style = match cursor {
+                pm_compat_host::PageCursor::Pointer => CursorStyle::PointingHand,
+                pm_compat_host::PageCursor::Text => CursorStyle::IBeam,
+                pm_compat_host::PageCursor::Arrow => CursorStyle::Arrow,
+            };
+            window.set_cursor_style(style, hitbox);
+        }
+        let Some(input) = host.borrow().native_input.clone() else {
+            return;
+        };
+        let hitboxes: Rc<Vec<Hitbox>> = Rc::new(hitboxes.into_iter().map(|(h, _)| h).collect());
+        let over =
+            |hitboxes: &[Hitbox], window: &Window| hitboxes.iter().any(|h| h.is_hovered(window));
+        let grab = Rc::downgrade(host);
+        let (send, boxes) = (input.clone(), hitboxes.clone());
+        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let inside = over(&boxes, window);
+            let page = pm_compat_host::PageInput::Down {
+                x: f32::from(e.position.x) as f64,
+                y: f32::from(e.position.y) as f64,
+                button: page_button(e.button),
+                clicks: e.click_count as u32,
+                modifiers: page_modifiers(&e.modifiers),
+            };
+            // Outside every page this only releases a page's keyboard.
+            if send(&page) && inside {
+                if let Some(host) = grab.upgrade() {
+                    host.borrow().native_grab.set(true);
+                }
+                cx.stop_propagation();
+            }
+        });
+        let grab = Rc::downgrade(host);
+        let send = input.clone();
+        window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+            let Some(host) = grab.upgrade() else { return };
+            if phase != DispatchPhase::Capture || !host.borrow().native_grab.replace(false) {
+                return;
+            }
+            send(&pm_compat_host::PageInput::Up {
+                x: f32::from(e.position.x) as f64,
+                y: f32::from(e.position.y) as f64,
+                button: page_button(e.button),
+                modifiers: page_modifiers(&e.modifiers),
+            });
+            cx.stop_propagation();
+        });
+        let grab = Rc::downgrade(host);
+        let (send, boxes) = (input.clone(), hitboxes.clone());
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let held = grab.upgrade().is_some_and(|h| h.borrow().native_grab.get());
+            let buttons = match e.pressed_button {
+                Some(MouseButton::Left) => 1,
+                Some(MouseButton::Middle) => 2,
+                Some(MouseButton::Right) => 4,
+                _ => 0,
+            };
+            let (x, y) = (
+                f32::from(e.position.x) as f64,
+                f32::from(e.position.y) as f64,
+            );
+            let inside = over(&boxes, window);
+            // Off the pages a move still tells the page under it the pointer left.
+            let (x, y) = if inside || held { (x, y) } else { (-1e6, -1e6) };
+            send(&pm_compat_host::PageInput::Move {
+                x,
+                y,
+                buttons,
+                modifiers: page_modifiers(&e.modifiers),
+            });
+            if held {
+                cx.stop_propagation();
+            }
+        });
+        let (send, boxes) = (input, hitboxes);
+        window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture || !over(&boxes, window) {
+                return;
+            }
+            let (dx, dy) = match e.delta {
+                ScrollDelta::Pixels(p) => {
+                    (-f32::from(p.x) as f64 / 40., -f32::from(p.y) as f64 / 40.)
+                }
+                ScrollDelta::Lines(l) => (-l.x as f64, -l.y as f64),
+            };
+            let page = pm_compat_host::PageInput::Scroll {
+                x: f32::from(e.position.x) as f64,
+                y: f32::from(e.position.y) as f64,
+                dx,
+                dy,
+                modifiers: page_modifiers(&e.modifiers),
+            };
+            if send(&page) {
+                cx.stop_propagation();
+            }
+        });
+    }
+
+    /// A key for the extension page holding the keyboard; `true` when the
+    /// page took it (the editor's own bindings then do not see it).
+    pub fn forward_native_key(&self, down: bool, keystroke: &gpui::Keystroke) -> bool {
+        let Some(input) = &self.native_input else {
+            return false;
+        };
+        input(&pm_compat_host::PageInput::Key {
+            down,
+            key: keystroke.key.clone(),
+            text: keystroke.key_char.clone(),
+            modifiers: page_modifiers(&keystroke.modifiers),
+        })
+    }
 }

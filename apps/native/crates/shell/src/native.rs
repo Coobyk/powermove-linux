@@ -7899,6 +7899,10 @@ impl Host {
         self.recording = on;
     }
     /// The view native surfaces install beside the viewer, below GPUI.
+    /// Extension pages are AppKit views on macOS and take their own keys.
+    pub fn forward_native_key(&self, _down: bool, _keystroke: &gpui::Keystroke) -> bool {
+        false
+    }
     pub fn native_container(&self) -> Retained<NSView> {
         self.content.clone()
     }

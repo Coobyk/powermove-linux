@@ -1,11 +1,28 @@
 # Compat WebKit host
 
-`apps/native/crates/compat-host` supplies the Mac-only `pm-compat-host` library.
+`apps/native/crates/compat-host` supplies the `pm-compat-host` library (WKWebView on macOS, WebKitGTK on Linux).
 It renders DOM panels for the V8-owned v1–3 realm. Extension logic, synchronous
 service objects, recorder canvases and authoritative project state belong to the
 V8/kernel/engine lanes. This follows orchestrator decision 5 in
 p0-decisions.md, superseding the older WebKit-owned realm.
 No spike, shell or vendor source is changed by this crate.
+
+## Linux (WebKitGTK)
+
+`src/linux.rs` hosts the same page, bridge and Store policy on WebKitGTK 4.1
+(GTK 3). Each page and panel renderer is a `WebView` in a `gtk::OffscreenWindow`;
+`pmcompat://` is served by a URI scheme handler on an ephemeral `WebContext`, and
+WebKit's bubblewrap sandbox is on when `bwrap`/`xdg-dbus-proxy` exist
+(`PM_WEBKIT_SANDBOX=0|1` overrides). Store pages must report an opaque origin.
+Frames are `WebView::snapshot`s (straight-alpha BGRA, `LinuxPanelImage`);
+`LinuxDomHost::layers()` gives the shell each frame with its clips and ground,
+and the shell paints them in GPUI and forwards pointer/keys as `PageInput`
+(`linux_input.rs` synthesizes the GDK events). Captures (`capture_png`,
+`capture_rect_png`, `capture_panel_png`, `inspect_capture`, `read_contribution`)
+read the live WebKit pixels and DOM. The app calls `pm_compat_host::pump()`
+every few milliseconds to run GLib/WebKit work. `tests/linux_webkit.rs` proves
+pixels, captures, clicks, typing and Store origin under Xvfb
+(`PM_COMPAT_PAGE_JS=<built page.js> xvfb-run -a cargo test -p pm-compat-host --test linux_webkit`).
 
 ## Placement decision and rule
 
