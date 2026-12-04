@@ -27,6 +27,9 @@ packages=(
   # dev bundle: point powermove-native's runpath at the bundled FFmpeg;
   # ffmpeg/ffprobe are a system fallback for software-encoded exports
   patchelf ffmpeg
+  # run time: text in frames is read by the `tesseract` command (English data);
+  # without it text detection finds nothing
+  tesseract-ocr tesseract-ocr-eng
 )
 
 # NVIDIA's NVENC runtime is separate from the compute driver on Ubuntu and

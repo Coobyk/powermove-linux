@@ -1,30 +1,43 @@
 #!/usr/bin/env bash
-# Assemble a relocatable Powermove Linux bundle: an AppDir-style directory
-# packed as a .tar.gz. It carries powermove-native with its helpers
-# (pm-store-helper, pm-glsl-compiler), pm-cli, Powermove's FFmpeg (ffmpeg,
-# ffprobe and its shared libraries), any other shared libraries they need
-# (with $ORIGIN rpaths so the tree can live anywhere), the bundle resources,
-# the .desktop entry, AppStream metainfo and icons.
+# Assemble a relocatable Powermove Linux bundle: an AppDir, packed as a
+# .tar.gz and optionally as an AppImage. It carries powermove-native with its
+# helpers (pm-store-helper, pm-glsl-compiler), pm-cli, Powermove's FFmpeg
+# (ffmpeg, ffprobe and its shared libraries), any other shared libraries they
+# need (with $ORIGIN runpaths so the tree can live anywhere), the bundle
+# resources, the .desktop entry, the .pmv project type, AppStream metainfo and
+# the app and document icons. Nothing here signs, uploads, tags or publishes.
 #
 # Usage:
 #   package-linux.sh --native /path/to/powermove-native [--cli /path/to/pm-cli]
 #                    [--helpers DIR] [--ffmpeg DIR | --no-ffmpeg]
 #                    [--lib /path/to/libfoo.so | /dir/with/libs]...
+#                    [--claude-runtime FILE] [--codex-vendor DIR]
 #                    [--version X.Y.Z] [--arch x86_64|aarch64]
 #                    [--icon icon.png]... [--out DIR | --dir APPDIR] [--dev]
+#                    [--appimage] [--strip] [--smoke] [--no-audit]
 #
 # Helpers are taken from --helpers (default: next to --native) and are required.
 # --ffmpeg defaults to $PM_FFMPEG_DIR, then ~/.cache/powermove-engine/ffmpeg/out.
-# --dir writes the unpacked AppDir instead of a .tar.gz; --dev marks it a
+# --dir writes the unpacked AppDir instead of archives; --dev marks it a
 # development build that runs only with --profile (apps/native/scripts/bundle-dev.sh).
+# --appimage also writes Powermove-<version>-<arch>.AppImage with appimagetool
+# ($APPIMAGETOOL, else PATH). --strip strips the Rust executables and keeps
+# their symbols in <bundle>-symbols/. --smoke runs `AppRun --smoke` from the
+# staged tree with no LD_LIBRARY_PATH. Every bundle is audited
+# (apps/native/scripts/audit-linux-bundle.py) unless --no-audit.
 # Shared libraries sitting next to --native/--cli are bundled automatically.
+# Archives get a SHA256SUMS beside them. They are unsigned local builds.
 #
 # Layout (mirrors Powermove.app/Contents/{MacOS,Resources} for the app's
 # exe-relative lookups):
+#   AppRun, com.trypowermove.Powermove.{desktop,png}, .DirIcon
 #   usr/bin/      powermove-native, pm-store-helper, pm-glsl-compiler, ffmpeg, ffprobe
 #   usr/lib/      FFmpeg (libav*, libsw*) and other bundled shared libraries
-#   usr/Resources/  notification sound, Credits.rtf, licences, transcribe/ (optional)
-#   usr/share/licenses/ffmpeg/   FFmpeg NOTICE.txt, manifest.json, component licences
+#   usr/Resources/  notification sound, Credits.rtf, licences, transcribe/,
+#                   claude/, codex/ (optional)
+#   usr/libexec/powermove/  desktop-integration, doctor (AppRun --pm-*)
+#   usr/share/    applications, metainfo, mime/packages, icons/hicolor,
+#                 licenses/ffmpeg, powermove/build-info
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -42,10 +55,17 @@ FFMPEG_DIR="${PM_FFMPEG_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/powermove-engine/ff
 WITH_FFMPEG=1
 APPDIR_OUT=""
 DEV=0
+APPIMAGE_OUT=0
+STRIP=0
+SMOKE=0
+AUDIT=1
+CLAUDE_RUNTIME=""
+CODEX_VENDOR=""
+APP_ID=com.trypowermove.Powermove
 ICONS=()
 LIBS=()
 
-usage() { sed -n '2,29p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit "${1:-0}"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -62,6 +82,12 @@ while [ $# -gt 0 ]; do
     --ffmpeg) FFMPEG_DIR="$2"; shift 2 ;;
     --no-ffmpeg) WITH_FFMPEG=0; shift ;;
     --no-rpath) SET_RPATH=0; shift ;;
+    --appimage) APPIMAGE_OUT=1; shift ;;
+    --strip) STRIP=1; shift ;;
+    --smoke) SMOKE=1; shift ;;
+    --no-audit) AUDIT=0; shift ;;
+    --claude-runtime) CLAUDE_RUNTIME="$2"; shift 2 ;;
+    --codex-vendor) CODEX_VENDOR="$2"; shift 2 ;;
     -h|--help) usage 0 ;;
     *) echo "unknown argument: $1" >&2; usage 1 ;;
   esac
@@ -79,6 +105,15 @@ if [ -z "$VERSION" ]; then
     | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)"
 fi
 [ -n "$VERSION" ] || { echo "could not determine version; pass --version" >&2; exit 1; }
+if [ "$APPIMAGE_OUT" = 1 ]; then
+  [ -z "$APPDIR_OUT" ] || { echo "--appimage writes into --out; it cannot be combined with --dir" >&2; exit 1; }
+  [ "$DEV" = 0 ] || { echo "--appimage is for release bundles, not --dev" >&2; exit 1; }
+  APPIMAGETOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
+  [ -n "$APPIMAGETOOL" ] && [ -x "$APPIMAGETOOL" ] || {
+    echo "error: --appimage needs appimagetool: put it on PATH or set APPIMAGETOOL=/path/to/appimagetool" >&2
+    echo "  (https://github.com/AppImage/appimagetool/releases; see docs/native/linux.md)" >&2
+    exit 1; }
+fi
 
 BUNDLE="powermove-$VERSION-linux-$ARCH"
 WORK="$(mktemp -d)"
@@ -86,7 +121,8 @@ trap 'rm -rf "$WORK"' EXIT
 STAGE="$WORK/$BUNDLE"
 mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib" \
   "$STAGE/usr/share/applications" "$STAGE/usr/share/metainfo" \
-  "$STAGE/usr/share/icons/hicolor"
+  "$STAGE/usr/share/icons/hicolor" "$STAGE/usr/share/mime/packages" \
+  "$STAGE/usr/share/powermove" "$STAGE/usr/libexec/powermove"
 
 install -m 0755 "$NATIVE_BIN" "$STAGE/usr/bin/powermove-native"
 # The app starts these by path beside itself; without the shader compiler no
@@ -126,10 +162,15 @@ collect_libs() {
 # (license, linkage, checksums), then placed as usr/bin/ff{mpeg,probe}
 # (runpath $ORIGIN/../lib) and usr/lib/lib{av,sw}*.so.N (runpath $ORIGIN).
 # The app finds the executables beside itself and links the libraries.
+FFMPEG_FILES=()
 if [ "$WITH_FFMPEG" = 1 ]; then
   "$ROOT/engine/third_party/ffmpeg/package.sh" "$FFMPEG_DIR" "$WORK/ffmpeg" >&2
   install -m 0755 "$WORK/ffmpeg/bin/ffmpeg" "$WORK/ffmpeg/bin/ffprobe" "$STAGE/usr/bin/"
-  for lib in "$WORK/ffmpeg/lib"/*; do install -m 0755 "$lib" "$STAGE/usr/lib/"; done
+  FFMPEG_FILES+=("$STAGE/usr/bin/ffmpeg" "$STAGE/usr/bin/ffprobe")
+  for lib in "$WORK/ffmpeg/lib"/*; do
+    install -m 0755 "$lib" "$STAGE/usr/lib/"
+    FFMPEG_FILES+=("$STAGE/usr/lib/$(basename "$lib")")
+  done
   mkdir -p "$STAGE/usr/share/licenses/ffmpeg"
   cp -R "$WORK/ffmpeg/share/licenses/." "$STAGE/usr/share/licenses/ffmpeg/"
   cp "$WORK/ffmpeg/NOTICE.txt" "$WORK/ffmpeg/manifest.json" "$STAGE/usr/share/licenses/ffmpeg/"
@@ -151,6 +192,18 @@ if [ -n "${PM_TRANSCRIBE_RUNTIME:-}" ] && [ -f "$PM_TRANSCRIBE_RUNTIME/contract.
 else
   echo "note: PM_TRANSCRIBE_RUNTIME is unset; Generate Captions will say its runtime is missing." >&2
 fi
+# Agent runtimes download on first sign-in; a bundle may carry them instead, in
+# the layout provider discovery reads (Resources/<name>/bin/<name>), as
+# packaging/package.py does for Powermove.app.
+if [ -n "$CLAUDE_RUNTIME" ]; then
+  [ -x "$CLAUDE_RUNTIME" ] || { echo "error: --claude-runtime $CLAUDE_RUNTIME is not an executable" >&2; exit 1; }
+  mkdir -p "$STAGE/usr/Resources/claude/bin"
+  install -m 0755 "$CLAUDE_RUNTIME" "$STAGE/usr/Resources/claude/bin/claude"
+fi
+if [ -n "$CODEX_VENDOR" ]; then
+  [ -x "$CODEX_VENDOR/bin/codex" ] || { echo "error: --codex-vendor needs $CODEX_VENDOR/bin/codex" >&2; exit 1; }
+  cp -a "$CODEX_VENDOR" "$STAGE/usr/Resources/codex"
+fi
 # A development bundle runs only on a profile it is given (main.rs
 # `profile_refusal` reads <exe>/../Info.plist, as on macOS).
 if [ "$DEV" = 1 ]; then
@@ -170,42 +223,64 @@ while IFS= read -r lib; do
   install -m 0755 "$lib" "$STAGE/usr/lib/$base"
 done <<< "$(printf '%s\n' "$LIB_FILES" | sort -u)"
 
+is_elf() { [ "$(head -c 4 "$1" 2>/dev/null | od -An -c | tr -d ' ')" = '177ELF' ]; }
+is_ffmpeg_file() {
+  local f
+  for f in "${FFMPEG_FILES[@]:-}"; do [ "$f" = "$1" ] && return 0; done
+  return 1
+}
+
+# Strip the Rust executables, keeping their symbols outside the bundle (the
+# macOS release keeps a .dSYM the same way). Before patchelf: strip after it
+# can corrupt the rewritten headers.
+SYMBOLS=""
+if [ "$STRIP" = 1 ]; then
+  SYMBOLS="$WORK/$BUNDLE-symbols"
+  mkdir -p "$SYMBOLS"
+  for name in powermove-native pm-store-helper pm-glsl-compiler pm-cli; do
+    f="$STAGE/usr/bin/$name"
+    [ -f "$f" ] && is_elf "$f" || continue
+    objcopy --only-keep-debug "$f" "$SYMBOLS/$name.debug"
+    strip --strip-unneeded "$f"
+    objcopy --add-gnu-debuglink="$SYMBOLS/$name.debug" "$f"
+  done
+fi
+
 # Make the bundle relocatable: binaries find usr/lib via $ORIGIN, libraries
-# find each other the same way.
+# find each other the same way, and no build-machine path stays behind.
+# FFmpeg's files already carry these runpaths and stay byte-identical to the
+# checksums in usr/share/licenses/ffmpeg/manifest.json.
 if [ "$SET_RPATH" = 1 ]; then
   if command -v patchelf >/dev/null 2>&1; then
     for f in "$STAGE"/usr/bin/* "$STAGE"/usr/lib/*.so "$STAGE"/usr/lib/*.so.*; do
-      [ -e "$f" ] || continue
+      [ -f "$f" ] && is_elf "$f" || continue
+      is_ffmpeg_file "$f" && continue
       case "$f" in */usr/bin/*) rp='$ORIGIN/../lib' ;; *) rp='$ORIGIN' ;; esac
-      patchelf --set-rpath "$rp" "$f" 2>/dev/null \
-        || echo "warning: patchelf failed on $f" >&2
+      patchelf --set-rpath "$rp" "$f" \
+        || { echo "error: patchelf failed on $f" >&2; exit 1; }
     done
   else
-    echo "warning: patchelf not found; skipping rpath rewrite (install patchelf for a relocatable bundle)" >&2
+    echo "error: patchelf not found; install it (apps/native/scripts/linux-deps.sh) or pass --no-rpath for a bundle that needs LD_LIBRARY_PATH" >&2
+    exit 1
   fi
 fi
 
-# AppRun entry point for AppImage-style runners; the checked-in .desktop file
-# stays valid for a /usr install where powermove-native is on PATH.
-cat > "$STAGE/AppRun" <<'EOF'
-#!/bin/sh
-# Powermove AppDir entry point.
-APPDIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-export LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export PATH="$APPDIR/usr/bin:$PATH"
-exec "$APPDIR/usr/bin/powermove-native" "$@"
-EOF
-chmod 0755 "$STAGE/AppRun"
+install -m 0755 "$HERE/AppRun" "$STAGE/AppRun"
+install -m 0755 "$HERE/desktop-integration" "$HERE/doctor" "$STAGE/usr/libexec/powermove/"
+cp "$HERE/$APP_ID.desktop" "$STAGE/$APP_ID.desktop"
+cp "$HERE/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
+cp "$HERE/$APP_ID.metainfo.xml" "$STAGE/usr/share/metainfo/$APP_ID.metainfo.xml"
+cp "$HERE/$APP_ID.mime.xml" "$STAGE/usr/share/mime/packages/$APP_ID.xml"
 
-cp "$HERE/powermove.desktop" "$STAGE/powermove.desktop"
-cp "$HERE/powermove.desktop" "$STAGE/usr/share/applications/powermove.desktop"
-cp "$HERE/com.trypowermove.Powermove.metainfo.xml" \
-  "$STAGE/usr/share/metainfo/com.trypowermove.Powermove.metainfo.xml"
-
-# Icons: PNG files named <size>x<size> are placed under hicolor; anything
-# else defaults to the 1024 px brand mark slot.
+# Icons: the macOS bundle's own artwork. icon.icns becomes the app icon and
+# document.icns the .pmv project icon, at every size they hold. --icon adds
+# or replaces app icon sizes with square PNGs.
+HICOLOR="$STAGE/usr/share/icons/hicolor"
+python3 "$HERE/icns-extract.py" "$BUNDLE_RES/icon.icns" "$HICOLOR" apps "$APP_ID" >/dev/null
+python3 "$HERE/icns-extract.py" "$BUNDLE_RES/document.icns" "$HICOLOR" mimetypes \
+  application-vnd.powermove.project >/dev/null
 icon_png_size() {
-  python3 - "$1" <<'PY' 2>/dev/null || echo 1024
+  python3 - "$1" <<'PY'
 import struct, sys
 with open(sys.argv[1], "rb") as f:
     head = f.read(24)
@@ -215,33 +290,106 @@ if head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
         print(w)
 PY
 }
-
-if [ "${#ICONS[@]}" -eq 0 ]; then
-  default_icon="$ROOT/assets/brand/powermove-light.png"
-  [ -f "$default_icon" ] && ICONS+=("$default_icon")
-fi
 for icon in "${ICONS[@]:-}"; do
-  [ -n "$icon" ] && [ -f "$icon" ] || { [ -n "$icon" ] && echo "warning: icon not found: $icon" >&2; continue; }
+  [ -n "$icon" ] || continue
+  [ -f "$icon" ] || { echo "error: icon not found: $icon" >&2; exit 1; }
   size="$(icon_png_size "$icon")"
-  dest="$STAGE/usr/share/icons/hicolor/${size}x${size}/apps"
-  mkdir -p "$dest"
-  cp "$icon" "$dest/com.trypowermove.Powermove.png"
-  cp "$icon" "$STAGE/powermove.png"
+  [ -n "$size" ] || { echo "error: --icon $icon is not a square PNG" >&2; exit 1; }
+  mkdir -p "$HICOLOR/${size}x${size}/apps"
+  cp "$icon" "$HICOLOR/${size}x${size}/apps/$APP_ID.png"
 done
+# The AppDir's own icon (AppImage: the file the root .desktop's Icon= names,
+# and .DirIcon for file managers).
+for size in 256 512 128; do
+  if [ -f "$HICOLOR/${size}x${size}/apps/$APP_ID.png" ]; then
+    cp "$HICOLOR/${size}x${size}/apps/$APP_ID.png" "$STAGE/$APP_ID.png"
+    break
+  fi
+done
+[ -f "$STAGE/$APP_ID.png" ] || { echo "error: no app icon of 128, 256 or 512 px" >&2; exit 1; }
+ln -s "$APP_ID.png" "$STAGE/.DirIcon"
+
+# What this bundle is and needs (doctor reads it). The oldest glibc that can
+# run it is the newest GLIBC_ symbol version any of its ELF files asks for.
+glibc_min="$(for f in "$STAGE"/usr/bin/* "$STAGE"/usr/lib/*; do
+    [ -f "$f" ] && is_elf "$f" && objdump -T "$f" 2>/dev/null | grep -o 'GLIBC_[0-9][0-9.]*' || true
+  done | sed 's/GLIBC_//' | sort -Vu | tail -n1)"
+{
+  echo "version=$VERSION"
+  echo "arch=$ARCH"
+  echo "channel=$( [ "$DEV" = 1 ] && echo dev || echo local )"
+  echo "commit=$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+  echo "glibc_min=${glibc_min:-unknown}"
+  echo "ffmpeg=$( [ "$WITH_FFMPEG" = 1 ] && echo bundled || echo system )"
+  echo "signed=no"
+} > "$STAGE/usr/share/powermove/build-info"
+
+if [ "$AUDIT" = 1 ]; then
+  audit_args=()
+  [ "$DEV" = 1 ] && audit_args+=(--dev)
+  [ "$WITH_FFMPEG" = 1 ] || audit_args+=(--no-ffmpeg)
+  [ "$SET_RPATH" = 1 ] || audit_args+=(--no-rpath)
+  python3 "$ROOT/apps/native/scripts/audit-linux-bundle.py" "$STAGE" "${audit_args[@]}" >&2
+fi
+
+# The app, started the way a person starts it: through AppRun, with no
+# library path help. --smoke opens one editor window and quits.
+if [ "$SMOKE" = 1 ]; then
+  runtime_dir="${XDG_RUNTIME_DIR:-}"
+  if [ -z "$runtime_dir" ] || [ ! -d "$runtime_dir" ]; then
+    runtime_dir="$WORK/xdg-runtime"; mkdir -m 700 -p "$runtime_dir"
+  fi
+  echo "smoke: $STAGE/AppRun --smoke" >&2
+  env -u LD_LIBRARY_PATH XDG_RUNTIME_DIR="$runtime_dir" \
+    timeout "${PM_SMOKE_TIMEOUT:-180}" "$STAGE/AppRun" --smoke >&2 \
+    || { echo "error: the bundle's smoke run failed (exit $?)" >&2; exit 1; }
+  echo "smoke: ok" >&2
+fi
 
 if [ -n "$APPDIR_OUT" ]; then
   rm -rf "$APPDIR_OUT"
   mkdir -p "$(dirname "$APPDIR_OUT")"
   mv "$STAGE" "$APPDIR_OUT"
+  if [ -n "$SYMBOLS" ]; then rm -rf "$APPDIR_OUT-symbols"; mv "$SYMBOLS" "$APPDIR_OUT-symbols"; fi
   echo "wrote $APPDIR_OUT"
   echo "run: '$APPDIR_OUT/AppRun'$( [ "$DEV" = 1 ] && echo " --profile \"\$HOME/Powermove Dev\"")"
   exit 0
 fi
 
 mkdir -p "$OUT_DIR"
-ARCHIVE="$OUT_DIR/$BUNDLE.tar.gz"
-tar -czf "$ARCHIVE" -C "$WORK" "$BUNDLE"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+ARTIFACTS=("$BUNDLE.tar.gz")
+# Reproducible ordering and ownership: the archive depends on its contents only.
+# Same inputs and SOURCE_DATE_EPOCH give the same bytes.
+pack() {
+  local mtime=()
+  [ -n "${SOURCE_DATE_EPOCH:-}" ] && mtime=(--mtime="@$SOURCE_DATE_EPOCH")
+  tar --sort=name --owner=0 --group=0 --numeric-owner "${mtime[@]}" -cf - -C "$WORK" "$1" | gzip -n > "$OUT_DIR/$1.tar.gz"
+}
+pack "$BUNDLE"
+if [ -n "$SYMBOLS" ]; then
+  pack "$BUNDLE-symbols"
+  ARTIFACTS+=("$BUNDLE-symbols.tar.gz")
+fi
+if [ "$APPIMAGE_OUT" = 1 ]; then
+  APPIMAGE_NAME="Powermove-$VERSION-$ARCH.AppImage"
+  # No update information and no signature: a local, unsigned artifact.
+  # appimagetool is often an AppImage itself; let it run without FUSE.
+  ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" --no-appstream \
+    "$STAGE" "$OUT_DIR/$APPIMAGE_NAME" >&2
+  chmod 0755 "$OUT_DIR/$APPIMAGE_NAME"
+  ARTIFACTS+=("$APPIMAGE_NAME")
+fi
+# Checksums for exactly what this run wrote; other lines in the file stay.
+SUMS="$OUT_DIR/SHA256SUMS"
+touch "$SUMS"
+for artifact in "${ARTIFACTS[@]}"; do
+  grep -v "  $artifact\$" "$SUMS" > "$SUMS.tmp" || true
+  mv "$SUMS.tmp" "$SUMS"
+  (cd "$OUT_DIR" && sha256sum "$artifact") >> "$SUMS"
+done
 
-echo "wrote $ARCHIVE"
-echo "contents: usr/bin/{powermove-native,pm-store-helper,pm-glsl-compiler$( [ "$WITH_FFMPEG" = 1 ] && echo ",ffmpeg,ffprobe")}, $(ls "$STAGE/usr/lib" | wc -l) librar(y|ies) in usr/lib, AppRun, powermove.desktop, metainfo, icons"
-echo "run: tar -xzf '$ARCHIVE' && ./$BUNDLE/AppRun"
+for artifact in "${ARTIFACTS[@]}"; do echo "wrote $OUT_DIR/$artifact"; done
+echo "wrote $SUMS (unsigned local build; nothing was published)"
+echo "contents: usr/bin/{powermove-native,pm-store-helper,pm-glsl-compiler$( [ "$WITH_FFMPEG" = 1 ] && echo ",ffmpeg,ffprobe")}, $(find "$STAGE/usr/lib" -maxdepth 1 -type f | wc -l) shared libraries in usr/lib, AppRun, desktop entry, metainfo, icons"
+echo "run: tar -xzf '$OUT_DIR/$BUNDLE.tar.gz' && ./$BUNDLE/AppRun"
