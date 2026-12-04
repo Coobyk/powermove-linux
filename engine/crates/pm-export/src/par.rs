@@ -374,7 +374,7 @@ pub(crate) fn planes_with<A: Send, B: Send, C: Send, S>(
 #[cfg(target_vendor = "apple")]
 pub(crate) type Qos = Option<libc::qos_class_t>;
 #[cfg(not(target_vendor = "apple"))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Qos;
 
 #[cfg(target_vendor = "apple")]
