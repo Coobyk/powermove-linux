@@ -3117,6 +3117,7 @@ pub fn open_welcome_window(
     )
 }
 
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
 fn capture_utility_welcome() {

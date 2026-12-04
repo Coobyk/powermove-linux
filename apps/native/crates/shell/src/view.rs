@@ -27,6 +27,19 @@ fn autoreleasepool<T>(f: impl FnOnce(()) -> T) -> T {
 #[cfg(target_os = "macos")]
 use objc2::rc::autoreleasepool;
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn test_headless_renderer() -> Option<Box<dyn gpui::PlatformHeadlessRenderer>> {
+    Some(Box::new(
+        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+    ))
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_headless_renderer() -> Option<Box<dyn gpui::PlatformHeadlessRenderer>> {
+    gpui_wgpu::WgpuHeadlessRenderer::new()
+        .ok()
+        .map(|r| Box::new(r) as Box<dyn gpui::PlatformHeadlessRenderer>)
+}
+
 #[path = "still_drag.rs"]
 mod still_drag;
 
@@ -5990,11 +6003,7 @@ mod keyboard_tests {
                         gpui_parley::SystemFonts::Load,
                     )),
                     Arc::new(()),
-                    || {
-                        Some(Box::new(
-                            gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                        ))
-                    },
+                        test_headless_renderer,
                 );
                 let w = cx
                     .open_window(size(px(1440.), px(900.)), |_, cx| {
@@ -6111,11 +6120,7 @@ mod keyboard_tests {
                     gpui_parley::SystemFonts::Load,
                 )),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                test_headless_renderer,
             );
             let w = cx
                 .open_window(size(px(1440.), px(900.)), |_, cx| {
@@ -8860,11 +8865,7 @@ mod tests {
                         gpui_parley::SystemFonts::Load,
                     )),
                     std::sync::Arc::new(()),
-                    || {
-                        Some(Box::new(
-                            gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                        ))
-                    },
+                        test_headless_renderer,
                 );
                 let w = cx
                     .open_window(gpui::size(px(1440.), px(900.)), |_, cx| {
@@ -9725,11 +9726,7 @@ mod tests {
                     gpui_parley::SystemFonts::Load,
                 )),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                test_headless_renderer,
             );
             let window = cx
                 .open_window(gpui::size(px(1000.), px(660.)), |_, cx| {
@@ -9886,11 +9883,7 @@ mod dock_tab_capture_tests {
                     gpui_parley::SystemFonts::Load,
                 )),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                test_headless_renderer,
             );
             let tokens = Tokens::new(
                 scheme,
@@ -10035,11 +10028,7 @@ mod dock_tab_capture_tests {
                     gpui_parley::SystemFonts::Load,
                 )),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                test_headless_renderer,
             );
             let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
             let window = cx
@@ -10120,11 +10109,7 @@ mod library_capture_tests {
                             gpui_parley::SystemFonts::Load,
                         )),
                         Arc::new(()),
-                        || {
-                            Some(Box::new(
-                                gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                            ))
-                        },
+                        test_headless_renderer,
                     );
                     let tokens = Tokens::new(
                         scheme,
