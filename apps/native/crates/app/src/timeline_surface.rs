@@ -136,6 +136,9 @@ pub trait Delegate: 'static {
     fn edit_tool_changed(&self, _tool: EditTool, _cx: &mut App) {}
     /// The skimmer moved to `seconds` (`None`: it left the timeline).
     fn skim(&self, _seconds: Option<f64>, _cx: &mut App) {}
+    /// A review action on what an agent changed (`see_changes`): `cutOpen`,
+    /// `cutPlay`, `cutKeep`, `cutRestore`, `keepAll`, `undoAll`.
+    fn review_action(&self, _action: serde_json::Value, _cx: &mut App) {}
     /// The pointer moved onto the row of `layer` (its name or its bar;
     /// `None`: off every layer row): the viewer outlines that layer.
     fn hover_layer(&self, _layer: Option<String>, _cx: &mut App) {}
@@ -658,6 +661,21 @@ pub struct TimelineSurface {
     media_over: Option<Point<Pixels>>,
     /// An effect from the Effects panel over the timeline: the pointer.
     effect_over: Option<Point<Pixels>>,
+    /// What the latest agent run changed (`see_changes`), each changed
+    /// layer's In for stepping, the ghost under the pointer and the one
+    /// opened, the change the bar last stepped to, and the
+    /// bar's and card's control motion.
+    review: Arc<pm_panel_timeline::changes::Review>,
+    review_starts: std::collections::HashMap<String, f64>,
+    looking: pm_panel_timeline::changes::Looking,
+    review_step: Option<usize>,
+    /// The changed layer the bar last stepped to: its card says what changed.
+    review_mark: Option<String>,
+    review_motion: pm_shell::motion::Motion<u64>,
+    /// The change bar: the toolbar's glass pill, while a review waits.
+    glass_bar: Option<(Entity<pm_shell::glass_bar::GlassBar>, Subscription, f32)>,
+    /// The card under an opened cut, in the change bar's glass.
+    ghost_glass: Option<(Entity<pm_shell::glass_bar::GlassBar>, Subscription)>,
 }
 const WHEEL_ZOOM: f64 = 0.01;
 /// How often a growing render bar is read again (PM-431).
@@ -668,6 +686,8 @@ const RENDER_BAR_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 const SIDEWAYS: f64 = 2.;
 /// The fewest letters of a clip's name worth showing before its ellipsis.
 const NAME_LEAST: usize = 3;
+/// The points a label too long for its room fades out over.
+const NAME_FADE: f32 = 20.;
 const PPS: (f64, f64) = (4., 4000.);
 /// How far past the timeline's end the view may run, in points.
 const END_ROOM: f64 = 48.;
@@ -794,6 +814,14 @@ impl TimelineSurface {
             tool: Rc::new(std::cell::Cell::new(EditTool::Selection)),
             media_over: None,
             effect_over: None,
+            review: Default::default(),
+            review_starts: Default::default(),
+            looking: Default::default(),
+            review_step: None,
+            review_mark: None,
+            review_motion: Default::default(),
+            glass_bar: None,
+            ghost_glass: None,
             late: None,
         };
         cx.on_release(|s, cx| {
@@ -1394,15 +1422,31 @@ impl TimelineSurface {
     /// The ruler and the rows: the body less the bottom bar, which a body
     /// too short for both gives up.
     /// The bottom bar's height under the tracks (none in a panel too short).
-    fn bar_of(body: Bounds<Pixels>, t: &Tokens) -> f32 {
-        f32::from(body.size.height - Self::above_bar(body, t).size.height)
+    /// `dock` is the band the change bar docks in over the bar's controls
+    /// (see [`Self::dock`]); a body too short for it keeps it floating.
+    fn bar_of(body: Bounds<Pixels>, t: &Tokens, dock: f32) -> f32 {
+        f32::from(body.size.height - Self::above_bar(body, t, dock).size.height)
     }
-    fn above_bar(body: Bounds<Pixels>, t: &Tokens) -> Bounds<Pixels> {
+    fn above_bar(body: Bounds<Pixels>, t: &Tokens, dock: f32) -> Bounds<Pixels> {
         let bar = px(t.metrics.ruler);
         if body.size.height < bar * 4. {
             return body;
         }
-        Bounds::new(body.origin, size(body.size.width, body.size.height - bar))
+        let dock = if body.size.height - bar - px(dock) >= bar * 3. { px(dock) } else { px(0.) };
+        Bounds::new(body.origin, size(body.size.width, body.size.height - bar - dock))
+    }
+    /// The band the change bar docks in while a run's changes wait for
+    /// review: part of the bottom chrome, so it never covers a row.
+    fn dock(&self) -> f32 {
+        if self.review.is_empty() || self.scene.is_none() {
+            return 0.;
+        }
+        let t = &self.tokens;
+        let bar = self
+            .glass_bar
+            .as_ref()
+            .map_or(t.metrics.control + 2. * t.space.md, |(_, _, height)| *height);
+        bar + 2. * t.space.sm
     }
     /// The bottom bar's layout for the view as it stands.
     pub(crate) fn bar(&self) -> Option<pm_panel_timeline::footer::Layout> {
@@ -1428,6 +1472,8 @@ impl TimelineSurface {
             } else {
                 scene.content_height()
             },
+            // Over the controls, the change bar's band, when one docks there.
+            dock: (height - self.tokens.metrics.ruler as f64).max(0.),
         })
     }
     fn bar_ops(&self) -> Vec<Op> {
@@ -1480,7 +1526,7 @@ impl TimelineSurface {
     fn zoom_about(&mut self, pps: f64, time: f64, cx: &mut Context<Self>) {
         let width = f32::from(self.bounds.size.width) as f64;
         let column = self.view.layer_column;
-        let playhead = column + (time - self.view.scroll_time) * self.view.pps;
+        let playhead = self.x_of(time);
         let about = if playhead >= column && playhead <= width {
             playhead
         } else {
@@ -1732,9 +1778,7 @@ impl TimelineSurface {
     }
     /// The render bars as the ruler draws them now: state and whole points.
     fn drawn_bars(&self, bars: &[pm_panel_timeline::render::Bar]) -> Vec<(BarState, i64, i64)> {
-        let x = |t: f64| {
-            (self.view.layer_column + (t - self.view.scroll_time) * self.view.pps).round() as i64
-        };
+        let x = |t: f64| self.x_of(t).round() as i64;
         bars.iter().map(|b| (b.state, x(b.from), x(b.to))).collect()
     }
     fn changed(&mut self, persist: bool, cx: &mut Context<Self>) {
@@ -2444,6 +2488,7 @@ impl TimelineSurface {
                 )
                 .ok()?;
             self.audio_rows(&mut frame);
+            self.review_frame(&mut frame);
             self.frame = Some(Arc::new(frame));
             self.frame_reach = reach;
             self.service_dirty = true;
@@ -2513,6 +2558,7 @@ impl TimelineSurface {
                 )
                 .ok()?;
             self.audio_rows(&mut rows);
+            self.review_frame(&mut rows);
             Arc::new(rows)
         } else {
             base.clone()
@@ -2964,7 +3010,46 @@ impl TimelineSurface {
         cx.notify();
     }
     fn time_at(&self, x: f64) -> f64 {
-        self.view.scroll_time + (x - self.view.layer_column) / self.view.pps
+        self.time_mapper()(x)
+    }
+    /// [`Self::time_at`] as a value, for use while the gesture is borrowed.
+    fn time_mapper(&self) -> impl Fn(f64) -> f64 + use<> {
+        let (column, scroll, pps, opened) =
+            (self.view.layer_column, self.view.scroll_time, self.view.pps, self.opened_room());
+        move |x| {
+            // An open ghost's room stands for its join; what is after it, later.
+            let x = match opened {
+                Some((join, room)) => {
+                    let at = column + (join - scroll) * pps;
+                    if x >= at + room { x - room } else { x.min(at) }
+                }
+                None => x,
+            };
+            scroll + (x - column) / pps
+        }
+    }
+    /// The panel x of `seconds`: after an open ghost's join, later by the
+    /// room it opened (as the tracks and the ruler draw).
+    pub fn x_of(&self, seconds: f64) -> f64 {
+        let x = self.view.layer_column + (seconds - self.view.scroll_time) * self.view.pps;
+        match self.opened_room() {
+            Some((join, room)) if seconds > join + 1e-6 => x + room,
+            _ => x,
+        }
+    }
+    /// The playhead's x as drawn (`time_mapping`), through an open ghost.
+    pub fn shown_x(&self, seconds: f64) -> f64 {
+        let (pps, scroll_time, column) = self.shown;
+        let x = column + (seconds - scroll_time) * pps;
+        match self.opened_room() {
+            Some((join, room)) if seconds > join + 1e-6 => x + room,
+            _ => x,
+        }
+    }
+    /// The open ghost's join and the room it opened there, in points.
+    fn opened_room(&self) -> Option<(f64, f64)> {
+        let g = self.looking.open.as_deref().and_then(|id| self.review.ghost(id))?;
+        Some((g.time, pm_panel_timeline::changes::room(g.length, self.view.pps)))
     }
     /// The plot: under the graph's legend strip, clear of its foot (v1's
     /// `top + 42`, `H - 16`), so keys at the value range's ends never clip.
@@ -3030,8 +3115,7 @@ impl TimelineSurface {
         if y < 0. || y >= self.tokens.metrics.ruler as f64 || x < self.view.layer_column {
             return false;
         }
-        let playhead_x = self.view.layer_column
-            + (self.delegate.time(cx) - self.view.scroll_time) * self.view.pps;
+        let playhead_x = self.x_of(self.delegate.time(cx));
         let reach = self.tokens.playhead().head as f64 / 2. + 2.;
         (x - playhead_x).abs() <= reach
     }
@@ -3084,6 +3168,18 @@ impl TimelineSurface {
             )
         {
             return;
+        }
+        self.ensure_frame(cx);
+        if event.button == MouseButton::Left {
+            let (x, y) = self.local(event.position);
+            if let Some((pm_panel_timeline::changes::Step::Ghost(id), _)) = self.review_hit(x, y) {
+                // A marker answers the open cut past its last: it closes.
+                let marker = y < self.tokens.metrics.ruler as f64;
+                let close = marker && self.looking.open.as_ref() == Some(&id);
+                self.open_ghost((!close).then_some(id), cx);
+                return;
+            }
+            self.open_ghost(None, cx);
         }
         self.start_pointer_gesture(cx);
         self.ensure_frame(cx);
@@ -4667,6 +4763,7 @@ impl TimelineSurface {
             }
             _ => {}
         }
+        let time_at = self.time_mapper();
         match &mut self.gesture {
             Gesture::Dragging {
                 origin,
@@ -4875,7 +4972,7 @@ impl TimelineSurface {
                     let at = event.position - self.bounds.origin;
                     (f32::from(at.x) as f64, 0.)
                 };
-                let time = self.view.scroll_time + (x - self.view.layer_column) / self.view.pps;
+                let time = time_at(x);
                 let radius = pm_panel_timeline::snap::tolerances(false, self.view.pps).1;
                 // Only a move to another frame seeks: zoomed in, many moves
                 // land in one frame, and each seek is the viewer's command,
@@ -5629,7 +5726,7 @@ impl TimelineSurface {
     pub fn review_hover(&mut self, seconds: Option<f64>, cx: &mut Context<Self>) {
         match seconds {
             Some(t) => {
-                let x = self.view.layer_column + (t - self.view.scroll_time) * self.view.pps;
+                let x = self.x_of(t);
                 let at =
                     self.bounds.origin + point(px(x as f32), px(self.tokens.metrics.ruler / 2.));
                 self.pointer = None;
@@ -5656,9 +5753,7 @@ impl TimelineSurface {
         };
         let m = self.tokens.metrics;
         let y = m.ruler as f64 + top - self.view.scroll_y + m.track_row as f64 / 2.;
-        let x = seconds.map_or(self.view.layer_column / 2., |t| {
-            self.view.layer_column + (t - self.view.scroll_time) * self.view.pps
-        });
+        let x = seconds.map_or(self.view.layer_column / 2., |t| self.x_of(t));
         self.pointer = None;
         self.hover(self.bounds.origin + point(px(x as f32), px(y as f32)), cx);
     }
@@ -5799,7 +5894,7 @@ impl TimelineSurface {
         Some((
             id,
             at,
-            self.view.layer_column + (at - self.view.scroll_time) * self.view.pps,
+            self.x_of(at),
         ))
     }
     /// The layer bar hovered now (tests).
@@ -5827,6 +5922,15 @@ impl TimelineSurface {
             self.skim_to(x, cx);
         }
         self.ensure_frame(cx);
+        let review_hit = self.review_hit(x, y);
+        let ghost = match &review_hit {
+            Some((pm_panel_timeline::changes::Step::Ghost(id), _)) => Some(id.clone()),
+            _ => None,
+        };
+        if ghost != self.looking.hover {
+            self.looking.hover = ghost;
+            cx.notify();
+        }
         let clip = self.clip_at(x, y);
         let hovered = clip.as_ref().map(|(id, _)| (id.clone(), x));
         // The grip only changes side at the strip's middle: repaint when the
@@ -5929,7 +6033,8 @@ impl TimelineSurface {
         }
         let text = self
             .marker_tip(x, y)
-            .or_else(|| self.frame.as_ref().and_then(|f| f.tooltip_at(x, y)));
+            .or_else(|| self.frame.as_ref().and_then(|f| f.tooltip_at(x, y)))
+            .or_else(|| review_hit.map(|(_, tip)| tip).filter(|tip| !tip.is_empty()));
         let shown = self.tip.as_ref().map(|(t, _)| t.to_string());
         if text != shown {
             if self.tip.take().is_some() {
@@ -7184,6 +7289,11 @@ impl Render for TimelineSurface {
         let region = self.graph_region();
         let column = self.view.layer_column;
         let decorations = self.decorations.clone();
+        let (review, looking, tracks_mode) = (
+            self.review.clone(),
+            self.looking.clone(),
+            self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
+        );
         let hover_clip = (self.tool.get() != EditTool::Split).then(|| self.hover_clip.clone()).flatten();
         let skimmer = self.skimmer_at();
         // The readout can stand in the ruler. As for the skimmer, omit a
@@ -7255,7 +7365,7 @@ impl Render for TimelineSurface {
         });
         let landing = self.media_over.filter(|_| !empty).map(|position| {
             let (at, _, y) = self.media_slot(position);
-            let x = self.view.layer_column + (at - self.view.scroll_time) * self.view.pps;
+            let x = self.x_of(at);
             let (width, height) = (self.bounds.size.width, self.bounds.size.height);
             let accent = rgb(self.tokens.colors.accent);
             [
@@ -7364,7 +7474,13 @@ impl Render for TimelineSurface {
         let prepared = shown.clone();
         let ruler = self.tokens.metrics.ruler;
         let rows_ruler = ruler;
-        let layout_bar = Self::bar_of(self.body, &self.tokens);
+        let layout_bar = Self::bar_of(self.body, &self.tokens, self.dock());
+        {
+            // The layer names stop above the change bar's band, as the rows do.
+            let docked = (layout_bar - ruler).max(0.);
+            let outline = self.outline.clone();
+            cx.defer(move |cx| outline.set_dock(docked, cx));
+        }
         let fixed_tokens = self.tokens.clone();
         let content = self.scene.as_ref().map_or(0., |s| s.content_height()) as f32;
         let scroll_y = self.view.scroll_y as f32;
@@ -7408,8 +7524,15 @@ impl Render for TimelineSurface {
         let rows_tokens = self.tokens.clone();
         let tracks_tokens = self.tokens.clone();
         let ruler_tokens = self.tokens.clone();
+        let (ruler_review, ruler_looking) = (self.review.clone(), self.looking.clone());
         let time_thumb_tokens = self.tokens.clone();
         let rows_thumb_tokens = self.tokens.clone();
+        let (ax_review, ax_looking, ax_tracks, ax_tokens) = (
+            self.review.clone(),
+            self.looking.clone(),
+            self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
+            self.tokens.clone(),
+        );
         let tracks_handle = self.tracks_handle.clone();
         let ruler_handle = self.ruler_handle.clone();
         let time_thumb_handle = self.time_thumb_handle.clone();
@@ -7450,6 +7573,26 @@ impl Render for TimelineSurface {
                         size(px(b.width as f32), px(b.height as f32)),
                     );
                     let id = children.synthetic_node_id(&clip.id);
+                    children.push_child_at(id, node, bounds);
+                }
+                // A cut's ghost: a button over its join, pressed at its centre.
+                for op in pm_panel_timeline::changes::ops(
+                    &frame, &ax_review, &ax_looking, ax_tracks, &ax_tokens,
+                ) {
+                    let Some(cut) = op.id.strip_prefix("ghost:") else { continue };
+                    if region.is_some_and(|r| op.bounds.y >= r.y) {
+                        continue;
+                    }
+                    let mut node = gpui::accesskit::Node::new(Role::Button);
+                    node.set_label(op.detail["label"].as_str().unwrap_or("Removed by the agent"));
+                    node.add_action(gpui::AccessibleAction::Click);
+                    let b = op.bounds;
+                    let w = b.width.max(8.);
+                    let bounds = Bounds::new(
+                        origin + point(px((b.x + b.width / 2. - w / 2.) as f32), px(b.y as f32)),
+                        size(px(w as f32), px(b.height as f32)),
+                    );
+                    let id = children.synthetic_node_id(&format!("ghost:{cut}"));
                     children.push_child_at(id, node, bounds);
                 }
             })
@@ -7564,7 +7707,8 @@ impl Render for TimelineSurface {
                             .update(cx, |s, cx| {
                                 let resized = s.body.size != bounds.size;
                                 s.body = bounds;
-                                if Self::bar_of(bounds, &s.tokens) != layout_bar
+                                let dock = s.dock();
+                                if Self::bar_of(bounds, &s.tokens, dock) != layout_bar
                                     || (record && resized)
                                 {
                                     // The scroll layers stood over another viewport size.
@@ -7573,7 +7717,7 @@ impl Render for TimelineSurface {
                                         let _ = again.update(cx, |_, cx| cx.notify());
                                     });
                                 }
-                                s.prepared(Self::above_bar(bounds, &s.tokens), record, cx)
+                                s.prepared(Self::above_bar(bounds, &s.tokens, dock), record, cx)
                             })
                             .ok()
                             .flatten();
@@ -7808,6 +7952,17 @@ impl Render for TimelineSurface {
                                 {
                                     paint(&op, origin, &tracks_tokens, window, cx);
                                 }
+                                if !review.is_empty() || !review.seams.is_empty() {
+                                    for op in pm_panel_timeline::changes::ops(
+                                        &frame, &review, &looking, tracks_mode, &tracks_tokens,
+                                    ) {
+                                        // The markers stand in the ruler's layer.
+                                        if op.shape == "cut-pin" || op.id.starts_with("ghost-count:") {
+                                            continue;
+                                        }
+                                        paint(&op, origin, &tracks_tokens, window, cx);
+                                    }
+                                }
                             },
                         )
                         .w_full()
@@ -7874,12 +8029,34 @@ impl Render for TimelineSurface {
                                     (left, left + f32::from(text.width) as f64 + gutter)
                                 }).or_else(|| split_ruler_chip.map(|(left, right)| (left + reach, right + reach)));
                                 let cull = Cull::tracks(column, v.width, ruler as f64, 0.);
+                                // The cut markers stand over the ruler: a time
+                                // label one would cover is left out.
+                                let pins = if ruler_review.ghosts.is_empty() {
+                                    vec![]
+                                } else {
+                                    pm_panel_timeline::changes::marker_ops(&frame, &ruler_review, &ruler_looking, &ruler_tokens)
+                                };
+                                let covered = |o: &Op| {
+                                    o.id.starts_with("time:")
+                                        && pins.iter().filter(|p| p.shape == "cut-pin").any(|p| {
+                                            let half = pm_panel_timeline::changes::text_width(
+                                                o.text.as_deref().unwrap_or_default(),
+                                                o.font_size,
+                                            ) / 2.;
+                                            // Where the label stands: centred,
+                                            // kept clear of its `minX`.
+                                            let left = (o.bounds.x + o.bounds.width / 2. - half)
+                                                .max(o.detail["minX"].as_f64().unwrap_or(f64::MIN));
+                                            left < p.bounds.x + p.bounds.width + 2. && left + 2. * half > p.bounds.x - 2.
+                                        })
+                                };
                                 paint_ops_where(
                                     &frame.ops[..frame.fixed],
                                     |o| {
                                         !matches!(o.id.as_str(), "ground" | "gutter" | "ruler-border")
                                             && !o.id.starts_with("grid:")
                                             && !o.id.starts_with("marker-guide:")
+                                            && !covered(o)
                                     },
                                     origin,
                                     column,
@@ -7890,6 +8067,9 @@ impl Render for TimelineSurface {
                                     window,
                                     cx,
                                 );
+                                for op in &pins {
+                                    paint(op, origin, &ruler_tokens, window, cx);
+                                }
                             },
                         )
                         .w_full()
@@ -8184,6 +8364,522 @@ impl Render for TimelineSurface {
             .children(self.graph_readout_element())
             .children(self.parent_pick_overlay(cx))
             .child(self.audio_overlay(cx))
+            .children(self.ghost_card(window, cx))
+            .children(self.change_bar(window, cx))
+    }
+}
+/// One line of a card's text that fades out at its end rather than ending
+/// in an ellipsis, as the timeline's labels do: a wash of the card's own
+/// ground over its last points (cards are solid `floating`).
+fn faded_line(t: &Tokens, text: impl IntoElement) -> Div {
+    let ground = t.colors.floating;
+    div()
+        .relative()
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .child(text)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(NAME_FADE))
+                .bg(linear_gradient(
+                    90.,
+                    linear_color_stop(rgba(ground << 8), 0.),
+                    linear_color_stop(rgb(ground), 1.),
+                )),
+        )
+}
+/// What an agent's run changed, on the timeline (`see_changes`).
+impl TimelineSurface {
+    /// Re-stages the change bar's glass slot when this surface's cached
+    /// paint is replayed (the panel calls it every frame).
+    pub(crate) fn keep_native_slots(&self, cx: &App) {
+        if let Some((bar, _, _)) = &self.glass_bar {
+            bar.read(cx).keep();
+        }
+        if let Some((card, _)) = &self.ghost_glass
+            && self.looking.open.is_some()
+        {
+            card.read(cx).keep();
+        }
+    }
+    /// The newest review: ghosts, marks and seams are drawn from it.
+    pub fn set_review(
+        &mut self,
+        review: Arc<pm_panel_timeline::changes::Review>,
+        starts: std::collections::HashMap<String, f64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.review_starts = starts;
+        if *self.review == *review {
+            return;
+        }
+        for id in [&mut self.looking.hover, &mut self.looking.open] {
+            if id.as_ref().is_some_and(|id| review.ghost(id).is_none()) {
+                *id = None;
+            }
+        }
+        if review.is_empty() {
+            self.review_step = None;
+            self.glass_bar = None;
+        }
+        if self.looking.open.is_none() {
+            self.ghost_glass = None;
+        }
+        self.review = review;
+        self.frame = None;
+        self.rows = None;
+        cx.notify();
+    }
+    /// A prepared frame as the review shows it: in Tracks a cut's pieces
+    /// read as one clip, and an open fold makes room for its ghost.
+    fn review_frame(&self, frame: &mut Frame) {
+        use pm_panel_timeline::changes;
+        if self.model.mode == pm_panel_timeline::TimelineMode::Tracks {
+            changes::join(frame, &self.review);
+        }
+        // Names clear of the cuts as at rest, so opening a ghost moves none.
+        changes::clear_names(frame, &self.review, &changes::Looking::default());
+        if let Some(g) = self.looking.open.as_deref().and_then(|id| self.review.ghost(id))
+        {
+            changes::fold_at(frame, g);
+        }
+    }
+    /// The cut marker (in the ruler band), open ghost or changed layer
+    /// under `(x, y)` (panel points), and its tip.
+    fn review_hit(&self, x: f64, y: f64) -> Option<(pm_panel_timeline::changes::Step, String)> {
+        if self.review.is_empty() || x < self.view.layer_column || y < 0. {
+            return None;
+        }
+        let frame = self.frame.as_ref()?;
+        let ops = pm_panel_timeline::changes::ops(
+            frame,
+            &self.review,
+            &self.looking,
+            self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
+            &self.tokens,
+        );
+        pm_panel_timeline::changes::hit(&ops, x, y)
+    }
+    /// Opens ghost `id` (the playhead goes to its join) or closes the open one.
+    fn open_ghost(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.review_mark.take().is_some() {
+            cx.notify();
+        }
+        if self.looking.open == id {
+            return;
+        }
+        self.looking.open = id.clone();
+        if id.is_none() {
+            self.ghost_glass = None;
+        }
+        // An open ghost folds the frame open at its join, and the playhead
+        // after it stands later by its room.
+        self.frame = None;
+        self.rows = None;
+        let delegate = self.delegate.clone();
+        cx.defer(move |cx| delegate.view_moved(cx));
+        if let Some(id) = id {
+            self.delegate
+                .review_action(serde_json::json!({"type": "cutOpen", "id": id}), cx);
+        }
+        cx.notify();
+    }
+    /// ‹ ›: the previous or next change, in time order. A cut opens at its
+    /// join; a changed layer is selected with the playhead at its In.
+    fn step_review(&mut self, delta: isize, cx: &mut Context<Self>) {
+        use pm_panel_timeline::changes::Step;
+        let starts = &self.review_starts;
+        let steps = self.review.steps(|l| starts.get(l).copied());
+        if steps.is_empty() {
+            return;
+        }
+        let n = steps.len() as isize;
+        let i = match self.review_step {
+            Some(i) => (i as isize + delta).rem_euclid(n),
+            None if delta >= 0 => 0,
+            None => n - 1,
+        } as usize;
+        self.review_step = Some(i);
+        let (time, step) = steps[i].clone();
+        match step {
+            Step::Ghost(id) => self.open_ghost(Some(id), cx),
+            Step::Mark(layer) => {
+                self.open_ghost(None, cx);
+                self.review_mark = Some(layer.clone());
+                self.delegate.seek(time, cx);
+                self.queue.push_back(Job::SelectLayer(layer, Mods::default()));
+                self.pump(cx);
+            }
+        }
+        self.follow_playhead(time, cx);
+        cx.notify();
+    }
+    /// The open ghost's actions under it: what it took, Before, After,
+    /// Restore and Keep (the Review Cuts card's, one Undo step each).
+    fn ghost_card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use pm_shell::kit::{Button, Kit, Recipes as _};
+        if self.looking.open.is_none() {
+            self.ghost_glass = None;
+            return self.mark_card(window, cx);
+        }
+        let id = self.looking.open.clone()?;
+        let ghost = self.review.ghost(&id)?.clone();
+        // The frame is prepared lazily (at paint): the card needs it now.
+        self.ensure_frame(cx);
+        let frame = self.frame.clone()?;
+        let ops = pm_panel_timeline::changes::ops(
+            &frame,
+            &self.review,
+            &self.looking,
+            self.model.mode == pm_panel_timeline::TimelineMode::Tracks,
+            &self.tokens,
+        );
+        let at = ops
+            .iter()
+            .find(|o| o.id == format!("ghost-body:{id}"))?
+            .bounds;
+        // What it took, and why (or that the agent asks for a look).
+        let reason = ghost.reason.trim();
+        let why = match (ghost.check, reason.is_empty()) {
+            (true, true) => "The agent asks you to check this one".to_owned(),
+            (true, false) => format!("Check: {reason}"),
+            (false, _) => reason.to_owned(),
+        };
+        if pm_shell::text::available(window) {
+            return self.ghost_glass_card(&ghost, &why, at, window, cx);
+        }
+        let kit = Kit::new(&self.tokens, &self.review_motion, |s: &mut Self| &mut s.review_motion, window, cx);
+        let t = &kit.t;
+        let action = |kind: &'static str| {
+            let id = id.clone();
+            cx.listener(move |s: &mut Self, _: &ClickEvent, _, cx| {
+                let mut action = serde_json::json!({"type": kind, "id": id});
+                match kind {
+                    "before" | "after" => {
+                        action["type"] = "cutPlay".into();
+                        action["side"] = kind.into();
+                    }
+                    "cutKeep" => action["ids"] = serde_json::json!([id]),
+                    _ => {}
+                }
+                s.delegate.review_action(action, cx);
+                cx.stop_propagation();
+            })
+        };
+        let answers = div()
+            .id("ghost-actions")
+            .flex()
+            .items_center()
+            .gap(px(t.space.xs))
+            .child(kit.button("ghost-before", "Before", Button::Quiet, None, None).on_click(action("before")))
+            .child(kit.button("ghost-after", "After", Button::Quiet, None, None).on_click(action("after")))
+            .child(kit.button("ghost-restore", "Restore", Button::Neutral, None, None).on_click(action("cutRestore")))
+            .child(kit.button("ghost-keep", "Keep", Button::Neutral, None, None).on_click(action("cutKeep")));
+        let height = (t.metrics.control + 2. * t.space.md + t.typography.minimum + t.space.xs) as f64;
+        let room = f32::from(self.bounds.size.height) as f64;
+        let top = if at.y + at.height + height + 8. < room {
+            at.y + at.height + 6.
+        } else {
+            (at.y - height - 6.).max(self.tokens.metrics.ruler as f64)
+        };
+        const CARD: f64 = 540.;
+        let width = f32::from(self.bounds.size.width) as f64;
+        let left = at.x.min(width - CARD - 8.).max(self.view.layer_column + 4.);
+        let text = div()
+            .flex()
+            .flex_col()
+            .min_w(px(0.))
+            .flex_1()
+            .child(faded_line(t, ghost.title()))
+            .when(!why.is_empty(), |d| {
+                d.child(
+                    faded_line(t, why)
+                        .text_size(px(t.typography.minimum))
+                        .text_color(rgb(if ghost.check { t.colors.warning } else { t.colors.secondary })),
+                )
+            });
+        Some(
+            div()
+                .id("ghost-card")
+                .absolute()
+                .left(px(left as f32))
+                .top(px(top as f32))
+                .w(px(CARD as f32))
+                .flex()
+                .items_center()
+                .gap(px(t.space.lg))
+                .p(px(t.space.md))
+                .pl(px(t.space.md * 2.))
+                .bg(rgb(t.colors.floating))
+                .text_color(rgb(t.colors.text))
+                .text_role(t, pm_design::Text::Label)
+                .corner(t, t.radius.lg)
+                .elevated(t, pm_design::Elevation::Menu)
+                .child(text)
+                .child(answers)
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .into_any_element(),
+        )
+    }
+    /// The opened cut's card in the change bar's glass and grammar: what it
+    /// took (and why, quieter, warning-tinted when the agent asks for a
+    /// look), Before, After, Restore and Keep as quiet titles.
+    fn ghost_glass_card(
+        &mut self,
+        ghost: &pm_panel_timeline::changes::Ghost,
+        why: &str,
+        at: pm_panel_timeline::render::Rect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use pm_shell::glass_bar::{GlassBar, Item, MARGIN};
+        if self.ghost_glass.is_none() {
+            let tokens = self.tokens.clone();
+            let card = cx.new(|cx| {
+                GlassBar::new(
+                    "",
+                    &[
+                        Item::Text("Before"),
+                        Item::Text("After"),
+                        Item::Text("Restore"),
+                        Item::Text("Keep"),
+                    ],
+                    "timeline.cut",
+                    &tokens,
+                    window,
+                    cx,
+                )
+            });
+            let pressed = cx.subscribe(&card, |s: &mut Self, _, index: &usize, cx| {
+                let Some(id) = s.looking.open.clone() else {
+                    return;
+                };
+                let action = match index {
+                    0 => serde_json::json!({"type": "cutPlay", "side": "before", "id": id}),
+                    1 => serde_json::json!({"type": "cutPlay", "side": "after", "id": id}),
+                    2 => serde_json::json!({"type": "cutRestore", "id": id}),
+                    _ => serde_json::json!({"type": "cutKeep", "id": id, "ids": [id]}),
+                };
+                s.delegate.review_action(action, cx);
+            });
+            self.ghost_glass = Some((card, pressed));
+        }
+        let card = self.ghost_glass.as_ref()?.0.clone();
+        let width = f32::from(self.bounds.size.width) as f64;
+        let column = self.view.layer_column;
+        let warning = self.tokens.colors.warning;
+        // Its text takes what room the tracks leave beside the titles (at
+        // most a comfortable line), and fades out past it.
+        const LINE: f64 = 380.;
+        let reach = width - column - 8.;
+        card.update(cx, |c, _| {
+            c.set_text_room(LINE);
+            c.set_lines(&ghost.title(), why, ghost.check.then_some(warning));
+            let over = c.size().0 as f64 - reach;
+            if over > 0. {
+                c.set_text_room(LINE - over);
+            }
+        });
+        let (w, h) = card.read(cx).size();
+        let (w, h) = (w as f64, h as f64);
+        // Under the removed clip, its capsule's edge on the room's (the slot
+        // carries a margin round the capsule).
+        let room = f32::from(self.bounds.size.height) as f64;
+        let top = if at.y + at.height + h < room {
+            at.y + at.height + 4. - MARGIN
+        } else {
+            (at.y - h - 4. + MARGIN).max(self.tokens.metrics.ruler as f64)
+        };
+        let left = (at.x - MARGIN).min(width - w - 4.).max(column);
+        Some(
+            div()
+                .id("ghost-card")
+                .absolute()
+                .left(px(left as f32))
+                .top(px(top as f32))
+                .child(card)
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .into_any_element(),
+        )
+    }
+    /// The changed layer the bar stepped to: what the agent did to it, in
+    /// the ghost card's place and look (the strip's hover says the same).
+    fn mark_card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use pm_shell::kit::{Kit, Recipes as _};
+        let layer = self.review_mark.clone()?;
+        let mark = self.review.mark(&layer)?.clone();
+        self.ensure_frame(cx);
+        let frame = self.frame.clone()?;
+        let at = frame.ops.iter().find(|o| o.id == format!("clip:{layer}"))?.bounds;
+        let kit = Kit::new(&self.tokens, &self.review_motion, |s: &mut Self| &mut s.review_motion, window, cx);
+        let t = &kit.t;
+        let width = f32::from(self.bounds.size.width) as f64;
+        let left = at.x.max(self.view.layer_column + 4.).min(width - 420.).max(self.view.layer_column + 4.);
+        let title = match mark.treatment {
+            pm_panel_timeline::changes::Treatment::Added => "Added by the agent",
+            pm_panel_timeline::changes::Treatment::Changed => "Changed by the agent",
+        };
+        let line = |text: String, quiet: bool| {
+            faded_line(t, text)
+                .when(quiet, |d| d.text_size(px(t.typography.minimum)).text_color(rgb(t.colors.secondary)))
+        };
+        Some(
+            div()
+                .id("change-card")
+                .absolute()
+                .left(px(left as f32))
+                .top(px((at.y + at.height + 6.) as f32))
+                .max_w(px(412.))
+                .flex()
+                .flex_col()
+                .py(px(t.space.md))
+                .px(px(t.space.md * 2.))
+                .bg(rgb(t.colors.floating))
+                .text_color(rgb(t.colors.text))
+                .text_role(t, pm_design::Text::Label)
+                .corner(t, t.radius.lg)
+                .elevated(t, pm_design::Elevation::Menu)
+                .child(line(title.into(), false))
+                .when(!mark.lines.is_empty(), |d| d.child(line(mark.lines.join(", "), true)))
+                .occlude()
+                .into_any_element(),
+        )
+    }
+    /// While a run's changes wait for review: "Agent changed 17 things · 42 s
+    /// removed", ‹ › through them, Keep All and Undo All.
+    fn change_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use pm_shell::kit::{Button, Kit};
+        if self.review.is_empty() || self.scene.is_none() {
+            self.glass_bar = None;
+            return None;
+        }
+        // In its band in the bottom chrome, over the bar's controls; a panel
+        // too short for the band keeps it floating over the rows.
+        let place = |s: &Self, height: f32| {
+            let t = &s.tokens;
+            let bar = Self::bar_of(s.body, t, s.dock());
+            let docked = bar - t.metrics.ruler;
+            if docked > 0. {
+                t.metrics.ruler + (docked - height) / 2.
+            } else {
+                bar + t.space.md
+            }
+        };
+        if pm_shell::text::available(window) {
+            use pm_shell::glass_bar::{GlassBar, Item};
+            let summary = self.review.summary();
+            if self.glass_bar.is_none() {
+                let tokens = self.tokens.clone();
+                let bar = cx.new(|cx| {
+                    GlassBar::new(
+                        &summary,
+                        &[
+                            Item::Symbol("chevron.left", "Previous Change"),
+                            Item::Symbol("chevron.right", "Next Change"),
+                            Item::Text("Keep All"),
+                            Item::Text("Undo All"),
+                        ],
+                        "timeline.changes",
+                        &tokens,
+                        window,
+                        cx,
+                    )
+                });
+                let pressed = cx.subscribe(&bar, |s: &mut Self, _, index: &usize, cx| match index {
+                    0 => s.step_review(-1, cx),
+                    1 => s.step_review(1, cx),
+                    2 => {
+                        let ids: Vec<String> = s.review.ghosts.iter().map(|g| g.id.clone()).collect();
+                        s.open_ghost(None, cx);
+                        s.delegate.review_action(serde_json::json!({"type": "keepAll", "ids": ids}), cx);
+                    }
+                    _ => {
+                        s.open_ghost(None, cx);
+                        s.delegate.review_action(serde_json::json!({"type": "undoAll"}), cx);
+                    }
+                });
+                let height = bar.read(cx).height();
+                self.glass_bar = Some((bar, pressed, height));
+            }
+            let bar = self.glass_bar.as_ref()?.0.clone();
+            bar.update(cx, |b, _| b.set_label(&summary));
+            let (_, slot_h) = bar.read(cx).size();
+            let capsule = bar.read(cx).height();
+            // The slot carries a margin round the capsule: the capsule, not
+            // the slot, is centred in the band.
+            let bottom = place(self, capsule) - (slot_h - capsule) / 2.;
+            return Some(
+                div()
+                    .absolute()
+                    .left(px(self.view.layer_column as f32))
+                    .right_0()
+                    .bottom(px(bottom))
+                    .flex()
+                    .justify_center()
+                    .child(bar)
+                    .into_any_element(),
+            );
+        }
+        let kit = Kit::new(&self.tokens, &self.review_motion, |s: &mut Self| &mut s.review_motion, window, cx);
+        let t = &kit.t;
+        let ids: Vec<String> = self.review.ghosts.iter().map(|g| g.id.clone()).collect();
+        let answers = div()
+            .id("change-bar-actions")
+            .flex()
+            .items_center()
+            .gap(px(t.space.xs))
+            .child(
+                kit.icon_button("change-previous", "chevron.left", "Previous Change", false)
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                        s.step_review(-1, cx);
+                        cx.stop_propagation();
+                    })),
+            )
+            .child(
+                kit.icon_button("change-next", "chevron.right", "Next Change", false)
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                        s.step_review(1, cx);
+                        cx.stop_propagation();
+                    })),
+            )
+            .child(
+                kit.button("change-keep-all", "Keep All", Button::Neutral, None, None)
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        s.open_ghost(None, cx);
+                        s.delegate.review_action(serde_json::json!({"type": "keepAll", "ids": ids}), cx);
+                        cx.stop_propagation();
+                    })),
+            )
+            .child(
+                kit.button("change-undo-all", "Undo All", Button::Quiet, None, None)
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                        s.open_ghost(None, cx);
+                        s.delegate.review_action(serde_json::json!({"type": "undoAll"}), cx);
+                        cx.stop_propagation();
+                    })),
+            );
+        let bottom = place(self, t.metrics.control + 2. * t.space.md);
+        Some(
+            div()
+                .absolute()
+                .left(px(self.view.layer_column as f32))
+                .right_0()
+                .bottom(px(bottom))
+                .flex()
+                .justify_center()
+                .child(
+                    kit.action_toast(SharedString::from(self.review.summary()), answers)
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                )
+                .into_any_element(),
+        )
     }
 }
 impl TimelineSurface {
@@ -8402,7 +9098,7 @@ impl TimelineSurface {
     /// and its timecode, while it shows.
     fn skimmer_at(&self) -> Option<(f64, String)> {
         let at = self.skimmer?;
-        let x = self.view.layer_column + (at - self.view.scroll_time) * self.view.pps;
+        let x = self.x_of(at);
         let width = f32::from(self.bounds.size.width) as f64;
         if x < self.view.layer_column || x > width {
             return None;
@@ -8624,6 +9320,41 @@ impl Cull {
 /// edge, so the line is full along the top, thins round the top corners and
 /// is gone by the straight sides. Both are inset shadows: nothing outside the
 /// edge, nothing over the body's middle, no band that starts or stops.
+/// Which ends of a clip strip meet a neighbour a cut joined it to
+/// (`detail.joined`, `pm_panel_timeline::changes::join`).
+fn joined(op: &Op) -> (bool, bool) {
+    let j = &op.detail["joined"];
+    (j[0] == true, j[1] == true)
+}
+/// Paints a strip's rim so it runs on past a joined end: drawn over a box
+/// reaching past that end, masked to the strip, the two pieces' rims read as
+/// one strip's.
+fn joined_rim(
+    area: Bounds<Pixels>,
+    (left, right): (bool, bool),
+    window: &mut Window,
+    rim: impl FnOnce(Bounds<Pixels>, &mut Window),
+) {
+    if !left && !right {
+        return rim(area, window);
+    }
+    let reach = area.size.height;
+    let mut wide = area;
+    if left {
+        wide.origin.x -= reach;
+        wide.size.width += reach;
+    }
+    if right {
+        wide.size.width += reach;
+    }
+    window.with_content_mask(
+        Some(ContentMask {
+            bounds: area,
+            ..Default::default()
+        }),
+        |window| rim(wide, window),
+    );
+}
 fn strip_rim(
     area: Bounds<Pixels>,
     radius: Pixels,
@@ -8686,17 +9417,19 @@ fn strip_hover(op: &Op, pointer_x: f64, origin: Point<Pixels>, t: &Tokens, windo
     );
     let hover = t.strip(op.color, pm_design::StripState::Hover);
     let radius = px(op.radius as f32).min(area.size.height / 2.);
-    strip_rim(
-        area,
-        radius,
-        t.radius.smoothing,
-        hover.ring,
-        px(hover.ring_width),
-        hover.light,
-        // The glow is the body's, painted with it: the hover adds the rim.
-        (0, 0.),
-        window,
-    );
+    joined_rim(area, joined(op), window, |area, window| {
+        strip_rim(
+            area,
+            radius,
+            t.radius.smoothing,
+            hover.ring,
+            px(hover.ring_width),
+            hover.light,
+            // The glow is the body's, painted with it: the hover adds the rim.
+            (0, 0.),
+            window,
+        )
+    });
     let grip = t.trim_grip();
     // A locked layer cannot be trimmed: no grip offers it.
     let locked = op.detail["cursor"] == "notAllowed";
@@ -8845,6 +9578,14 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
                     }],
                 );
             }
+            // A piece a cut joined to its neighbour meets it square (Tracks).
+            let (left, right) = joined(op);
+            let corners = Corners {
+                top_left: if left { px(0.) } else { radius },
+                bottom_left: if left { px(0.) } else { radius },
+                top_right: if right { px(0.) } else { radius },
+                bottom_right: if right { px(0.) } else { radius },
+            };
             // The body: one ramp from the deep top to the luminous foot.
             window.paint_quad(
                 PaintQuad::new(area)
@@ -8853,7 +9594,7 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
                         linear_color_stop(tint(hex("top"), op.opacity), 0.),
                         linear_color_stop(tint(hex("bottom"), op.opacity), 1.),
                     ))
-                    .corner_radii(radius)
+                    .corner_radii(corners)
                     .corner_smoothing(smoothing),
             );
             let (step, grid) = (number("gridStep") as f32, number("gridAlpha"));
@@ -8882,16 +9623,18 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
                     x += px(step);
                 }
             }
-            strip_rim(
-                area,
-                radius,
-                smoothing,
-                (hex("ring"), number("ringAlpha") as f32),
-                ring,
-                (hex("light"), number("lightAlpha") as f32),
-                (hex("glow"), number("glowAlpha") as f32),
-                window,
-            );
+            joined_rim(area, (left, right), window, |area, window| {
+                strip_rim(
+                    area,
+                    radius,
+                    smoothing,
+                    (hex("ring"), number("ringAlpha") as f32),
+                    ring,
+                    (hex("light"), number("lightAlpha") as f32),
+                    (hex("glow"), number("glowAlpha") as f32),
+                    window,
+                )
+            });
         }
         "square" => {
             if let Some(keyline) = op.detail["keyline"].as_u64() {
@@ -8999,6 +9742,44 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
             path.close();
             if let Ok(path) = path.build() {
                 window.paint_path(path, color);
+            }
+        }
+        // A cut marker (`changes::marker_ops`): a small glass teardrop,
+        // dark and translucent, lit from the top, with a light rim and the
+        // scissors (or its count) in the cut kind's colour.
+        "cut-pin" => {
+            let tint = op.detail["tint"].as_u64().unwrap_or(0xffffff) as u32;
+            let rim = op.detail["rim"].as_f64().unwrap_or(0.3) as f32;
+            let Ok(body) = teardrop(PathBuilder::fill(), area, 0.).build() else {
+                return;
+            };
+            window.paint_path(body, color);
+            if let Ok(sheen) = teardrop(PathBuilder::fill(), area, 0.).build() {
+                window.paint_path(
+                    sheen,
+                    linear_gradient(
+                        180.,
+                        linear_color_stop(pm_shell::kit::ink(0xffffff, 0.14), 0.),
+                        linear_color_stop(pm_shell::kit::ink(0xffffff, 0.), 0.7),
+                    ),
+                );
+            }
+            if let Ok(edge) = teardrop(PathBuilder::stroke(px(1.)), area, 0.5).build() {
+                window.paint_path(edge, pm_shell::kit::ink(0xffffff, rim));
+            }
+            if op.detail["count"].as_u64().unwrap_or(1) <= 1 {
+                let side = f32::from(area.size.width) * 0.62;
+                let scale = window.scale_factor();
+                if let Some(image) = cut_glyph((side * scale).round() as u32, tint) {
+                    let head = area.size.width / 2.;
+                    let centre = area.origin + point(head, head);
+                    let glyph = Bounds::new(
+                        centre - point(px(side / 2.), px(side / 2.)),
+                        size(px(side), px(side)),
+                    );
+                    let _ =
+                        window.paint_image(glyph, glyph, Corners::default(), 0., image, 0, false);
+                }
             }
         }
         // The playhead pin (v1's): a flat top, straight sides and a point
@@ -9353,27 +10134,45 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
                     .shape_line(text.into(), font_size, &[run])
             };
             let mut line = shape(text.clone(), window);
-            // A clip's name ends in an ellipsis inside the clip, as in every NLE,
-            // keeping the same padding on the right as on the left.
+            let height = font_size * t.typography.dense_leading;
+            // A label longer than its room fades out over its last points
+            // (the tooltip and the accessible name keep it whole), keeping
+            // the same padding on the right as on the left.
+            let mut cut = None;
             if op.detail["truncate"] == "tail" {
-                let room = px(
-                    (b.width - (t.metrics.inset - t.metrics.inner_radius) as f64).max(0.) as f32,
-                );
-                if line.width > room {
-                    let Some(fitted) = fit_tail(text, |s| shape(s.into(), window).width <= room)
-                    else {
+                let room = (b.width - (t.metrics.inset - t.metrics.inner_radius) as f64).max(0.) as f32;
+                if f32::from(line.width) > room {
+                    let x = |i: usize| {
+                        line.platform_layout
+                            .caret_bounds(CaretPosition::attached_to_next_cluster(i), height)
+                            .map_or(0., |b| f32::from(b.origin.x))
+                    };
+                    let spans: Vec<_> = text
+                        .char_indices()
+                        .map(|(i, c)| (i..i + c.len_utf8(), x(i), x(i + c.len_utf8())))
+                        .collect();
+                    // A strip too short for three letters of its name shows
+                    // its colour alone: a letter or two names nothing.
+                    let Some(fades) = tail_fade(&spans, room, NAME_FADE, NAME_LEAST) else {
                         return;
                     };
-                    // A strip too short for three letters of its name shows
-                    // its colour alone: one letter and an ellipsis names
-                    // nothing.
-                    if fitted.chars().count() < NAME_LEAST + 1 {
-                        return;
-                    }
-                    line = shape(fitted, window);
+                    let base = run.color;
+                    let runs: Vec<TextRun> = fades
+                        .into_iter()
+                        .map(|(range, alpha)| TextRun {
+                            len: range.len(),
+                            color: {
+                                let mut c = base;
+                                c.alpha *= alpha;
+                                c
+                            },
+                            ..run.clone()
+                        })
+                        .collect();
+                    line = window.text_system().shape_line(text.clone().into(), font_size, &runs);
+                    cut = Some(room);
                 }
             }
-            let height = font_size * t.typography.dense_leading;
             let y = b.y + (b.height - f32::from(height) as f64) / 2.;
             // Centred labels (the ruler's) keep clear of `minX`.
             let x = if op.detail["align"] == "center" {
@@ -9384,7 +10183,22 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
             } else {
                 b.x
             };
-            let _ = line.paint(at(x, y.max(b.y)), height, TextAlign::Left, None, window, cx);
+            let origin = at(x, y.max(b.y));
+            match cut {
+                // Nothing past the room: the fade has ended there.
+                Some(room) => window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: Bounds::new(at(b.x, b.y), size(px(room), px(b.height as f32))),
+                        ..Default::default()
+                    }),
+                    |window| {
+                        let _ = line.paint(origin, height, TextAlign::Left, None, window, cx);
+                    },
+                ),
+                None => {
+                    let _ = line.paint(origin, height, TextAlign::Left, None, window, cx);
+                }
+            }
         }
         _ => {}
     };
@@ -9399,21 +10213,31 @@ fn paint(op: &Op, origin: Point<Pixels>, t: &Tokens, window: &mut Window, cx: &m
         None => draw(window, cx),
     }
 }
-/// The longest start of `text` that, with a trailing ellipsis, `fits`; none when
-/// not even one character does.
-pub(crate) fn fit_tail(text: &str, mut fits: impl FnMut(&str) -> bool) -> Option<String> {
-    let ends: Vec<usize> = text.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
-    let candidate = |n: usize| format!("{}…", text[..ends[n - 1]].trim_end());
-    let (mut keep, mut over) = (0, ends.len());
-    while keep + 1 < over {
-        let mid = (keep + over) / 2;
-        if fits(&candidate(mid)) {
-            keep = mid;
-        } else {
-            over = mid;
+/// A label too long for `room` fades out over its last `fade` points instead
+/// of ending in an ellipsis: each character's alpha by where its middle
+/// stands (whole before the fade, gone past the room), as runs of equal
+/// alpha. `spans` are the characters' byte ranges and left and right x.
+/// None when fewer than `least` characters read (half or more opaque).
+pub(crate) fn tail_fade(
+    spans: &[(std::ops::Range<usize>, f32, f32)],
+    room: f32,
+    fade: f32,
+    least: usize,
+) -> Option<Vec<(std::ops::Range<usize>, f32)>> {
+    let alpha = |l: f32, r: f32| ((room - (l + r) / 2.) / fade).clamp(0., 1.);
+    if spans.iter().filter(|(_, l, r)| alpha(*l, *r) >= 0.5).count() < least {
+        return None;
+    }
+    let mut out: Vec<(std::ops::Range<usize>, f32)> = vec![];
+    for (range, l, r) in spans {
+        // Sixteen steps: finer than the eye reads on a few letters.
+        let a = (alpha(*l, *r) * 16.).round() / 16.;
+        match out.last_mut() {
+            Some((last, b)) if *b == a && last.end == range.start => last.end = range.end,
+            _ => out.push((range.clone(), a)),
         }
     }
-    (keep > 0).then(|| candidate(keep))
+    Some(out)
 }
 fn point_of(value: &serde_json::Value) -> Option<(f64, f64)> {
     Some((value.get(0)?.as_f64()?, value.get(1)?.as_f64()?))
@@ -9523,6 +10347,55 @@ mod cull_tests {
 
 /// The playhead pin in `area` (v1's 11 pt pentagon: the shoulders sit at
 /// six elevenths of its height, then the sides meet in a point).
+/// A cut marker's teardrop in `area` on `path` (a fill or a stroke): a round
+/// head as wide as the area, its point at the foot, inset by `inset` (a
+/// rim's half width).
+fn teardrop(mut path: PathBuilder, area: Bounds<Pixels>, inset: f32) -> PathBuilder {
+    let w = f32::from(area.size.width);
+    let r = w / 2. - inset;
+    let (cx, cy) = (
+        f32::from(area.origin.x) + w / 2.,
+        f32::from(area.origin.y) + w / 2.,
+    );
+    let tip = f32::from(area.origin.y + area.size.height) - inset;
+    // Where the point's sides meet the head, tangent to it.
+    let d = (tip - cy).max(r + 0.5);
+    let cos = r / d;
+    let sin = (1. - cos * cos).sqrt();
+    let (tx, ty) = (r * sin, cy + r * cos);
+    path.move_to(point(px(cx), px(tip)));
+    path.line_to(point(px(cx + tx), px(ty)));
+    path.arc_to(
+        point(px(r), px(r)),
+        px(0.),
+        true,
+        false,
+        point(px(cx - tx), px(ty)),
+    );
+    path.close();
+    path
+}
+
+/// Cut glyphs made so far, by (side, colour).
+type CutGlyphs = std::collections::HashMap<(u32, u32), Option<Arc<RenderImage>>>;
+/// The scissors, turned to cut sideways, tinted `color` at `side` pixels.
+fn cut_glyph(side: u32, color: u32) -> Option<Arc<RenderImage>> {
+    thread_local! {
+        static CUT: RefCell<CutGlyphs> = RefCell::default();
+    }
+    CUT.with(|c| {
+        c.borrow_mut()
+            .entry((side, color))
+            .or_insert_with(|| {
+                let glyph = pm_shell::icons::glyph("scissors")?;
+                let pixels = pm_shell::icons::tinted_bgra(glyph, side, color, 90.)?;
+                let image = image::RgbaImage::from_raw(side, side, pixels)?;
+                Some(Arc::new(RenderImage::new([image::Frame::new(image)])))
+            })
+            .clone()
+    })
+}
+
 fn playhead_pin(area: Bounds<Pixels>) -> PathBuilder {
     let (l, r) = (area.origin.x, area.origin.x + area.size.width);
     let (top, bottom) = (area.origin.y, area.origin.y + area.size.height);

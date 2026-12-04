@@ -30,9 +30,14 @@ const STRETCH: f64 = 0.6;
 const GAP: f64 = 0.6;
 /// Context either side of a word read again from its own recording.
 const CONTEXT: f64 = 0.3;
-/// Verdicts of joins heard in this process, by what was heard (the window's
-/// sound and the words expected in it); the last 512.
-static HEARD: std::sync::Mutex<Vec<(u64, Value)>> = std::sync::Mutex::new(Vec::new());
+/// A window's words heard before (by the window's sound, the words expected
+/// in it and [`HEARING`]), kept in the profile's media cache so the same
+/// audio gets the same verdict in every review and every session (w233: joins
+/// nobody touched flipped clean and clipped between reviews).
+const HEARING: &str = "listen-7";
+/// Words heard this near the composition's start (seconds) have little sound
+/// before them (w233: "today" at 0.63 s was flagged at three different edges).
+pub const START_CONTEXT: f64 = 1.;
 
 /// A clip whose words can be expected: its media and timing.
 pub struct Piece<'a> {
@@ -46,9 +51,12 @@ struct Played {
     path: PathBuf,
     source: (f64, f64),
 }
+/// Only the words the edit means to play: a word a recorded cut removes is
+/// never expected, wherever the cut's edge sits in it (w261).
 fn played(
     pieces: &[Piece],
     words: &HashMap<PathBuf, Arc<crate::dialogue::Reading>>,
+    intent: &crate::intent::Intent,
 ) -> Vec<Played> {
     let mut out: Vec<Played> = vec![];
     for piece in pieces {
@@ -58,7 +66,7 @@ fn played(
         let c = piece.clip;
         let (s0, s1) = (c.trim, c.source(c.from + c.dur));
         for w in reading.words.iter().filter(|w| p::spoken(w)) {
-            if w.end <= s0 || w.start >= s1 {
+            if w.end <= s0 || w.start >= s1 || intent.removes(piece.path, w) {
                 continue;
             }
             let (a, b) = (w.start.max(s0), w.end.min(s1));
@@ -94,6 +102,35 @@ fn played(
     });
     out
 }
+/// Under the loudest voice of its file by this much (dB), a word's voice is
+/// a quieter one: off-mic, across the room.
+const QUIETER_VOICE_DB: f64 = 6.;
+/// How far (dB) the voice saying `word` (played in [a, b], composition
+/// seconds) sits under its file's loudest voice, when it is a quieter one.
+fn quieter_voice(
+    played: &[Played],
+    words: &HashMap<PathBuf, Arc<crate::dialogue::Reading>>,
+    a: f64,
+    b: f64,
+    word: &str,
+) -> Option<f64> {
+    let w = played
+        .iter()
+        .find(|w| w.said.start < b && w.said.end > a && p::token(&w.said.text) == p::token(word))?;
+    let value = &words.get(&w.path)?.value;
+    let levels: Vec<f64> = value["speakers"]["levelsDb"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    let loudest = levels.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let speaker = value["words"].as_array()?.iter().find_map(|x| {
+        let start = x.get(1)?.as_f64()?;
+        ((start - w.source.0).abs() < 0.005).then(|| x.get(3)?.as_u64()).flatten()
+    })? as usize;
+    let by = loudest - levels.get(speaker)?;
+    (levels.len() > 1 && by >= QUIETER_VOICE_DB).then_some(by)
+}
 /// The composition's mix over each span (composition seconds), 16 kHz mono.
 fn render(
     published: &Published,
@@ -121,16 +158,20 @@ fn render(
             &resolver,
         )
         .map_err(|e| e.to_string())?;
-        let mut mixer = pm_audio::Mixer::new(
-            pm_audio::MixFormat::stereo(MIX),
-            published.snapshot.document.clone(),
-            Arc::new(graph),
-            pm_eval::Evaluator::new(),
-            cache.clone(),
-        );
+        let graph = Arc::new(graph);
         spans
             .iter()
             .map(|&(a, b)| {
+                // Each window from a mixer of its own, so its samples depend
+                // on the composition alone, never on the window rendered
+                // before it.
+                let mut mixer = pm_audio::Mixer::new(
+                    pm_audio::MixFormat::stereo(MIX),
+                    published.snapshot.document.clone(),
+                    graph.clone(),
+                    pm_eval::Evaluator::new(),
+                    cache.clone(),
+                );
                 let (first, end) = (
                     (a * f64::from(MIX)).round() as i64,
                     (b * f64::from(MIX)).round() as i64,
@@ -172,13 +213,26 @@ pub fn joins(
     duration: f64,
     pieces: &[Piece],
     words: &HashMap<PathBuf, Arc<crate::dialogue::Reading>>,
+    intent: &crate::intent::Intent,
     joins: &mut [Value],
 ) -> Value {
     let started = Instant::now();
     if joins.is_empty() {
         return json!({"joins": 0, "ms": 0});
     }
-    let played = played(pieces, words);
+    let played = played(pieces, words, intent);
+    // Every join of the composition (a piece of a media meeting another that
+    // skips its source), whether or not it is listened to now.
+    let mut cuts_at: Vec<f64> = vec![];
+    for p in pieces {
+        let end = p.clip.from + p.clip.dur;
+        let skips = pieces.iter().any(|q| {
+            q.path == p.path && (q.clip.from - end).abs() < 1e-3 && (q.clip.trim - p.clip.source(end)).abs() > 1e-3
+        });
+        if skips {
+            cuts_at.push(end);
+        }
+    }
     // Each window: a second either side of the cut, out to a gap.
     let windows: Vec<(f64, f64)> = joins
         .iter()
@@ -196,6 +250,22 @@ pub fn joins(
             (a, b)
         })
         .collect();
+    // Each join's own stretch of the window: never past the joins either
+    // side (w247: restoring a pause cut 0.6 s before an "and" join changed
+    // that join's window, and its verdict flipped clean to clipped). The
+    // verdict is kept by the sound and words of its own two pieces, so a
+    // change elsewhere in the edit keeps it; the ear still hears the whole
+    // window for context.
+    let own: Vec<(f64, f64)> = joins
+        .iter()
+        .zip(&windows)
+        .map(|(j, &(a, b))| {
+            let at = j["at"].as_f64().unwrap_or(0.);
+            let lo = cuts_at.iter().copied().filter(|&c| c < at - 1e-3 && c > a).fold(a, f64::max);
+            let hi = cuts_at.iter().copied().filter(|&c| c > at + 1e-3 && c < b).fold(b, f64::min);
+            (lo, hi)
+        })
+        .collect();
     let lap = Instant::now();
     let sound = match render(published, profile, comp, &windows) {
         Ok(s) => s,
@@ -206,63 +276,91 @@ pub fn joins(
     let render_ms = ms(lap);
     // A join heard before, with the same sound around it and the same words
     // expected, keeps its verdict: a later review hears only what changed
-    // (w227: every pass took about 11 s).
-    let keys: Vec<u64> = windows
+    // (w227: every pass took about 11 s), and the same audio always gets the
+    // same verdict (w233). The sound is keyed at 16-bit depth, so a
+    // difference no one can hear doesn't make a new verdict.
+    let store = crate::media::cache_root(profile).join("listen");
+    let keys: Vec<String> = windows
         .iter()
+        .zip(&own)
         .zip(&sound)
         .zip(joins.iter())
-        .map(|((&(a, b), pcm), join)| {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            for x in pcm {
-                x.to_bits().hash(&mut h);
+        .map(|(((&(wa, _), &(a, b)), pcm), join)| {
+            let mut h = blake3::Hasher::new();
+            h.update(HEARING.as_bytes());
+            let (i, k) = (((a - wa) * RATE).round().max(0.) as usize, ((b - wa) * RATE).round().max(0.) as usize);
+            for x in &pcm[i.min(pcm.len())..k.min(pcm.len())] {
+                h.update(&((x.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes());
             }
-            ((join["at"].as_f64().unwrap_or(0.) - a) * 1000.)
-                .round()
-                .to_bits()
-                .hash(&mut h);
+            let ms = |t: f64| ((t * 1000.).round() as i64).to_le_bytes();
+            h.update(&ms(join["at"].as_f64().unwrap_or(0.) - a));
             for w in played.iter().filter(|w| w.said.start < b && w.said.end > a) {
-                w.said.text.hash(&mut h);
-                ((w.said.start - a) * 1000.).round().to_bits().hash(&mut h);
-                ((w.said.kept) * 1000.).round().to_bits().hash(&mut h);
+                h.update(w.said.text.as_bytes());
+                h.update(&ms(w.said.start - a));
+                h.update(&ms(w.said.end - a));
+                h.update(&ms(w.said.kept));
             }
-            h.finish()
+            h.update(join["gone"].to_string().as_bytes());
+            h.update(join["owed"].to_string().as_bytes());
+            h.update(join["audio"]["breaths"].to_string().as_bytes());
+            h.update(join["audio"]["clicks"].to_string().as_bytes());
+            h.finalize().to_hex()[..32].to_owned()
         })
         .collect();
-    let cached: Vec<Option<Value>> = {
-        let heard = HEARD.lock().unwrap_or_else(|e| e.into_inner());
-        keys.iter()
-            .map(|k| heard.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()))
-            .collect()
-    };
+    let cached: Vec<Option<Value>> = keys
+        .iter()
+        .map(|k| {
+            std::fs::read(store.join(format!("{k}.json")))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+        })
+        .collect();
     let reused = cached.iter().filter(|c| c.is_some()).count();
-    // One job: every window not heard before, a little silence between.
+    // Each window not heard before is heard on its own, with a little
+    // silence either side: what a window hears never depends on the other
+    // windows of the review (one job for all of them chunked them
+    // differently whenever any join changed).
     let lap = Instant::now();
     let gap = vec![0f32; (GAP * RATE) as usize];
-    let mut batch = vec![];
-    let mut offsets = vec![f64::NAN; sound.len()];
+    let mut heard_by: Vec<Vec<Word>> = vec![vec![]; sound.len()];
     for (k, s) in sound.iter().enumerate() {
         if cached[k].is_some() {
             continue;
         }
-        batch.extend_from_slice(&gap);
-        offsets[k] = batch.len() as f64 / RATE;
-        batch.extend_from_slice(s);
-    }
-    batch.extend_from_slice(&gap);
-    let heard_all = if reused == joins.len() {
-        vec![]
-    } else {
-        match transcription::hear(batch, Arc::new(AtomicBool::new(false))) {
-            Ok(w) => w,
+        let mut one = Vec::with_capacity(s.len() + 2 * gap.len());
+        one.extend_from_slice(&gap);
+        one.extend_from_slice(s);
+        one.extend_from_slice(&gap);
+        match transcription::hear(one, Arc::new(AtomicBool::new(false))) {
+            Ok(w) => heard_by[k] = w,
             Err(e) => {
                 return json!({"joins": joins.len(), "error": format!("Listening needs the speech model: {e}")});
             }
         }
-    };
+    }
     let hear_ms = ms(lap);
     let lap = Instant::now();
     let aligner = transcription::word_aligner();
+    // Each new window's emissions, six windows at a time (w242: the
+    // aligner ran window after window, about 1 s a join, 90% of a review
+    // with listen).
+    let mut ems: Vec<Option<pm_transcribe::align::Emissions>> = Vec::with_capacity(sound.len());
+    if let Some(a) = aligner.as_deref() {
+        for (chunk, base) in sound.chunks(6).zip((0..).step_by(6)) {
+            let part: Vec<Option<pm_transcribe::align::Emissions>> = std::thread::scope(|s| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(j, pcm)| {
+                        let need = cached[base + j].is_none();
+                        s.spawn(move || need.then(|| a.emissions(pcm)))
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap_or(None)).collect()
+            });
+            ems.extend(part);
+        }
+    }
     let mut counts: HashMap<String, usize> = HashMap::new();
     for (k, join) in joins.iter_mut().enumerate() {
         let (a, b) = windows[k];
@@ -271,16 +369,16 @@ pub fn joins(
             None => {
                 let at = join["at"].as_f64().unwrap_or(0.) - a;
                 let len = sound[k].len() as f64 / RATE;
-                let mut heard: Vec<Word> = heard_all
+                let mut heard: Vec<Word> = heard_by[k]
                     .iter()
                     .filter(|w| {
-                        let mid = (w.start + w.end) / 2. - offsets[k];
+                        let mid = (w.start + w.end) / 2. - GAP;
                         (-0.05..len + 0.05).contains(&mid)
                     })
                     .map(|w| Word {
                         text: w.text.clone(),
-                        start: (w.start - offsets[k]).max(0.),
-                        end: (w.end - offsets[k]).min(len),
+                        start: (w.start - GAP).max(0.),
+                        end: (w.end - GAP).min(len),
                         confidence: w.confidence,
                     })
                     .collect();
@@ -297,10 +395,16 @@ pub fn joins(
                     })
                     .collect();
                 let mut unplaced: Vec<String> = vec![];
+                let mut second: Vec<Word> = vec![];
                 let mut fits = vec![None; expected.len()];
                 let mut reference: Vec<Option<LetterFit>> = vec![None; expected.len()];
                 if let Some(aligner) = &aligner {
-                    let em = aligner.emissions(&sound[k]);
+                    let em = match ems.get_mut(k).and_then(Option::take) {
+                        Some(em) => em,
+                        None => aligner.emissions(&sound[k]),
+                    };
+                    // The second ear: what the aligner's own model hears here, given no words.
+                    second = align::greedy(&em);
                     align::refine(&em, &mut heard);
                     let texts: Vec<&str> = expected.iter().map(|w| w.text.as_str()).collect();
                     fits = align::letter_fits(&em, &texts);
@@ -368,6 +472,7 @@ pub fn joins(
                     .flatten()
                     .filter_map(|x| Some(at + x["at"].as_f64()?))
                     .collect();
+                let gone: Vec<String> = join["gone"].as_array().into_iter().flatten().filter_map(|g| g.as_str().map(str::to_owned)).collect();
                 let mut v = l::verdict(&l::Join {
                     at,
                     expected: &expected,
@@ -376,19 +481,150 @@ pub fn joins(
                     reference: &reference,
                     breaths: &breaths,
                     clicks: &clicks,
+                    gone: &gone,
                 });
                 if !unplaced.is_empty() {
                     v["unplaced"] = json!(unplaced);
                 }
-                let mut heard = HEARD.lock().unwrap_or_else(|e| e.into_inner());
-                if heard.len() >= 512 {
-                    heard.remove(0);
+                if aligner.is_some() {
+                    v["secondEar"] = l::second_ear(&expected, at, &second);
+                    // The text judge (w257): both ears' words set against
+                    // every word the edit keeps, in order, by their letters;
+                    // the read's times only break ties between repeats.
+                    // The words the cut took without naming them are meant
+                    // too, at the join: not hearing them is a word lost.
+                    let mut meant: Vec<pm_transcribe::verify::Meant> = played
+                        .iter()
+                        .map(|w| pm_transcribe::verify::Meant { text: w.said.text.clone(), at: w.said.start - a })
+                        .collect();
+                    let owed = join["owed"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                    let place = meant.partition_point(|m| m.at < at - 1e-4);
+                    meant.splice(place..place, owed.map(|t| pm_transcribe::verify::Meant { text: t.to_owned(), at }));
+                    v["text"] = l::by_text(&meant, &heard, &second, at);
+                    // A word both ears pass over is held to its letters too
+                    // (the listener's test): forced onto this window's
+                    // sound, against the same word in its own recording.
+                    // Letters that fit nearly as well are in the sound (a
+                    // name, a quieter voice): unsure, not the verdict.
+                    let lost = v["text"]["verdict"].as_str().is_some_and(|t| ["clipped:", "missing:", "garbled"].iter().any(|k| t.starts_with(k)));
+                    let said: Vec<String> = v["text"]["ear"]["meant"].as_str().unwrap_or("").split_whitespace().map(p::token).collect();
+                    if lost && let Some(aligner) = &aligner {
+                        let near = |i: usize| (expected[i].start.max(at) - expected[i].end.min(at)).max(0.);
+                        let mut held = vec![];
+                        for word in &said {
+                            let Some(i) = (0..expected.len()).filter(|&i| p::token(&expected[i].text) == *word).min_by(|&x, &y| near(x).total_cmp(&near(y))) else { continue };
+                            let Some(fit) = fits.get(i).copied().flatten() else { continue };
+                            let w = here[i];
+                            let Some(pcm) = crate::dialogue::pcm(&w.path, (w.source.0 - CONTEXT).max(0.), w.source.1 + CONTEXT) else { continue };
+                            if let Some(own) = align::letter_fits(&aligner.emissions(&pcm), &[w.said.text.as_str()])[0] {
+                                held.push((word.clone(), fit.score, own.score));
+                            }
+                        }
+                        if !held.is_empty() && held.iter().all(|(_, here, own)| *here >= own - l::DROP) {
+                            let t = v["text"]["verdict"].clone();
+                            v["text"]["unsure"] = t;
+                            v["text"]["verdict"] = json!("clean");
+                            v["text"]["letters"] = json!(held.iter().map(|(w, h, o)| json!({"word": w, "here": (f64::from(*h) * 100.).round() / 100., "recording": (f64::from(*o) * 100.).round() / 100.})).collect::<Vec<_>>());
+                        }
+                    }
                 }
-                heard.push((keys[k], v.clone()));
+                v["discontinuity"] = l::discontinuity(&sound[k], at);
+                if std::fs::create_dir_all(&store).is_ok() {
+                    let path = store.join(format!("{}.json", keys[k]));
+                    let tmp = path.with_extension("tmp");
+                    if std::fs::write(&tmp, v.to_string()).is_ok() {
+                        let _ = std::fs::rename(&tmp, &path);
+                    }
+                }
                 v
             }
         };
         v["window"] = json!([r2(a), r2(b)]);
+        // One verdict per join (w231): the ear, the second ear, the levels
+        // and the words, each said, with whether they agree.
+        let ear = v["verdict"].as_str().unwrap_or("clean").to_owned();
+        // A join cut at a dip or on the same word sits in sound by design:
+        // the levels don't judge it.
+        // (A fade over another voice, `overlap`, is no dip: levels judge it.)
+        // A run-in cut (a filler cut where it runs into a kept word) sits in
+        // sound by design too: the ears judge it.
+        let tight = join["tight"].is_object() && (join["tight"]["overlap"] != true || join["tight"]["runIn"] == true);
+        let edge = |side: &str| join["edgeInWord"][side].as_str().filter(|_| !tight).map(str::to_owned);
+        let (out_w, in_w) = (edge("out"), edge("in"));
+        let doubled = join["doubled"].as_str().map(str::to_owned);
+        let (one, judges) = l::one_verdict(&ear, &v["words"], &v["secondEar"], [out_w.as_deref(), in_w.as_deref()], doubled.as_deref(), &v["discontinuity"]);
+        v["ear"] = json!(ear);
+        // Both ears, by text, hear a word lost, doubled or left at the cut
+        // that the judges by time called clean: the words stand (w257: the
+        // read's times put "150,000" a second away, and every judge by time
+        // agreed with them).
+        let (one, judges) = match v["text"]["verdict"].as_str().filter(|t| *t != "clean") {
+            Some(t) if one == "clean" => {
+                let mut j = judges;
+                j["text"] = json!(t);
+                j["agree"] = json!(false);
+                j["why"] = json!(format!("by text: both ears' words, set against the words the edit keeps, find “{}” where the edit means “{}” at the cut", v["text"]["ear"]["heard"].as_str().unwrap_or(""), v["text"]["ear"]["meant"].as_str().unwrap_or("")));
+                (t.to_owned(), j)
+            }
+            _ => {
+                let mut j = judges;
+                j["text"] = v["text"]["verdict"].clone();
+                if let Some(u) = v["text"]["unsure"].as_str() {
+                    j["textUnsure"] = json!(u);
+                }
+                (one, j)
+            }
+        };
+        // A word of a quieter voice than the file's main one (w237: an
+        // interviewer's line under the guest's mic was heard "clipped"): the
+        // speech model hears that voice poorly, so its losing the word is no
+        // clip unless the levels put the edge in it.
+        let (one, mut judges) = match one.strip_prefix("clipped:") {
+            Some(word) if judges["levels"] == "clean" => match quieter_voice(&played, words, a, b, word) {
+                Some(by) => {
+                    v["quieterVoice"] = json!(format!("“{word}” is a voice {by:.0} dB under the main one, which the speech model hears poorly; the levels don't put the edge in it"));
+                    v["confidence"] = json!(0.35);
+                    let mut j = judges;
+                    j["unsure"] = json!(one);
+                    j["why"] = json!("a quieter voice: the speech model's miss is no clip, and the levels don't put the edge in it");
+                    ("clean".to_owned(), j)
+                }
+                None => (one, judges),
+            },
+            _ => (one, judges),
+        };
+        if let Some(u) = judges["unsure"].as_str() {
+            v["unsure"] = json!(format!("{u}: by the letter fits alone; the speech model hears the word and the levels don't put the edge in it"));
+            v["confidence"] = json!(0.35);
+        }
+        // A word in the composition's first second has little sound before it
+        // to be heard against (w233: "today" at 0.63 s): a clip there that
+        // only the speech model heard, with the levels clean, is a weak call.
+        if let Some(word) = one.strip_prefix("clipped:") {
+            let first = played.iter().find(|w| w.said.start < START_CONTEXT && w.said.end > a && w.said.start < b && p::token(&w.said.text) == p::token(word));
+            if let Some(w) = first.filter(|_| judges["levels"] == "clean") {
+                v["confidence"] = json!(v["confidence"].as_f64().unwrap_or(0.6).min(0.5));
+                v["nearStart"] = json!(format!("{} s from the composition's start: the ear hears little before it", r2(w.said.start)));
+            }
+        }
+        // A word inside the cut's span that the cut doesn't name is a word
+        // the edit keeps whose sound the cut took (w261: "the earth. flew
+        // F-22s" graded clean while the join's own lists had "I" gone): lost
+        // by construction, whatever the ears made of the join.
+        let owed: Vec<&str> = join["owed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let (one, judges) = match owed.first() {
+            Some(w) if !one.starts_with("missing:") && !one.starts_with("clipped:") => {
+                let mut j = judges;
+                j["owed"] = json!(owed);
+                j["agree"] = json!(false);
+                j["why"] = json!(format!("the cut takes “{}”, which it doesn't name: the edit keeps it, and its sound is cut", owed.join(" ")));
+                v["confidence"] = json!(1.0);
+                (format!("missing:{w}"), j)
+            }
+            _ => (one, judges),
+        };
+        v["verdict"] = json!(one);
+        v["judges"] = judges;
         let verdict = v["verdict"].as_str().unwrap_or("clean").to_owned();
         *counts
             .entry(verdict.split(':').next().unwrap_or("clean").to_owned())
@@ -401,6 +637,14 @@ pub fn joins(
                     v["heard"].as_str().unwrap_or("")
                 ),
                 "doubled" => format!("heard: “{word}” plays on both sides of the cut"),
+                "missing" => format!(
+                    "heard: “{word}” is gone at the cut, a word the edit keeps (heard “{}”)",
+                    v["text"]["ear"]["heard"].as_str().unwrap_or("")
+                ),
+                "left" => format!(
+                    "heard: “{word}” still plays at the cut, a word the cut removes (heard “{}”): its sound sits outside the range cut (pm.media.locate finds it)",
+                    v["heard"].as_str().unwrap_or("")
+                ),
                 "garbled" => format!(
                     "heard: the words at the cut come out as “{}”, not “{}”",
                     v["heard"].as_str().unwrap_or(""),

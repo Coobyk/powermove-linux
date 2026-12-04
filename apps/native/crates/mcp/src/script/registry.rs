@@ -338,7 +338,7 @@ pub fn generate(state: &StateSnapshot, project: Option<&str>) -> Registry {
     paths.dedup();
     let _ = writeln!(
         d,
-        "/** Layer properties: transform channels, and `c.` content channels of the layer's type (c.gain on clips, c.color on solids, c.size on text…). */\ntype PropertyPath = {};",
+        "/** Layer properties: transform channels, and `c.` content channels of the layer's type (c.gain on audio clips, c.audioGain on a video clip's sound, c.color on solids, c.size on text…). */\ntype PropertyPath = {};",
         union(paths.iter().copied())
     );
     let catalog = crate::catalog::catalog();
@@ -377,6 +377,7 @@ pub fn generate(state: &StateSnapshot, project: Option<&str>) -> Registry {
         declarations: d,
         data: json!({"effects": effect_rows, "transitions": transition_rows, "presets": presets,
             "properties": paths, "layerTypes": layer_types,
+            "captionStyleKeys": caption_styles()["default"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
             "compositionTools": crate::catalog::COMPOSITION_TOOLS}),
     }
 }
@@ -393,7 +394,6 @@ const NOT_ANIMATABLE: &[&str] = &[
     "c.points",
     "c.shape",
     "c.version",
-    "c.text",
     "c.font",
     "c.embeddedAudio",
 ];
@@ -439,6 +439,9 @@ fn caption_style() -> String {
             });
         let _ = writeln!(out, "  /** default {value} */\n  {key}?: {ty};");
     }
+    out.push_str(
+        "  /** Blur of a soft dark shadow under the words, px; default 0 (none). captions.place and generate add one where the picture behind is too light or busy for the text. */\n  shadow?: number;\n  /** Opacity of a dark plate behind the block, percent; default 0 (none). Added where even a shadow would not make the text readable. */\n  backplate?: number;\n",
+    );
     out.push('}');
     out
 }

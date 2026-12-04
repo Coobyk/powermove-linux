@@ -13,10 +13,10 @@ const SCRIPT_WAIT: Duration = Duration::from_secs(5);
 pub const SHOW: &str = "script.show";
 /// The pseudo-call `pm.state` makes: a small scratchpad kept per project and agent run.
 pub const STATE: &str = "script.state";
-/// The pseudo-call `pm.result` makes: the last oversized returned value.
+/// The pseudo-call `pm.result` makes: the last returned value.
 pub const RESULT: &str = "script.result";
 /// One page of an oversized returned value, leaving room for logs.
-const RESULT_PAGE_BYTES: usize = 12 * 1024;
+const RESULT_PAGE_BYTES: usize = pm_runtime_v8::OUTPUT_BYTES * 3 / 4;
 /// The pseudo-call `pm.ui` makes for what no tool answers: the stored keymap,
 /// the app's settings as data, and `present` (acting in the person's view on
 /// their explicit ask).
@@ -25,11 +25,22 @@ pub const UI: &str = "script.ui";
 const PRESENT_MAX: usize = 32;
 /// The pseudo-call `pm.skills` makes: the editing skills every agent shares.
 pub const SKILLS: &str = "script.skills";
+/// The pseudo-call a join card makes: a PNG drawn from the levels and words
+/// the script read (see `crate::join_card`), kept as a frame.
+pub const CARD: &str = "script.card";
+/// The pseudo-call `pm.progress` makes: a line on the call's progress
+/// channel while the script runs (dropped when nothing listens).
+pub const PROGRESS: &str = "script.progress";
 /// The most images one script hands back with its result.
 const SHOWN_MAX: usize = 16;
 /// Byte and entry caps for `pm.state`.
 const STATE_MAX_BYTES: usize = 64 * 1024;
 const STATE_MAX_KEYS: usize = 128;
+/// A `pm.state` value over this is kept whole beside the state, which holds
+/// a reference to it (`STORED`); one value keeps at most `STATE_VALUE_MAX_BYTES`.
+const STATE_INLINE_BYTES: usize = 8 * 1024;
+const STATE_VALUE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const STORED: &str = "$pmStored";
 /// Byte and entry caps for `KEPT_READS` (LRU).
 const KEPT_MAX_BYTES: usize = 32 * 1024 * 1024;
 const KEPT_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
@@ -251,6 +262,16 @@ impl McpSession {
     /// The key of a read of an asset's own file that may be kept: the tool,
     /// its arguments and the file's fingerprint. None for anything else.
     pub(crate) fn read_key(&self, name: &str, args: &Value) -> Option<String> {
+        // Rendered frames while the project stands as it was (w234: ten
+        // review frames took 7.8 s, every review): the project's revision
+        // and its open composition name the picture.
+        if name == "render_frames" {
+            let project = self.active.as_ref()?.project.clone()?;
+            let host = self.host.lock().ok()?;
+            let revision = host.revision(&project).ok()?;
+            let open = host.read_document(&project).ok()?["compId"].as_str()?.to_owned();
+            return Some(format!("{name}\n{project}\n{revision}\n{open}\n{args}"));
+        }
         if !KEPT_READS.contains(&name)
             || args.get("layerId").is_some()
             || args["target"] == "composition"
@@ -265,7 +286,11 @@ impl McpSession {
             .to_owned();
         let mut args = args.clone();
         args.as_object_mut()?.remove("_waitMs");
-        Some(format!("{name}\n{fingerprint}\n{args}"))
+        // Who says what as corrected on the media (pm.media.assignSpeaker)
+        // is part of a transcription's answer (w262: a kept read went on
+        // naming the old speakers after every correction).
+        let assigned = if name == "transcribe_media" { document["assets"][asset]["speakers"].to_string() } else { String::new() };
+        Some(format!("{name}\n{fingerprint}\n{assigned}\n{args}"))
     }
 
     /// `pm.show(...)`: images the script hands back with its result, resolved
@@ -275,23 +300,29 @@ impl McpSession {
         let ids = args["ids"].as_array().ok_or_else(|| {
             Error::invalid("Show frames that pm.look or pm.media returned.")
         })?;
-        for id in ids {
+        let labels = args["labels"].as_array();
+        // Past the cap the rest are left out with a warning: showing never
+        // fails the script (w242: a 17th frame rolled back a whole edit).
+        let mut dropped = 0;
+        for (k, id) in ids.iter().enumerate() {
             if self.script_shown.len() >= SHOWN_MAX {
-                return Err(Error::invalid(format!(
-                    "A script hands back at most {SHOWN_MAX} images."
-                )));
+                dropped += 1;
+                continue;
             }
-            let Some(id) = id.as_str() else {
-                return Err(Error::invalid(
-                    "Show frames that pm.look or pm.media returned.",
-                ));
+            let Some(image) = id.as_str().and_then(|id| frames.get(id)) else {
+                dropped += 1;
+                continue;
             };
-            let Some(image) = frames.get(id) else {
-                return Err(Error::invalid(
-                    "Show frames that pm.look or pm.media returned.",
-                ));
-            };
+            let mut image = image;
+            if let Some(label) = labels.and_then(|l| l.get(k)).and_then(Value::as_str) {
+                image["__label"] = json!(label);
+            }
             self.script_shown.push(image);
+        }
+        self.script_not_shown += dropped;
+        if dropped > 0 {
+            return Ok(json!({"shown": self.script_shown.len(), "dropped": dropped,
+                "warning": format!("pm.show: {dropped} frame(s) not shown; a script hands back at most {SHOWN_MAX} images, each from pm.look or pm.media.")}));
         }
         Ok(json!({"shown": self.script_shown.len()}))
     }
@@ -305,40 +336,72 @@ impl McpSession {
                     .as_str()
                     .ok_or_else(|| Error::invalid("pm.state.get requires a string key."))?;
                 match self.script_state.get(key) {
+                    // A value kept by reference: read back whole.
+                    Some(value) if value[STORED].is_string() => {
+                        let id = value[STORED].as_str().unwrap_or_default();
+                        match self.host.lock().ok().and_then(|h| h.state_value(id)) {
+                            Some(whole) => Ok(json!({"found": true, "value": whole})),
+                            None => Ok(json!({"found": false, "warning": format!("pm.state.get(\"{key}\"): the large value kept for it is gone (kept in the profile for this run); read it again.")})),
+                        }
+                    }
                     Some(value) => Ok(json!({"found": true, "value": value})),
                     None => Ok(json!({"found": false})),
                 }
             }
             Some("set") => {
-                let key = args["key"]
-                    .as_str()
-                    .filter(|k| !k.is_empty() && k.len() <= 128)
-                    .ok_or_else(|| {
-                        Error::invalid("pm.state.set requires a nonempty key up to 128 bytes.")
-                    })?;
-                let value = args
-                    .get("value")
-                    .cloned()
-                    .ok_or_else(|| Error::invalid("pm.state.set requires a JSON value."))?;
+                // A bookkeeping call never fails the script it is in (w242:
+                // a set over the cap rolled back three reels): what cannot
+                // be kept comes back as a warning, and the edits stay.
+                let soft = |m: String| Ok(json!({"ok": false, "warning": m}));
+                let Some(key) = args["key"].as_str().filter(|k| !k.is_empty() && k.len() <= 128) else {
+                    return soft("pm.state.set requires a nonempty key up to 128 bytes; nothing was kept.".into());
+                };
+                let Some(mut value) = args.get("value").cloned() else {
+                    return soft(format!("pm.state.set(\"{key}\") requires a JSON value; nothing was kept."));
+                };
+                let text = value.to_string();
+                let mut by_reference = false;
+                // A large value (a whole read, a reel) is kept whole beside
+                // the state, which holds its reference.
+                if text.len() > STATE_INLINE_BYTES {
+                    if text.len() > STATE_VALUE_MAX_BYTES {
+                        return soft(format!(
+                            "pm.state.set(\"{key}\"): the value is {} KB, more than the {} MB one key keeps; nothing was kept for it. Keep ids and your decisions: media reads are kept by the host, so read them again when needed.",
+                            text.len().div_ceil(1024),
+                            STATE_VALUE_MAX_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    let run = self
+                        .active
+                        .as_ref()
+                        .and_then(|a| Some(super::state_key(a.project.as_ref()?, a.owner.as_deref())));
+                    let id = run.and_then(|run| self.host.lock().ok()?.keep_state_value(&run, key, &text));
+                    let Some(id) = id else {
+                        return soft(format!("pm.state.set(\"{key}\"): a value over {} KB is kept beside the project, and no project is open; nothing was kept.", STATE_INLINE_BYTES / 1024));
+                    };
+                    value = json!({ STORED: id, "bytes": text.len() });
+                    by_reference = true;
+                }
                 let mut next = self.script_state.clone();
                 next.insert(key.to_owned(), value);
                 if next.len() > STATE_MAX_KEYS {
-                    return Err(Error::invalid(format!(
-                        "pm.state holds at most {STATE_MAX_KEYS} keys."
-                    )));
+                    return soft(format!("pm.state holds at most {STATE_MAX_KEYS} keys; \"{key}\" was not kept (pm.state.remove frees one)."));
                 }
-                let size = serde_json::to_string(&next)
-                    .map_err(|e| Error::invalid(e.to_string()))?
-                    .len();
+                let size = serde_json::to_string(&next).map(|t| t.len()).unwrap_or(usize::MAX);
                 if size > STATE_MAX_BYTES {
-                    return Err(Error::invalid(format!(
-                        "pm.state is limited to {} KB (got {} KB).",
+                    return soft(format!(
+                        "pm.state keeps {} KB of small values (it would be {} KB), so \"{key}\" was not kept. Values over {} KB are kept by reference and do not count; pm.state.remove frees room.",
                         STATE_MAX_BYTES / 1024,
-                        size.div_ceil(1024)
-                    )));
+                        size.div_ceil(1024),
+                        STATE_INLINE_BYTES / 1024
+                    ));
                 }
                 self.script_state = next;
-                Ok(json!({"ok": true}))
+                Ok(if by_reference {
+                    json!({"ok": true, "byReference": true, "bytes": text.len()})
+                } else {
+                    json!({"ok": true})
+                })
             }
             Some("remove") => {
                 let key = args["key"]
@@ -359,14 +422,54 @@ impl McpSession {
         }
     }
 
-    /// `pm.result`: the last script's returned value that was too big to
-    /// hand back whole, parsed (`last`) or as text pages (`page`).
+    /// `pm.result`: the last value a script returned (whole, even when it was
+    /// too big to hand back), parsed (`last`) or as text pages (`page`).
     pub(crate) fn script_result_call(&mut self, args: &Value) -> Result<Value> {
+        // A value paged on its own (pm.media.dialogue's pages): the page
+        // from a word index, and where the next begins.
+        if args["op"] == "paginate" {
+            let budget = args["budget"].as_u64().unwrap_or(RESULT_PAGE_BYTES as u64) as usize;
+            let pages = crate::pages::pages(&args["value"], budget, args["from"].as_i64());
+            let first = pages.first();
+            return Ok(json!({
+                "value": first.map(|p| p.value.clone()),
+                "words": first.and_then(|p| p.words).map(|(a, b)| json!([a, b])),
+                "next": pages.get(1).and_then(|p| p.words).map(|(a, _)| a),
+                "pages": pages.len(),
+            }));
+        }
+        // The run's kept results by id (w242: two-step slicing broke when
+        // the second script's value replaced the first's).
+        if matches!(args["op"].as_str(), Some("get" | "ids")) {
+            let kept = self
+                .active
+                .as_ref()
+                .and_then(|a| Some(super::state_key(a.project.as_ref()?, a.owner.as_deref())))
+                .and_then(|run| Some(self.host.lock().ok()?.script_results(&run)))
+                .unwrap_or_default();
+            if args["op"] == "ids" {
+                return Ok(json!({"ids": kept.iter().map(|(n, _)| n).collect::<Vec<_>>()}));
+            }
+            let want = args["id"].as_i64().unwrap_or(-1);
+            let found = if want < 0 {
+                kept.len().checked_sub(want.unsigned_abs() as usize).and_then(|i| kept.get(i))
+            } else {
+                kept.iter().find(|(n, _)| *n as i64 == want)
+            };
+            let Some((_, text)) = found else {
+                let ids: Vec<String> = kept.iter().map(|(n, _)| n.to_string()).collect();
+                return Err(Error::invalid(format!(
+                    "pm.result.get({want}): no kept result has that id (kept: {}).",
+                    if ids.is_empty() { "none yet".to_owned() } else { ids.join(", ") }
+                )));
+            };
+            return Ok(json!({"value": serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!(text))}));
+        }
         let Some(whole) = &self.script_overflow else {
             return match args["op"].as_str() {
                 Some("last") => Ok(json!({"value": null})),
                 _ => Err(Error::invalid(
-                    "No earlier script in this agent run on this project returned more than fits, so there are no pages to read.",
+                    "No earlier script in this agent run on this project returned a value, so there are no pages to read.",
                 )),
             };
         };
@@ -377,13 +480,13 @@ impl McpSession {
             Some("page") => {
                 let pages = result_pages(whole);
                 let n = args["page"].as_u64().unwrap_or(1).max(1) as usize;
-                let Some(&(from, to)) = pages.get(n - 1) else {
+                let Some(piece) = pages.get(n - 1) else {
                     return Err(Error::invalid(format!(
                         "pm.result.page({n}): the last result has {} page(s).",
                         pages.len()
                     )));
                 };
-                Ok(json!({"page": n, "pages": pages.len(), "text": &whole[from..to]}))
+                Ok(crate::pages::described(piece, n, pages.len()))
             }
             _ => Err(Error::invalid("Unknown pm.result operation.")),
         }
@@ -491,10 +594,52 @@ impl McpSession {
 
     /// The script's result as MCP content: its text, then the images it
     /// showed.
+    /// Each image is also written to the run's artifacts folder and named in
+    /// the result (`shown`: label and path), so an agent whose client
+    /// doesn't pass images on can open the file (w234: a join card came back
+    /// with no path).
     pub(crate) fn with_shown(&mut self, result: &Value) -> Vec<Value> {
-        let text = pm_model::json::to_canonical_string(&crate::model(result));
+        let mut shown = std::mem::take(&mut self.script_shown);
+        let dir = self
+            .active
+            .as_ref()
+            .and_then(|a| a.workspace.as_ref())
+            .map(|w| w.join("artifacts").join("shown"));
+        let mut listed = vec![];
+        for image in &mut shown {
+            let label = image
+                .as_object_mut()
+                .and_then(|o| o.remove("__label"))
+                .and_then(|l| l.as_str().map(str::to_owned));
+            let mut row = json!({"label": label});
+            if let Some(dir) = &dir
+                && let Some(data) = image["data"].as_str()
+            {
+                use base64::Engine as _;
+                let ext = if image["mimeType"].as_str().is_some_and(|m| m.contains("jpeg")) { "jpg" } else { "png" };
+                let path = dir.join(format!("{}.{ext}", pm_kernel::new_id("shown")));
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data)
+                    && std::fs::create_dir_all(dir).is_ok()
+                    && std::fs::write(&path, bytes).is_ok()
+                {
+                    row["path"] = json!(path);
+                }
+            }
+            listed.push(row);
+        }
+        let mut result = result.clone();
+        if !listed.is_empty() && result.is_object() {
+            result["shown"] = json!(listed);
+        }
+        // Frames pm.show left out (w251: past 16 they were dropped with the
+        // warning only in pm.show's own return): said in every result.
+        let not_shown = std::mem::take(&mut self.script_not_shown);
+        if not_shown > 0 && result.is_object() {
+            result["notShown"] = json!({"frames": not_shown, "note": format!("pm.show handed back {} image(s) and left out {not_shown}: a script returns at most {SHOWN_MAX}. Show fewer (pm.look.sheet puts many frames in one image), or show the rest in the next script.", listed.len())});
+        }
+        let text = pm_model::json::to_canonical_string(&crate::model(&result));
         let mut parts = vec![json!({"type":"text","text":text})];
-        parts.append(&mut self.script_shown);
+        parts.extend(shown);
         parts
     }
 
@@ -507,6 +652,7 @@ impl McpSession {
         call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Value {
         self.script_shown.clear();
+        self.script_not_shown = 0;
         self.script_frames.lock().unwrap().clear();
         match self.run_script(args, call) {
             Ok(result) => {
@@ -539,7 +685,28 @@ impl McpSession {
             return self.script_ui_call(args).map(Ok);
         }
         if name == SKILLS {
+            if matches!(args["op"].as_str(), Some("house" | "saveHouse")) {
+                let project = self.active.as_ref().and_then(|a| a.project.clone());
+                return script_house_call(args, project.as_deref()).map(Ok);
+            }
             return script_skills_call(args).map(Ok);
+        }
+        if name == PROGRESS {
+            if let Some(sink) = self.progress_sink.as_mut() {
+                sink(json!({"message":args["message"].as_str().unwrap_or_default(),"done":args["done"],"total":args["total"]}));
+            }
+            return Ok(Ok(json!({})));
+        }
+        if name == CARD {
+            let png = crate::join_card::render(args).map_err(|e| Error::invalid(format!("join card: {e}")))?;
+            use base64::Engine as _;
+            let data = base64::engine::general_purpose::STANDARD.encode(png);
+            let id = self
+                .script_frames
+                .lock()
+                .unwrap()
+                .insert(json!({"type":"image","data":data,"mimeType":"image/png"}));
+            return Ok(Ok(json!({"__images":[{"id":id,"mimeType":"image/png"}]})));
         }
         check_script_command(name, args)?;
         self.wait_for_pause()?;
@@ -729,11 +896,19 @@ impl McpSession {
             if args.get("script").is_some() {
                 return Err(Error::invalid("Pass script or types, not both."));
             }
-            let mut out = vec![];
+            // Every topic found is answered; one not found says so beside
+            // the others (w261: one unknown name failed the whole read).
+            let (mut out, mut missing) = (vec![], vec![]);
             for name in types.iter().filter_map(Value::as_str) {
-                out.push(script::topic(&registry, name).map_err(Error::invalid)?);
+                match script::topic(&registry, name) {
+                    Ok(text) => out.push(text),
+                    Err(why) => missing.push(why),
+                }
             }
-            return Ok(Plan::Answer(json!({"declarations": out.join("\n\n")})));
+            if out.is_empty() {
+                return Err(Error::invalid(missing.join("\n")));
+            }
+            return Ok(Plan::Answer(json!({"declarations": out.join("\n\n"), "missing": missing})));
         }
         let source = args["script"]
             .as_str()
@@ -795,7 +970,12 @@ impl McpSession {
                 if self.agent_token.is_none() {
                     interface = Some(host.view(id)?.selection.layers().to_vec());
                 }
-                Some((host.history_mark(id, self.writer)?, host.revision(id)?))
+                let view = host.view(id)?;
+                Some((
+                    host.history_mark(id, self.writer)?,
+                    view.revision,
+                    view.snapshot.clone(),
+                ))
             }
             None => None,
         };
@@ -903,10 +1083,43 @@ impl McpSession {
         Ok(true)
     }
 
+    /// Takes back the Undo step of a script whose edits cancelled out (the
+    /// document is as it started): the history keeps no empty step, and
+    /// pm.state and the session's focus stay as the script left them.
+    fn undo_unchanged_step(
+        &mut self,
+        project: &str,
+        document: Option<u64>,
+        before_tx_changed: bool,
+    ) -> Result<bool> {
+        let mut host = Automation::fenced(&self.host, document)?;
+        let revision = host.undo(project, Origin::Mcp, self.writer)?.revision;
+        drop(host);
+        if let Some(session) = self.active.as_mut() {
+            session.baseline = revision;
+            session.observed_revision = revision;
+            if let Some(tx) = session.transaction.as_mut() {
+                tx.revision = revision;
+                tx.changed = before_tx_changed;
+            }
+        }
+        Ok(true)
+    }
+
     /// Makes everything the script changed one Undo step (or rolls it back
     /// atomically on failure unless `keepPartial: true`), and reports.
     pub(crate) fn settle_script(&mut self, script: Script, mut run: ScriptRun) -> Result<Value> {
         let overflow = run.overflow.take();
+        // Every returned value is kept by id for later scripts (pm.result.get).
+        let kept_value = overflow
+            .clone()
+            .or_else(|| run.value.clone())
+            .filter(|v| v != "null" && v != "undefined" && run.failure.is_none());
+        // A script that read pm.result (a page of it) leaves it in place.
+        let run_value = run
+            .value
+            .clone()
+            .filter(|_| !run.trace.iter().any(|c| c.tool == RESULT && c.op != "script.result.paginate"));
         // Nothing the script asked for lands after it: a write still held
         // is dropped now.
         self.script_deadline = Some(Instant::now());
@@ -919,10 +1132,22 @@ impl McpSession {
         let mut rollback_blocked = false;
         let mut grouping = Grouping::None;
         let failed = run.failure.is_some();
-        if let (Some(id), Some((mark, before))) = (&script.project, script.start) {
+        let mut unchanged_step = false;
+        if let (Some(id), Some((mark, before, before_doc))) = (&script.project, script.start) {
             let mut host = Automation::fenced(&self.host, script.document)?;
             let now = host.revision(id)?;
             changed = now != before;
+            // Edits that cancel out (w232: pm.look.frames' preview overlay
+            // adds layers and takes them away) change nothing: no Undo step.
+            if changed && !failed {
+                let same = host.view(id).ok().and_then(|v| {
+                    Some(
+                        crate::automation::working_document(&before_doc).ok()?
+                            == crate::automation::working_document(&v.snapshot).ok()?,
+                    )
+                });
+                unchanged_step = same == Some(true);
+            }
             if changed {
                 let label = format!("Agent · {}", script.label);
                 // `None` when the mark left the history (it is full) or the
@@ -949,10 +1174,16 @@ impl McpSession {
                     {
                         changed = false;
                         rolled_back = true;
-                        self.script_shown.clear();
                     } else {
                         rollback_blocked = true;
                     }
+                } else if unchanged_step
+                    && grouping == Grouping::One
+                    && self
+                        .undo_unchanged_step(id, script.document, script.before_tx_changed)
+                        .unwrap_or(false)
+                {
+                    changed = false;
                 } else if !script.had_transaction
                     && let Some(tx) = self.active.as_mut().and_then(|s| s.transaction.as_mut())
                 {
@@ -986,6 +1217,19 @@ impl McpSession {
                 );
             }
             self.script_overflow = Some(whole);
+        } else if let Some(value) = run_value.filter(|v| v != "null" && v != "undefined") {
+            // Every returned value, not only an oversized one (w232: the
+            // next script read undefined after a smaller report).
+            if let Some(active) = &self.active
+                && let Some(id) = &active.project
+                && let Ok(mut host) = self.host.lock()
+            {
+                host.keep_script_overflow(
+                    super::state_key(id, active.owner.as_deref()),
+                    Some(value.clone()),
+                );
+            }
+            self.script_overflow = Some(value);
         }
         // pm.state too, after every script: the next turn may come to
         // another host before this session finishes (w227).
@@ -997,6 +1241,14 @@ impl McpSession {
                 super::state_key(id, active.owner.as_deref()),
                 self.script_state.clone(),
             );
+        }
+        if let Some(value) = kept_value
+            && let Some(active) = &self.active
+            && let Some(id) = &active.project
+            && let Ok(mut host) = self.host.lock()
+        {
+            let n = host.keep_script_result(&super::state_key(id, active.owner.as_deref()), &value);
+            result["resultId"] = json!(n);
         }
         result["typeCheckMs"] = json!(script.checked_ms);
         // The person opened another composition since the last read, or
@@ -1074,7 +1326,8 @@ pub(crate) struct Script {
     had_transaction: bool,
     pub(crate) before_tx_changed: bool,
     pub(crate) before_state: std::collections::BTreeMap<String, Value>,
-    start: Option<(ActorHistoryMark, u64)>,
+    /// The history mark, revision and document as the script started.
+    start: Option<(ActorHistoryMark, u64, pm_kernel::Snapshot)>,
     /// The open composition at the session's last read before the script.
     seen_comp: Option<(String, String)>,
     frames: Arc<Mutex<FrameStore>>,
@@ -1142,19 +1395,10 @@ pub(crate) fn script_value_with_frames(value: Value, frames: &Arc<Mutex<FrameSto
     data
 }
 
-/// Byte ranges of an oversized value's pages, each ending on a char boundary.
-fn result_pages(whole: &str) -> Vec<(usize, usize)> {
-    let mut pages = vec![];
-    let mut from = 0;
-    while from < whole.len() {
-        let mut to = (from + RESULT_PAGE_BYTES).min(whole.len());
-        while !whole.is_char_boundary(to) {
-            to -= 1;
-        }
-        pages.push((from, to));
-        from = to;
-    }
-    pages
+/// An oversized value's pages, each self-contained JSON (crate::pages).
+fn result_pages(whole: &str) -> Vec<crate::pages::Piece> {
+    let value = serde_json::from_str::<Value>(whole).unwrap_or_else(|_| json!(whole));
+    crate::pages::pages(&value, RESULT_PAGE_BYTES, None)
 }
 
 /// What a script gets back in place of a value too big to return: its size,
@@ -1162,14 +1406,14 @@ fn result_pages(whole: &str) -> Vec<(usize, usize)> {
 /// read the rest from the next script.
 fn overflow_page(whole: &str) -> Value {
     let pages = result_pages(whole);
-    let first = pages.first().map_or("", |&(a, b)| &whole[a..b]);
+    let first = pages.first().map_or(Value::Null, |p| crate::pages::described(p, 1, pages.len()));
     let parsed = serde_json::from_str::<Value>(whole).ok();
     let kb = |n: usize| format!("{:.1} KB", n as f64 / 1024.);
     json!({
         "overflow": format!(
-            "The returned value is {}, more than a script can return ({} with its logs). Its outline is below with page 1 of {}. In the next script, `pm.result.last()` gives the whole value back to slice (return only what you need), or `return pm.result.page(2)` reads the next page.",
+            "The returned value is {}, more than a script can return ({} with its logs). Its outline is below with page 1 of {} (each page is the value with its largest list cut to a run of items: `part`, `items`). In the next script, `pm.result.last()` gives the whole value back to slice (return only what you need), or `return pm.result.page(2)` reads the next page.",
             kb(whole.len()),
-            kb(pm_runtime_v8::ScriptLimits::default().output_bytes),
+            kb(pm_runtime_v8::OUTPUT_BYTES),
             pages.len()
         ),
         "bytes": whole.len(),
@@ -2009,19 +2253,31 @@ mod tests {
         );
         assert_eq!(s2["isError"], false, "{s2}");
         assert_eq!(result(&s2)["value"], 3);
-        // Oversized write is rejected.
+        // w242: a big value is kept by reference, and nothing a set cannot
+        // keep fails the script or takes back its edits.
         let big = session.call(
             script::TOOL,
-            json!({"script":"pm.state.set('huge', 'x'.repeat(70000));"}),
+            json!({"script":"await pm.layers.add('solid');\nconst r = pm.state.set('huge', 'x'.repeat(70000));\nconst out = [];\nfor (let i = 0; i < 10; i++) out.push(pm.state.set('k' + i, 'y'.repeat(7000)).ok);\nreturn { r, out };"}),
         );
-        assert_eq!(big["isError"], true, "{big}");
-        assert!(
-            result(&big)["error"]
-                .as_str()
-                .unwrap()
-                .contains("pm.state is limited to 64 KB"),
-            "{big}"
+        assert_eq!(big["isError"], false, "{big}");
+        let v = &result(&big)["value"];
+        assert_eq!(v["r"]["byReference"], true, "{big}");
+        assert_eq!(v["out"][0], true, "{big}");
+        assert_eq!(v["out"][9], false, "{big}");
+        assert_eq!(result(&big)["changed"], true, "the edit stays: {big}");
+        assert!(result(&big)["text"].as_str().unwrap_or_default().contains("pm.state keeps 64 KB"), "{big}");
+        let back = session.call(
+            script::TOOL,
+            json!({"script":"const n = pm.state.get<string>('huge')?.length;\nfor (let i = 0; i < 10; i++) pm.state.remove('k' + i);\npm.state.remove('huge');\nreturn n;"}),
         );
+        assert_eq!(result(&back)["value"], 70000, "{back}");
+        // pm.show past what it can hand back is a warning, not a failure.
+        let shown = session.call(
+            script::TOOL,
+            json!({"script":"return pm.show({} as any);"}),
+        );
+        assert_eq!(shown["isError"], false, "{shown}");
+        assert_eq!(result(&shown)["value"]["dropped"], 1, "{shown}");
         // State change in a failing script rolls back with the script.
         let fail_state = session.call(
             script::TOOL,
@@ -2059,6 +2315,24 @@ mod tests {
         assert_eq!(result(&keys)["value"], json!([]));
     }
 
+    /// w242: every returned value is kept by id, so a later script reads
+    /// any of the last ones (two-step slicing), not only the last.
+    #[test]
+    fn pm_result_get_reads_earlier_results_by_id() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let a = session.call(script::TOOL, json!({"script":"return { first: [1, 2, 3] };"}));
+        let id = result(&a)["resultId"].as_u64().expect("a resultId");
+        session.call(script::TOOL, json!({"script":"return 'second';"}));
+        let got = session.call(
+            script::TOOL,
+            json!({"script":format!("return [pm.result.get({id}), pm.result.get(-1), pm.result.ids().length];")}),
+        );
+        assert_eq!(result(&got)["value"][0], json!({"first": [1, 2, 3]}), "{got}");
+        assert_eq!(result(&got)["value"][1], "second", "{got}");
+        assert_eq!(result(&got)["value"][2], 2, "{got}");
+    }
+
     /// pm.state carries across connections exactly as an external client's
     /// turns run them: open the project, start, run, save, finish (w224: a
     /// value set by one turn read as undefined in the next).
@@ -2083,18 +2357,68 @@ mod tests {
         assert_eq!(turn("return pm.state.get('lines') ?? null;"), json!(["a", "b"]));
     }
 
+    /// w254: a caption house style saved once is the project's (and wins
+    /// over the person's); a bad style is refused; cinematic fades each cue
+    /// in and out (cues that butt stay up), and another look takes it off.
+    #[test]
+    fn a_house_style_is_saved_and_cinematic_fades_each_cue() {
+        let f = Fixture::new();
+        let profile = f.root.join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        pm_agents::skills::install(&profile);
+        let mut session = f.session("project");
+        let script = "const before = pm.presets.saved();\n\
+            const user = pm.presets.save('caption', { preset: 'documentary', size: 36 });\n\
+            const project = pm.presets.save('caption', 'cinematic', { scope: 'project' });\n\
+            let bad: string | null = null; try { pm.presets.save('caption', { sizee: 3 } as unknown as CaptionStyle); } catch (e) { bad = String((e as Error)?.message ?? e); }\n\
+            const solid = await pm.layers.add('solid', { name: 'Picture', duration: 6 });\n\
+            const cap = await pm.captions.add([{ start: 0, end: 1.5, text: 'One' }, { start: 1.55, end: 3, text: 'two' }, { start: 4, end: 5, text: 'three' }]);\n\
+            await pm.captions.style(cap, 'cinematic');\n\
+            const keys = async () => ((await pm.layers.get(cap)).properties.find((p) => p.path === 'opacity')?.keyframes ?? []).map((k) => [Number(k.time.toFixed(3)), k.value]);\n\
+            const faded = await keys();\n\
+            const last = (await pm.captions.cues(cap))[2].id;\n\
+            await pm.captions.edit(cap, { op: 'delete', ids: [last] });\n\
+            const split = await keys();\n\
+            await pm.captions.style(cap, 'classic');\n\
+            return { before, user, project, after: pm.presets.saved(), bad, faded, split, cleared: await keys(), presets: pm.presets.list('caption').map((p) => p.id) };";
+        let ran = session.call(script::TOOL, json!({ "script": script }));
+        assert_eq!(ran["isError"], false, "{ran}");
+        let r = result(&ran)["value"].clone();
+        assert_eq!(r["before"], json!({"project": null, "user": null, "uses": null}), "{r}");
+        assert_eq!(r["user"]["scope"], "user", "{r}");
+        assert_eq!(r["project"]["style"], "cinematic", "{r}");
+        assert_eq!(r["after"]["uses"], "project", "{r}");
+        assert_eq!(r["after"]["user"], json!({"preset": "documentary", "size": 36}), "{r}");
+        assert!(r["bad"].as_str().unwrap().contains("sizee is not a caption style key"), "{r}");
+        // In at 0, up across the butt at 1.5, out at 3; in and out again for
+        // 4–5 (keys land on whole frames).
+        let want = [(0.0, 0), (0.25, 100), (2.75, 100), (3.0, 0), (4.0, 0), (4.25, 100), (4.75, 100), (5.0, 0)];
+        let got = r["faded"].as_array().unwrap();
+        assert_eq!(got.len(), want.len(), "{r}");
+        for (k, (t, v)) in got.iter().zip(want) {
+            assert!((k[0].as_f64().unwrap() - t).abs() < 0.035 && k[1] == v, "{r}");
+        }
+        // Edited cues fade on their new times: the 4–5 cue's keys go with it.
+        assert_eq!(r["split"].as_array().unwrap().len(), 4, "{r}");
+        assert!(r["cleared"].as_array().unwrap().len() <= 1, "{r}");
+        for id in ["cinematic", "documentary"] {
+            assert!(r["presets"].as_array().unwrap().contains(&json!(id)), "{r}");
+        }
+    }
+
     /// Reading every skill at once comes in pages that fit a script's return
     /// (w224: reading the skills overflowed the 16 KB limit).
     #[test]
     fn reading_all_skills_comes_in_pages_that_fit_a_return() {
         let first = super::script_skills_call(&json!({"op":"read","name":"all"})).unwrap();
         let pages = first["pages"].as_u64().unwrap();
-        assert!(pages >= 2, "{}", first["pages"]);
+        let total: usize = pm_agents::skills::library().iter().map(|s| s.text.len()).sum();
+        assert!(pages as usize >= total.div_ceil(SKILL_PAGE + 1024), "{} pages for {total} bytes", first["pages"]);
         let mut seen = String::new();
         for page in 1..=pages {
             let read = super::script_skills_call(&json!({"op":"read","name":"all","page":page})).unwrap();
             let text = read["text"].as_str().unwrap();
-            assert!(text.len() <= 12 * 1024, "page {page}: {} bytes", text.len());
+            assert!(text.len() <= SKILL_PAGE + 1024, "page {page}: {} bytes", text.len());
             assert_eq!(text.contains("pm.skills.read(names, { page:"), page < pages, "{text}");
             seen.push_str(text);
         }
@@ -2117,7 +2441,7 @@ mod tests {
         let mut session = f.session("project");
         let big = session.call(
             script::TOOL,
-            json!({"script":"return Array.from({ length: 4000 }, (_, i) => `word ${i}`);"}),
+            json!({"script":"return Array.from({ length: 16000 }, (_, i) => `word ${i}`);"}),
         );
         assert_eq!(big["isError"], false, "{big}");
         // No finish: the host is gone, and the next one remembers nothing.
@@ -2128,7 +2452,7 @@ mod tests {
             script::TOOL,
             json!({"script":"return (pm.result.last() as string[]).length;"}),
         );
-        assert_eq!(result(&last)["value"], 4000, "{last}");
+        assert_eq!(result(&last)["value"], 16000, "{last}");
     }
 
     /// w227: pm.state set in one turn is there in the next even when the
@@ -2155,7 +2479,7 @@ mod tests {
         let mut session = f.session("project");
         let big = session.call(
             script::TOOL,
-            json!({"script":"return Array.from({ length: 4000 }, (_, i) => `word ${i}`);"}),
+            json!({"script":"return Array.from({ length: 16000 }, (_, i) => `word ${i}`);"}),
         );
         assert_eq!(big["isError"], false, "{big}");
         session.finish(true).unwrap();
@@ -2163,12 +2487,15 @@ mod tests {
         let mut next = f.session("project");
         let page = next.call(script::TOOL, json!({"script":"return pm.result.page(2);"}));
         assert_eq!(page["isError"], false, "{page}");
-        assert!(result(&page)["value"].as_str().unwrap().contains("word "), "{page}");
+        // Each page parses on its own: the run of items it holds.
+        let held = &result(&page)["value"];
+        assert_eq!(held["page"], 2, "{page}");
+        assert!(held["value"].as_array().unwrap()[0].as_str().unwrap().starts_with("word "), "{page}");
         let last = next.call(
             script::TOOL,
             json!({"script":"return (pm.result.last() as string[]).length;"}),
         );
-        assert_eq!(result(&last)["value"], 4000, "{last}");
+        assert_eq!(result(&last)["value"], 16000, "{last}");
     }
 
     /// Item 2: api.js throws on status:"dropped" instead of returning undefined.
@@ -2341,6 +2668,22 @@ mod tests {
         );
         assert!(!cancelled.load(std::sync::atomic::Ordering::Acquire));
 
+        // w242: wait: false returns the job at once; pm.exports.status reads
+        // it, done with its file once the export finished.
+        let started = session.call(
+            script::TOOL,
+            json!({"script":"return await pm.exports.video({ format: 'mp4', wait: false });"}),
+        );
+        let job = result(&started)["value"]["jobId"].as_str().expect("a jobId").to_owned();
+        assert_eq!(result(&started)["value"]["status"], "running", "{started}");
+        std::thread::sleep(Duration::from_millis(2600));
+        let read = session.call(
+            script::TOOL,
+            json!({"script":format!("let r = await pm.exports.status('{job}');\nwhile (r.status === 'running') r = await pm.exports.status('{job}');\nreturn r;"),"timeoutSeconds":20}),
+        );
+        assert_eq!(read["isError"], false, "{read}");
+        assert!(result(&read)["value"]["path"].as_str().is_some_and(|p| p.ends_with(".mp4")), "{read}");
+
         // Slow export hitting script deadline cancels the job instead of blocking 20 min.
         let f2 = Fixture::new();
         let cancelled2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2492,41 +2835,56 @@ mod tests {
         assert_eq!(batches, [5, 2]);
     }
 
-    /// Sol #5: slowing a clip with embedded audio fails BEFORE touching
-    /// composition duration or moving later clips (even with keepPartial:true).
+    /// A clip with its own sound changes speed with its sound (w263; it was
+    /// refused): the kernel's speed retime at the clip's own pitch, after
+    /// the room for it is made and later clips move.
     #[test]
-    fn refused_slowdown_validates_before_mutating_timeline() {
+    fn slowdown_with_sound_retimes_its_sound_at_its_pitch() {
         let f = Fixture::new();
         let mut session = f.session("project");
         let mut mutations = Vec::new();
         let ran = session.call_script_with(
-            &json!({"script":"await pm.timeline.speed('v1' as LayerId, 0.5);","keepPartial":true}),
+            &json!({"script":"await pm.timeline.speed('v1' as LayerId, 0.5);"}),
             |_session, name, args| {
-                if name == "get_timeline" {
-                    return Ok(json!({
-                        "fps": 30,
-                        "duration": 10,
-                        "strips": [
-                            {"id":"v1","index":0,"name":"Talk","type":"video","from":0,"end":5,"duration":5,"assetId":"a1","embeddedAudio":true},
-                            {"id":"v2","index":1,"name":"After","type":"video","from":5,"end":10,"duration":5,"assetId":"a1","embeddedAudio":false}
-                        ]
-                    }));
+                match name {
+                    "get_timeline" => {
+                        return Ok(json!({
+                            "fps": 30,
+                            "duration": 10,
+                            "strips": [
+                                {"id":"v1","index":0,"name":"Talk","type":"video","from":0,"end":5,"duration":5,"assetId":"a1","embeddedAudio":true},
+                                {"id":"v2","index":1,"name":"After","type":"video","from":5,"end":10,"duration":5,"assetId":"a1","embeddedAudio":false}
+                            ]
+                        }));
+                    }
+                    "get_project_state" => {
+                        return Ok(json!({"layers":[{"id":"v1","properties":[{"path":"c.speed","value":1}]}]}));
+                    }
+                    _ => {}
                 }
                 mutations.push((name.to_owned(), args));
                 Ok(json!({}))
             },
         );
-        assert_eq!(ran["isError"], true, "{ran}");
-        assert!(
-            result(&ran)["error"]
-                .as_str()
-                .unwrap()
-                .contains("Separate embedded audio first"),
-            "{ran}"
+        assert_eq!(ran["isError"], false, "{ran}");
+        let retime = mutations
+            .iter()
+            .position(|(name, args)| {
+                name == "apply_commands" && args["commands"][0]["type"] == "edit_timing"
+            })
+            .unwrap_or_else(|| panic!("no retime: {mutations:?}"));
+        assert_eq!(
+            mutations[retime].1["commands"][0],
+            json!({"type":"edit_timing","target":"v1","action":"speed","speed":0.5,"keepPitch":true})
         );
+        let moved = mutations
+            .iter()
+            .position(|(name, args)| name == "edit_layer_strips" && args["operation"] == "move")
+            .unwrap_or_else(|| panic!("later clips not moved: {mutations:?}"));
+        assert!(moved < retime, "{mutations:?}");
         assert!(
-            mutations.is_empty(),
-            "refused slowdown must not mutate before failing: {mutations:?}"
+            !mutations.iter().any(|(name, args)| name == "edit_video" && args["operation"] == "speed"),
+            "{mutations:?}"
         );
     }
 
@@ -2806,7 +3164,7 @@ mod tests {
         let out = result(&ran);
         assert!(
             out["error"].as_str().unwrap().contains(
-                "pm.look.source(of): expected { asset: MediaId } or { clip: LayerId }, got { asset: undefined }."
+                "pm.look.source(of): expected { asset: MediaId }, { clip: LayerId } or { path: \"/absolute/file\" }, got { asset: undefined }."
             ),
             "{out}"
         );
@@ -2983,7 +3341,25 @@ mod tests {
         );
     }
 
-    /// A returned value past the 16 KB a script returns comes back as an
+    /// A value up to the 64 KB a script returns comes back whole (w255: at
+    /// 16 KB agents spent scripts paging around reads this size).
+    #[test]
+    fn a_return_under_64_kb_comes_back_whole() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"text('read the words');\nreturn { name: 'IMG_6254', words: Array(2400).fill(['hello', 1.234, 1.5]) };"}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        let out = result(&ran);
+        assert!(out["value"]["overflow"].is_null(), "outlined: {}", out["value"]);
+        assert_eq!(out["value"]["words"].as_array().unwrap().len(), 2400);
+        assert!(out["value"].to_string().len() > 40 * 1024, "{}", out["value"].to_string().len());
+        assert!(out["truncated"].is_null() && out["text"] == "read the words", "{out}");
+    }
+
+    /// A returned value past the 64 KB a script returns comes back as an
     /// outline with page 1, and the next script reads it whole or by page.
     #[test]
     fn an_oversized_return_comes_back_outlined_and_pages_from_the_next_script() {
@@ -2991,7 +3367,7 @@ mod tests {
         let mut session = f.session("project");
         let big = session.call(
             script::TOOL,
-            json!({"script":"return { name: 'IMG_6254', words: Array(3000).fill(['hello', 1.234, 1.5]) };"}),
+            json!({"script":"return { name: 'IMG_6254', words: Array(12000).fill(['hello', 1.234, 1.5]) };"}),
         );
         assert_eq!(big["isError"], false, "{big}");
         let out = result(&big);
@@ -2999,27 +3375,37 @@ mod tests {
         assert!(value["overflow"].as_str().unwrap().contains("pm.result.last()"), "{value}");
         assert!(value["pages"].as_u64().unwrap() >= 5, "{value}");
         assert_eq!(value["outline"]["name"], "IMG_6254", "{value}");
-        assert!(value["outline"]["words"].as_str().unwrap().starts_with("array of 3000"), "{value}");
-        assert!(value["page1"].as_str().unwrap().len() <= RESULT_PAGE_BYTES);
+        assert!(value["outline"]["words"].as_str().unwrap().starts_with("array of 12000"), "{value}");
+        assert!(value["overflow"].as_str().unwrap().contains("(64.0 KB with its logs)"), "{value}");
+        assert!(value["page1"].to_string().len() <= RESULT_PAGE_BYTES + 512);
+        assert_eq!(value["page1"]["value"]["name"], "IMG_6254", "{value}");
+        assert_eq!(value["page1"]["part"], "words", "{value}");
         assert!(out["truncated"].is_null(), "no log was cut: {out}");
         let sliced = session.call(
             script::TOOL,
             json!({"script":"const v = pm.result.last<{ words: [string, number, number][] }>();\nreturn v?.words.length;"}),
         );
-        assert_eq!(result(&sliced)["value"], 3000, "{sliced}");
+        assert_eq!(result(&sliced)["value"], 12000, "{sliced}");
         let page = session.call(script::TOOL, json!({"script":"return pm.result.page(2);"}));
-        let text = result(&page)["value"].as_str().unwrap().to_owned();
-        assert!(text.contains("hello"), "{page}");
+        let second = &result(&page)["value"];
+        assert_eq!(second["value"]["name"], "IMG_6254", "{page}");
+        assert_eq!(second["value"]["words"][0][0], "hello", "{page}");
         let past = session.call(script::TOOL, json!({"script":"return pm.result.page(99);"}));
         assert_eq!(past["isError"], true, "{past}");
         assert!(result(&past)["error"].as_str().unwrap().contains("page(s)"), "{past}");
-        // A small return keeps the last oversized value readable.
-        session.call(script::TOOL, json!({"script":"return 1;"}));
+        // Every returned value is kept, a small one too (w232: the next
+        // script read undefined after a smaller report), and pages.
+        session.call(script::TOOL, json!({"script":"return { name: 'small', n: 1 };"}));
         let again = session.call(
             script::TOOL,
             json!({"script":"return (pm.result.last() as { name: string }).name;"}),
         );
-        assert_eq!(result(&again)["value"], "IMG_6254", "{again}");
+        assert_eq!(result(&again)["value"], "small", "{again}");
+        // Reading it (a page, or last) leaves it in place.
+        let one = session.call(script::TOOL, json!({"script":"return pm.result.page(1);"}));
+        assert_eq!(result(&one)["value"]["value"], json!({"name": "small", "n": 1}), "{one}");
+        // A script that returns nothing leaves it.
+        session.call(script::TOOL, json!({"script":"const x = 1;"}));
         // The next session of the run still reads it (w222: each agent turn
         // is a new session).
         session.finish(true).unwrap();
@@ -3028,8 +3414,31 @@ mod tests {
             json!({"prompt":"Next","access":"project","context":"project"}),
         );
         assert_eq!(started["isError"], false, "{started}");
-        let after = session.call(script::TOOL, json!({"script":"return (pm.result.last() as { name: string }).name;"}));
-        assert_eq!(result(&after)["value"], "IMG_6254", "{after}");
+        let after = session.call(script::TOOL, json!({"script":"return pm.result.last();"}));
+        assert_eq!(result(&after)["value"], json!({"name":"small","n":1}), "{after}");
+    }
+
+    /// w232: a script whose edits cancel out (layers added and taken away,
+    /// as pm.look.frames' preview overlay does) changed nothing: no Undo
+    /// step, changed: false.
+    #[test]
+    fn edits_that_cancel_out_leave_no_undo_step() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let undo_before = f.host.lock().unwrap().undo_label(&f.project).unwrap();
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"const id = await pm.layers.add('solid', { name: 'Preview' });\nawait pm.layers.remove(id);\nreturn 1;","label":"Inspect"}),
+        );
+        let out = result(&ran);
+        assert_eq!(out["changed"], false, "{out}");
+        assert!(out["undo"].is_null(), "{out}");
+        assert_eq!(f.host.lock().unwrap().undo_label(&f.project).unwrap(), undo_before);
+        assert_eq!(f.layers(), 0);
+        // A real change still makes its step.
+        let ran = session.call(script::TOOL, json!({"script":"await pm.layers.add('solid');","label":"Add"}));
+        assert_eq!(result(&ran)["changed"], true, "{ran}");
+        assert_eq!(f.layers(), 1);
     }
 
     /// The engine a test measures with: a speech recording at −19.3 LUFS whose
@@ -3099,6 +3508,7 @@ mod tests {
                 peak_p95_db: Some((-7.0 + db).min(held)),
                 master_gain: gain,
                 errors: vec![],
+                spans: serde_json::Value::Null,
             })
         }
     }
@@ -3162,22 +3572,25 @@ mod tests {
         );
     }
 
-    /// pm.media.words: compact [text, start, end] tuples to the millisecond,
-    /// across transcript pages, and the dialogue words of an asset.
+    /// pm.media.words: compact [i, text, start, end] tuples to the millisecond,
+    /// the dialogue read's by default (w252: one index space with
+    /// pm.media.dialogue and tighten's cuts), the raw transcript's across its
+    /// pages with dialogue: false.
     #[test]
     fn words_come_back_as_compact_tuples_from_the_transcript_or_dialogue() {
         let (f, _) = talking();
         let mut session = f.session("project");
         let ran = session.call(
             script::TOOL,
-            json!({"script":"const id = pm.ids.media('voice-1');\nconst w = await pm.media.words(id);\nconst d = await pm.media.words(id, { dialogue: true, start: 1 });\nreturn { w, d };"}),
+            json!({"script":"const id = pm.ids.media('voice-1');\nconst w = await pm.media.words(id, { dialogue: false });\nconst d = await pm.media.words(id, { dialogue: true, start: 1 });\nconst plain = await pm.media.words(id, { start: 1 });\nreturn { w, d, plain };"}),
         );
         assert_eq!(ran["isError"], false, "{ran}");
         assert_eq!(
             result(&ran)["value"],
             json!({
-                "w": [["Hello", 0.123, 0.5], ["there", 0.55, 0.988], ["friend", 1.1, 1.667]],
-                "d": [["um", 1.033, 1.467]],
+                "w": [[0, "Hello", 0.123, 0.5], [1, "there", 0.55, 0.988], [2, "friend", 1.1, 1.667]],
+                "d": [[1, "um", 1.033, 1.467]],
+                "plain": [[1, "um", 1.033, 1.467]],
             }),
             "{ran}"
         );
@@ -3240,6 +3653,68 @@ mod tests {
         assert_eq!(result(&off)["value"], Value::Null, "{off}");
     }
 
+    /// A limiter whose true peak runs `leak` dB over its ceiling (w252: a
+    /// sample-peak limiter let −0.4 dBTP through a −1 ceiling); `stuck`
+    /// keeps the true peak there whatever the gain.
+    struct Leaky {
+        inner: MeasuredEngine,
+        leak: f64,
+        stuck: bool,
+    }
+    impl crate::EngineHook for Leaky {
+        fn capture(&self, r: &crate::CaptureRequest) -> Result<Value> {
+            self.inner.capture(r)
+        }
+        fn resolve_media(&self, r: &crate::services::MediaRequest) -> Result<crate::media_tools::MediaSource> {
+            self.inner.resolve_media(r)
+        }
+        fn probe(&self, r: &crate::services::MediaRequest, m: &crate::media_tools::MediaSource) -> Result<crate::media_tools::Probe> {
+            self.inner.probe(r, m)
+        }
+        fn waveform(&self, r: &crate::media_tools::WaveformRequest) -> Result<crate::media_tools::Waveform> {
+            self.inner.waveform(r)
+        }
+        fn mix_loudness(&self, r: &crate::media_tools::MixLoudnessRequest) -> Result<crate::media_tools::MixLoudness> {
+            let mut m = self.inner.mix_loudness(r)?;
+            let comp = &r.request.snapshot.project;
+            let peak = -1.0 + 20.0 * comp["audioGain"].as_f64().unwrap_or(1.0).log10();
+            if let Some(c) = comp["audioLimit"].as_f64() {
+                m.true_peak_db = Some(if self.stuck { -1.0 + self.leak } else if peak > c { c + self.leak } else { peak });
+            }
+            Ok(m)
+        }
+    }
+
+    /// w252: mixLoudness({ maxTruePeakDb }) holds the ceiling as measured: a
+    /// limiter that lets the true peak past it gets the master gain lowered
+    /// under it, and one that can't be brought under is said, never
+    /// reported as reached.
+    #[test]
+    fn mix_loudness_honours_the_true_peak_ceiling_as_measured() {
+        let run = |stuck: bool| {
+            let (f, _) = talking();
+            f.host.lock().unwrap().engine = Some(Arc::new(Leaky { inner: MeasuredEngine(Mutex::default()), leak: 0.6, stuck }));
+            let mut session = f.session("project");
+            let placed = session.call(
+                "apply_commands",
+                json!({"commands":[{"type":"add_layer","id":"voice","layerType":"video","name":"Voice","from":0,"duration":10,
+                    "content":{"asset":"voice-1","trim":{"v":0,"kf":[],"expr":null},"speed":{"v":1,"kf":[],"expr":null},"embeddedAudio":true}}]}),
+            );
+            assert_eq!(placed["isError"], false, "{placed}");
+            let ran = session.call(script::TOOL, json!({"script":"return await pm.audio.mixLoudness({ target: -14, maxTruePeakDb: -1 });"}));
+            assert_eq!(ran["isError"], false, "{ran}");
+            result(&ran)["value"].clone()
+        };
+        let held = run(false);
+        assert!(held["truePeakDb"].as_f64().unwrap() <= -0.95, "{held}");
+        assert_eq!((held["ceiling"]["asked"].as_f64(), held["ceiling"]["met"].clone()), (Some(-1.0), json!(true)), "{held}");
+        assert!(held["limiter"].as_f64().unwrap() < -1.0, "the limiter's own ceiling came down: {held}");
+        let stuck = run(true);
+        assert_eq!(stuck["ceiling"]["met"], false, "{stuck}");
+        assert_eq!(stuck["reached"], false, "{stuck}");
+        assert!(stuck["note"].as_str().unwrap().contains("dBTP"), "{stuck}");
+    }
+
     /// A cut made by hand (split, trim, move) is recorded with its kind and
     /// reason, listed like any other, revised by recording it again, and
     /// restored.
@@ -3300,11 +3775,38 @@ return await pm.cuts.record({ at: 2, kind: 'pause', reason: 'x' });"}),
     }
 }
 
+/// `pm.presets.saved` / `pm.presets.save`: house styles kept in the
+/// profile, the open project's beside the person's.
+fn script_house_call(args: &Value, project: Option<&str>) -> Result<Value> {
+    use pm_agents::skills;
+    let kind = args["kind"].as_str().unwrap_or("caption");
+    match args["op"].as_str() {
+        Some("house") => {
+            let user = skills::house(kind, None).map(|(s, _)| s);
+            let project_style = project.and_then(|p| skills::house(kind, Some(p))).filter(|(_, w)| *w == "project").map(|(s, _)| s);
+            let uses = if project_style.is_some() { json!("project") } else if user.is_some() { json!("user") } else { Value::Null };
+            Ok(json!({"kind": kind, "project": project_style, "user": user, "uses": uses}))
+        }
+        Some("saveHouse") => {
+            let scope = args["scope"].as_str().unwrap_or("user");
+            let project = match scope {
+                "user" => None,
+                "project" => Some(project.ok_or_else(|| Error::invalid("No project is open: save the house style for the person (scope: \"user\"), or open a project first."))?),
+                other => return Err(Error::invalid(format!("scope is \"project\" or \"user\", not \"{other}\"."))),
+            };
+            let style = args.get("style").filter(|s| !s.is_null());
+            skills::save_house(kind, project, style).map_err(|e| Error::invalid(e.to_string()))?;
+            Ok(json!({"kind": kind, "scope": scope, "style": style.cloned().unwrap_or(Value::Null)}))
+        }
+        _ => Err(Error::invalid("pm.presets: use saved or save.")),
+    }
+}
+
 /// `pm.skills`: list, read and (after the person's OK) learn into the
 /// editing skills, from the one library Aero's `skill` tool also reads.
 /// The most a page of `pm.skills.read([...])` holds: well inside a
-/// script's 16 KB return with whatever else the script returns.
-const SKILL_PAGE: usize = 10 * 1024;
+/// script's return with whatever else the script returns.
+const SKILL_PAGE: usize = pm_runtime_v8::OUTPUT_BYTES * 5 / 8;
 fn script_skills_call(args: &Value) -> Result<Value> {
     use pm_agents::skills;
     let name = || {

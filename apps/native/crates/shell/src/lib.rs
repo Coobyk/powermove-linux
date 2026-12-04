@@ -50,6 +50,8 @@ pub mod native_control;
 pub mod native_control;
 pub mod pill;
 #[cfg(target_os = "macos")]
+pub mod glass_bar;
+#[cfg(target_os = "macos")]
 pub mod region_pick;
 #[cfg(target_os = "linux")]
 #[path = "linux/region_pick.rs"]

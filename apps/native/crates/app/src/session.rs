@@ -335,6 +335,8 @@ pub struct Controller {
     pub captions: crate::captions_panel::State,
     /// A cut heard Before, while it plays (Review Cuts).
     pub cut_preview: crate::cut_review::Preview,
+    /// What the latest agent turn changed, shown on the timeline.
+    pub review: crate::see_changes::State,
     pub transcript: crate::transcript_panel::State,
     pub shader: crate::shader_panel::State,
     pub takes: crate::takes_panel::State,
@@ -1794,6 +1796,7 @@ impl Controller {
             cloud: Default::default(),
             captions: Default::default(),
             cut_preview: Default::default(),
+            review: Default::default(),
             transcript: Default::default(),
             shader: Default::default(),
             takes: Default::default(),
@@ -2518,6 +2521,9 @@ impl Controller {
         }
         if timeline_changed && let Some(timeline) = &self.builtins.timeline {
             timeline.update(cx, |t, cx| t.published(cx));
+        }
+        if timeline_changed {
+            self.refresh_review(cx);
         }
         if (gizmos_changed || viewer_changed)
             && let Some(gizmos) = &self.builtins.gizmos
@@ -6221,6 +6227,11 @@ impl Controller {
             // Settings › Account (the billing return link, Aero's Subscribe).
             "accountSettings" => {
                 self.builtins.settings_page = Some("account".into());
+                self.show_builtin("settings", window, cx);
+            }
+            // Settings › Transcription (Cloud | Local).
+            "transcriptionSettings" => {
+                self.builtins.settings_page = Some("transcription".into());
                 self.show_builtin("settings", window, cx);
             }
             // Edit ▸ Keyboard Shortcuts… (After Effects' place for it).
