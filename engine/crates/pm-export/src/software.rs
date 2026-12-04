@@ -272,7 +272,11 @@ fn fallback_tools(given: &SoftwareTools) -> Vec<SoftwareTools> {
 /// Whether `tools`' mov muxer takes `-movie_timescale`, which every QuickTime
 /// delivery passes; FFmpeg 4 does not.
 fn writes_movie_timescale(tools: &SoftwareTools) -> bool {
-    tools.movie_timescale()
+    Command::new(&tools.ffmpeg)
+        .args(["-hide_banner", "-nostdin", "-h", "muxer=mov"])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("movie_timescale"))
 }
 
 /// Picks the FFmpeg pair and encoder for `codec`, or says before any work
@@ -1222,7 +1226,14 @@ fn probe_and_verify(
         }
         media_timescale = track.media_timescale;
         duration = track.stts_duration();
-        if movie_timescale != timing.timescale as u32
+        // FFmpeg only recently exposed `-movie_timescale`; older distro
+        // builds write the standard movie timescale even though the media
+        // track itself remains exactly timed. The track timing is the part
+        // frames depend on, so enforce the movie timescale only when the
+        // selected muxer could have set it.
+        let movie_timescale_ok =
+            !tools.movie_timescale() || movie_timescale == timing.timescale as u32;
+        if !movie_timescale_ok
             || media_timescale != timing.timescale as u32
             || duration != timing.duration(spec.frames) as u64
             || track
