@@ -238,6 +238,33 @@ fn present(
                     view
                 },
             );
+            if let Ok(opened) = &opened {
+                // X11 ignores raises and focus requests sent before the window
+                // manager has mapped the window; ask once it is on screen.
+                let opened = opened.clone();
+                cx.spawn(async move |cx| {
+                    // The X server rejects focus for a not-yet-viewable window
+                    // without telling the caller which attempt was too early.
+                    // A few attempts span the window manager's mapping latency.
+                    for _ in 0..25 {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
+                        let activated = cx.update(|cx| {
+                            opened
+                                .update(cx, |_, window, _| {
+                                    window.activate();
+                                    window.refresh();
+                                })
+                                .is_ok()
+                        });
+                        if !activated {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
             SHOWING.store(opened.is_ok(), Ordering::Release);
         }
     }

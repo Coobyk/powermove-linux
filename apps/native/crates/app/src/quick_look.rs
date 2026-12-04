@@ -61,13 +61,18 @@ mod linux {
                         .map(|us| (us as f64 / 1_000_000. * 0.1).min(0.5))
                 })
                 .flatten();
+            let ffmpeg = crate::pro_media::ffmpeg().map(|(ffmpeg, _)| ffmpeg);
+            if kind == "video"
+                && let Some(image) = video_preview(cache, path, duration.unwrap_or(0.), ffmpeg.as_deref())
+            {
+                return pm_shell::Preview::Image(image);
+            }
             let item = crate::media_thumbs::Item {
                 asset: path.to_string_lossy().into_owned(),
                 kind: kind.into(),
                 path: path.to_path_buf(),
                 at: duration,
             };
-            let ffmpeg = crate::pro_media::ffmpeg().map(|(ffmpeg, _)| ffmpeg);
             if let Some((_, image)) = crate::media_thumbs::make(cache, &item, ffmpeg.as_deref()) {
                 return pm_shell::Preview::Image(image);
             }
@@ -81,6 +86,43 @@ mod linux {
             format!("{} {}", extension.to_uppercase(), kind.unwrap_or("file"))
         };
         pm_shell::Preview::Info(label)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn video_preview(cache: &Path, path: &Path, at: f64, ffmpeg: Option<&Path>) -> Option<PathBuf> {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let mut hash = blake3::Hasher::new_derive_key("powermove quick look video");
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update(&meta.len().to_le_bytes());
+        hash.update(&modified.to_le_bytes());
+        hash.update(&at.to_bits().to_le_bytes());
+        let digest = hash.finalize().to_hex()[..32].to_owned();
+        let dir = cache.join("quicklook");
+        let file = dir.join(format!("{digest}.png"));
+        if file.is_file() {
+            return Some(file);
+        }
+        let out = std::process::Command::new(ffmpeg?)
+            .args(["-v", "error", "-ss", &format!("{at:.3}"), "-i"])
+            .arg(path)
+            .args(["-frames:v", "1", "-vf"])
+            .arg("scale=1280:720:force_original_aspect_ratio=decrease")
+            .args(["-f", "image2pipe", "-vcodec", "png", "pipe:1"])
+            .output()
+            .ok()?;
+        if !out.status.success() || out.stdout.is_empty() {
+            return None;
+        }
+        std::fs::create_dir_all(&dir).ok()?;
+        let staged = dir.join(format!(".{digest}.{}.png", std::process::id()));
+        std::fs::write(&staged, out.stdout).ok()?;
+        std::fs::rename(&staged, &file).ok()?;
+        Some(file)
     }
 
     #[cfg(target_os = "linux")]

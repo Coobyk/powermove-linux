@@ -1546,7 +1546,11 @@ impl PlatformWindow for X11Window {
         if token.is_some() {
             return false;
         }
-        let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
+        // Pager requests are not subject to the focus-stealing prevention
+        // some window managers apply to application activation requests.
+        // GPUI activation is explicit (a menu action or a key in the app),
+        // so the request is intentional even though it uses CURRENT_TIME.
+        let data = [2, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
         let message = xproto::ClientMessageEvent::new(
             32,
             self.0.x_window,
