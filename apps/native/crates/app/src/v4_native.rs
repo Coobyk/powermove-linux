@@ -140,9 +140,11 @@ mod linux_impl {
         result
     }
 
-    pub fn announce<W>(_window: &W, _message: &str) {
-        // Accessibility announcements are delivered by GPUI/Linux's accessibility
-        // bridge when available; there is no AppKit notification to post.
+    /// Speaks `message` through the active window's AccessKit live region
+    /// (AT-SPI `Announcement`), where macOS posts an NSAccessibility
+    /// announcement.
+    pub fn announce<W>(_window: &W, message: &str) {
+        gpui::a11y_announce(message);
     }
 }
 #[cfg(not(target_os = "macos"))]
