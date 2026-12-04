@@ -50,20 +50,33 @@ mod linux_impl {
         menu_at(window, options, Place::Pointer, cx, choose);
     }
 
-    /// Linux windowing toolkits have no completion-bearing nested menu run
-    /// loop. Until the portable shell popup exposes completion at arbitrary
-    /// bounds, close deferred rather than blocking the app or dropping the
-    /// callback; tests still receive the exact menu model.
+    /// The menu opens in the editor window, drawn by the shell; `choose`
+    /// hears the picked row's preorder index, or `None` when it closes. A
+    /// window without a shell host (none draws menus) answers `None`.
     pub fn menu_at(
-        _window: &mut Window,
+        window: &mut Window,
         options: &[Value],
-        _place: Place,
+        place: Place,
         cx: &mut App,
         choose: impl FnOnce(Option<usize>, &mut App) + 'static,
     ) {
         #[cfg(test)]
         SHOWN.with(|shown| *shown.borrow_mut() = options.to_vec());
-        cx.defer(move |cx| choose(None, cx));
+        let Some(host) = pm_shell::host_of(window.window_handle()) else {
+            cx.defer(move |cx| choose(None, cx));
+            return;
+        };
+        let at = match place {
+            Place::Pointer => window.mouse_position(),
+            Place::Below(bounds) => bounds.bottom_left(),
+            Place::Above(bounds) => bounds.origin,
+        };
+        let entries = pm_shell::json_menu(options);
+        // The host may be borrowed by the caller: the menu opens next turn.
+        cx.defer(move |_| {
+            host.borrow()
+                .pick_menu(&entries, f32::from(at.x), f32::from(at.y), Box::new(choose));
+        });
     }
 
     /// Preorder identity keeps existing flat menu indices unchanged and gives

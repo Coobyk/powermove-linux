@@ -532,6 +532,57 @@ pub fn palette_choices(state: &MenuState, contributed: &[Choice]) -> Vec<Choice>
     choices
 }
 
+/// A menu described as JSON rows (the v4 controls' menus), as entries whose
+/// command is the row's index counted in preorder: separators, headers and
+/// submenu parents each take one, as the AppKit menu tags them.
+pub fn json_menu(options: &[serde_json::Value]) -> Vec<MenuEntry> {
+    fn build(options: &[serde_json::Value], next: &mut usize) -> Vec<MenuEntry> {
+        use serde_json::Value;
+        let mut entries = Vec::new();
+        for option in options {
+            let index = *next;
+            *next += 1;
+            if option.is_null() || option.get("separator") == Some(&Value::Bool(true)) {
+                entries.push(MenuEntry::separator());
+                continue;
+            }
+            let label = option
+                .get("label")
+                .and_then(Value::as_str)
+                .or_else(|| option.as_str())
+                .unwrap_or("");
+            if option.get("header") == Some(&Value::Bool(true)) {
+                entries.push(MenuEntry::header(label));
+                continue;
+            }
+            let children = option
+                .get("children")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            let enabled = option.get("disabled") != Some(&Value::Bool(true))
+                && option.get("enabled") != Some(&Value::Bool(false));
+            let mut entry = if children.is_empty() {
+                MenuEntry::item(label, index.to_string())
+            } else {
+                MenuEntry::submenu(label, build(children, next))
+            };
+            entry.enabled &= enabled;
+            entry.checked = option.get("checked") == Some(&Value::Bool(true));
+            // The key the main menu shows for the row's command.
+            entry.shortcut = option
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .and_then(menu::chord_for)
+                .map(|chord| super::keys::label(&chord))
+                .filter(|s| !s.is_empty());
+            entries.push(entry);
+        }
+        entries
+    }
+    build(options, &mut 0)
+}
+
 fn apply(host: &Rc<RefCell<Host>>, outcome: Outcome, window: &mut Window) {
     if let Ok(host) = host.try_borrow() {
         host.menu_outcome(outcome);
@@ -870,5 +921,36 @@ mod tests {
             .find(|e| e.command == "save")
             .unwrap();
         assert!(!save.enabled);
+    }
+
+    #[test]
+    fn json_rows_are_numbered_in_preorder_like_appkit_tags() {
+        use serde_json::json;
+        let rows = [
+            json!({"header": true, "label": "Clip"}),
+            json!({"label": "Split", "id": "split"}),
+            json!(null),
+            json!({"label": "Speed", "children": [
+                {"label": "Half", "checked": true},
+                {"separator": true},
+                {"label": "Double", "disabled": true},
+            ]}),
+            json!({"label": "Delete", "enabled": false}),
+            json!("Plain"),
+        ];
+        let m = super::json_menu(&rows);
+        assert!(m[0].header && !m[0].enabled);
+        assert_eq!((m[1].label.as_str(), m[1].command.as_str()), ("Split", "1"));
+        assert_eq!(m[2], MenuEntry::separator());
+        let speed = &m[3];
+        assert!(speed.enabled && speed.command.is_empty());
+        assert_eq!(speed.children[0].command, "4");
+        assert!(speed.children[0].checked);
+        assert_eq!(speed.children[1], MenuEntry::separator());
+        assert_eq!(speed.children[2].command, "6");
+        assert!(!speed.children[2].enabled);
+        assert_eq!(m[4].command, "7");
+        assert!(!m[4].enabled);
+        assert_eq!((m[5].label.as_str(), m[5].command.as_str()), ("Plain", "8"));
     }
 }

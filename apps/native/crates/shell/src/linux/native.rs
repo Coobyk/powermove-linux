@@ -67,6 +67,9 @@ impl MenuEntry {
     }
 }
 
+/// Hears the index of the row picked in a menu (`None`: it closed).
+pub type MenuPick = Box<dyn FnOnce(Option<usize>, &mut gpui::App)>;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MenuState {
     pub panels: Vec<(String, String)>,
@@ -675,6 +678,10 @@ pub struct Host {
     replays: RefCell<std::collections::VecDeque<(u64, gpui::KeyDownEvent)>>,
     window_ops: RefCell<Vec<WindowOp>>,
     pub(crate) overlay: RefCell<Option<crate::linux::menu_overlay::Overlay>>,
+    /// Who hears the row picked in the open menu, and picks waiting for the
+    /// window's command loop to deliver them.
+    menu_pick: RefCell<Option<MenuPick>>,
+    menu_picks: RefCell<Vec<(MenuPick, Option<usize>)>>,
     staged_native_panels: RefCell<Option<NativePanelGeometry>>,
     export_activity: Cell<Option<ExportActivity>>,
     agent_status: RefCell<AgentStatus>,
@@ -767,6 +774,8 @@ impl Host {
             replays: Default::default(),
             window_ops: Default::default(),
             overlay: Default::default(),
+            menu_pick: RefCell::default(),
+            menu_picks: RefCell::default(),
             staged_native_panels: RefCell::new(None),
             export_activity: Cell::new(None),
             agent_status: RefCell::new(AgentStatus::default()),
@@ -991,6 +1000,11 @@ impl Host {
         use crate::linux::menu_overlay::Outcome;
         let closed = match outcome {
             Outcome::Changed => None,
+            Outcome::Run { command, .. } if self.menu_pick.borrow().is_some() => {
+                self.overlay.borrow_mut().take();
+                self.picked(command.parse().ok());
+                Some(None)
+            }
             Outcome::Run { command, stays } => {
                 let (name, args) = crate::menu::split_palette_command(&command);
                 crate::telemetry::command(name, pm_telemetry::Via::Menu);
@@ -1009,6 +1023,7 @@ impl Host {
                 closed
             }
             Outcome::Close => self.overlay.borrow_mut().take().map(|o| {
+                self.picked(None);
                 if let Some(dismiss) = o.dismiss {
                     self.send_command(&dismiss, vec![]);
                 }
@@ -1022,6 +1037,35 @@ impl Host {
             }
         }
         self.window_op(WindowOp::Refresh);
+    }
+    fn picked(&self, index: Option<usize>) {
+        if let Some(choose) = self.menu_pick.borrow_mut().take() {
+            self.menu_picks.borrow_mut().push((choose, index));
+        }
+    }
+    /// The answers of menus opened with [`Self::pick_menu`], for the window's
+    /// command loop to deliver.
+    pub(crate) fn take_menu_picks(&self) -> Vec<(MenuPick, Option<usize>)> {
+        std::mem::take(&mut *self.menu_picks.borrow_mut())
+    }
+    /// Opens `items` as a menu at window point (`x`, `y`). Each item's
+    /// command is the index `choose` hears when it is picked; `choose` hears
+    /// `None` when the menu closes without a pick, as an AppKit menu's
+    /// tracking returns.
+    pub fn pick_menu(&self, items: &[MenuEntry], x: f32, y: f32, choose: MenuPick) {
+        self.close_menu();
+        if items.is_empty() {
+            self.menu_picks.borrow_mut().push((choose, None));
+            self.window_op(WindowOp::Refresh);
+            return;
+        }
+        self.show_overlay(crate::linux::menu_overlay::Overlay::at(
+            items.to_vec(),
+            x,
+            y,
+            None,
+        ));
+        *self.menu_pick.borrow_mut() = Some(choose);
     }
     fn show_overlay(&self, overlay: crate::linux::menu_overlay::Overlay) {
         // A menu still up is closed first, as AppKit ends its tracking.
