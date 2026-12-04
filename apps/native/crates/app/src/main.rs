@@ -700,7 +700,10 @@ fn main() -> Result<()> {
     let factory = Rc::new({
             let engine = engine.clone();
             let broker = broker.clone();
-            move |host, window, cx| {
+            move |host: Rc<RefCell<pm_shell::Host>>,
+                  window: &mut gpui::Window,
+                  cx: &mut gpui::App|
+                  -> Rc<dyn pm_shell::integration::Integration> {
                 if !started.replace(true) {
                     diag::line(serde_json::json!({"startup":"window"}));
                     // Development builds: the first-run intro again, over the

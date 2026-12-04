@@ -4428,7 +4428,10 @@ impl Controller {
                 headroom: 1.,
                 crop: None,
             },
+            #[cfg(target_os = "macos")]
             layer: Some(self.host.borrow().viewer_layer()),
+            #[cfg(not(target_os = "macos"))]
+            layer: Some(pm_engine_service::NativeLayer::default()),
             rate: self.rate,
             end: Some((self.duration() * TICKS_PER_SECOND as f64) as i64),
             audio: true,
@@ -4528,8 +4531,11 @@ impl Controller {
                 // P-LAUNCH-TRACE: Home's list is its content.
                 static FIRST: std::sync::Once = std::sync::Once::new();
                 FIRST.call_once(|| {
-                    mark_launch("recent");
-                    arm_present("recent");
+                    #[cfg(target_os = "macos")]
+                    {
+                        gpui_macos::launch::mark("recent");
+                        gpui_macos::launch::arm_present("recent");
+                    }
                 });
             }
         })
@@ -5717,7 +5723,8 @@ impl Controller {
             // Home, keep the editor open.
             "closeProject" => {
                 if self.session.is_some() {
-                    note_feel("tab.close");
+                    #[cfg(target_os = "macos")]
+                    gpui_macos::feel::note_now("tab.close");
                     self.request_close(crate::lifecycle::Intent::Project, cx);
                 }
             }
@@ -5733,16 +5740,19 @@ impl Controller {
                     }
                 }
                 CloseTab::Project => {
-                    note_feel("tab.close");
+                    #[cfg(target_os = "macos")]
+                    gpui_macos::feel::note_now("tab.close");
                     self.request_close(crate::lifecycle::Intent::Project, cx)
                 }
                 CloseTab::Window => {
-                    note_feel("tab.close");
+                    #[cfg(target_os = "macos")]
+                    gpui_macos::feel::note_now("tab.close");
                     self.request_close(crate::lifecycle::Intent::Window, cx)
                 }
             },
             "closeWindow" => {
-                note_feel("tab.close");
+                #[cfg(target_os = "macos")]
+                    gpui_macos::feel::note_now("tab.close");
                 self.request_close(crate::lifecycle::Intent::Window, cx)
             }
             // The project name's menu.

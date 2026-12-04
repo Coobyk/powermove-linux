@@ -657,11 +657,11 @@ impl Layers {
         self.drifting |= on;
     }
     fn fade(&self, _to: f32, spring: Spring, reduced: Option<f64>) -> Duration {
-        reduced.unwrap_or_else(|| {
+        Duration::from_secs_f64(reduced.unwrap_or_else(|| {
             let stiffness = spring.stiffness.max(1.) as f64;
             let damping = spring.damping.max(1.) as f64;
             (2.0 * std::f64::consts::PI / (stiffness.sqrt() / damping)).clamp(0.05, 1.5)
-        })
+        }))
     }
 }
 

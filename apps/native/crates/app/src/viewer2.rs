@@ -316,7 +316,7 @@ mod linux_impl {
         }
         pub fn embed<W>(_window: &W) -> anyhow::Result<Self> {
             Ok(Self::new(
-                crate::platform::NSWindow::new("embedded".into()),
+                crate::platform::NSWindow::new("embedded"),
                 true,
             ))
         }

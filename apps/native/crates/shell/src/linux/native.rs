@@ -283,7 +283,7 @@ pub const PROJECT_MENU_RECENT: usize = 5;
 /// app layer reads (`isKeyWindow`, `title`, `attachedSheet`).
 #[derive(Clone, Debug)]
 pub struct NativeWindow {
-    id: Rc<str>,
+    pub id: Rc<str>,
     title: Rc<RefCell<String>>,
     key: Rc<Cell<bool>>,
 }
@@ -332,6 +332,40 @@ impl NativeWindow {
     pub fn set_key(&self, key: bool) {
         self.key.set(key);
     }
+    #[allow(non_snake_case)]
+    pub fn makeKeyWindow(&self) {
+        self.key.set(true);
+    }
+    #[allow(non_snake_case)]
+    pub fn orderOut(&self, _sender: Option<&NativeWindow>) {
+        self.key.set(false);
+    }
+    #[allow(non_snake_case)]
+    pub fn parentWindow(&self) -> Option<std::sync::Arc<NativeWindow>> {
+        None
+    }
+    #[allow(non_snake_case)]
+    pub fn removeChildWindow(&self, _child: &NativeWindow) {}
+    /// GPUI owns keyboard focus on Linux; there is no AppKit responder chain.
+    #[allow(non_snake_case)]
+    pub fn firstResponder(&self) -> Option<std::sync::Arc<NativeView>> {
+        None
+    }
+    #[allow(non_snake_case)]
+    pub fn makeFirstResponder(&self, _responder: Option<&NativeView>) -> bool {
+        true
+    }
+}
+impl PartialEq for NativeWindow {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+impl Eq for NativeWindow {}
+impl From<&NativeWindow> for std::sync::Arc<NativeWindow> {
+    fn from(window: &NativeWindow) -> Self {
+        std::sync::Arc::new(window.clone())
+    }
 }
 
 /// Portable stand-in for the GPUI-native view object exposed on macOS.
@@ -340,12 +374,30 @@ pub struct NativeView {
     layer: Option<ViewerLayer>,
 }
 impl NativeView {
+    pub fn window(&self) -> Option<std::sync::Arc<NativeWindow>> {
+        None
+    }
+    /// GPUI lays out the content view on Linux; the frame is read from the window.
+    pub fn frame(&self) -> NativeFrame {
+        NativeFrame::default()
+    }
     pub fn layer(&self) -> Option<ViewerLayer> {
         self.layer.clone()
     }
     pub(crate) fn set_layer(&mut self, layer: ViewerLayer) {
         self.layer = Some(layer);
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NativeSize {
+    pub width: f64,
+    pub height: f64,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NativeFrame {
+    pub origin: (f64, f64),
+    pub size: NativeSize,
 }
 
 /// Linux rendering is GPUI/WGPU-backed; this token is the stable identity of
@@ -543,7 +595,7 @@ impl Popup {
 }
 
 pub struct Host {
-    pub window: NativeWindow,
+    pub window: std::sync::Arc<NativeWindow>,
     pub gpui: NativeView,
     pub viewer_rect: Rc<Cell<Option<crate::layout::Rect>>>,
     pub viewer_split: Cell<u8>,
@@ -609,7 +661,7 @@ impl Host {
         let mut gpui = NativeView::default();
         gpui.set_layer(layer.clone());
         let host = Self {
-            window: NativeWindow::new("editor"),
+            window: std::sync::Arc::new(NativeWindow::new("editor")),
             gpui,
             viewer_rect: Default::default(),
             viewer_split: Cell::new(1),
@@ -884,9 +936,9 @@ impl Host {
         self.menu_open.set(true);
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn open_menu<W>(
+    pub fn open_menu(
         &mut self,
-        _owner: Option<W>,
+        _owner: Option<std::sync::Arc<NativeWindow>>,
         choices: Vec<Choice>,
         _anchor: Option<crate::layout::Rect>,
         _other_triggers: Vec<crate::layout::Rect>,
@@ -911,7 +963,7 @@ impl Host {
         true
     }
     pub fn open_add_menu(&mut self, choices: Vec<Choice>, anchor: Option<crate::layout::Rect>) {
-        self.open_menu::<NativeWindow>(None, choices, anchor, vec![], None, None, "Search", None);
+        self.open_menu(None, choices, anchor, vec![], None, None, "Search", None);
     }
     pub fn set_model_picker_profile(&mut self, _profile: &Path) {}
     pub fn system(&self, _name: &str) -> bool {
@@ -987,6 +1039,15 @@ impl Host {
     pub fn set_receiving_drops(&mut self, pending: usize) {
         self.receiving_drops.set(pending);
     }
+    pub fn open_chooser<W>(
+        &mut self,
+        _owner: Option<W>,
+        _anchor: crate::layout::Rect,
+        spec: agent_chooser::Spec,
+        _dismiss: Option<String>,
+    ) {
+        *self.chooser.borrow_mut() = Some(spec);
+    }
     pub fn update_chooser(&mut self, spec: agent_chooser::Spec, _dismiss: Option<String>) -> bool {
         if self.chooser.borrow().is_none() {
             return false;
@@ -1057,7 +1118,7 @@ pub fn restore_tab_index<W>(_window: &W, _index: usize) {}
 pub(crate) fn join_restored_tab(_leader: u64, _member: u64) {}
 pub fn bring_session_window(_id: u64) {}
 pub fn bring_forward<W>(_window: &W) {}
-pub fn quit_blocker_window() -> Option<(NativeWindow, NativeWindow)> {
+pub fn quit_blocker_window() -> Option<(std::sync::Arc<NativeWindow>, std::sync::Arc<NativeWindow>)> {
     None
 }
 pub fn set_extension_menus(_sections: &[ExtensionMenuSection]) {}
