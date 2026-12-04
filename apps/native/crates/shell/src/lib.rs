@@ -26,6 +26,9 @@ pub mod kit;
 pub mod layout;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+#[path = "linux/viewer_share.rs"]
+pub mod viewer_share;
 #[cfg(target_os = "macos")]
 mod macos;
 /// The tokens that do not change with the appearance (sizes, text steps,

@@ -6,6 +6,8 @@
 struct Params {
     // mode (0 EDR, 1 PQ, 2 HLG, 3 SDR), source peak, target peak, SDR white.
     output: vec4<f32>,
+    // x: 1 premultiplies the encoded colour by alpha (a compositor texture).
+    flags: vec4<f32>,
 };
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> u: Params;
@@ -69,5 +71,6 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     } else {
         l = p3_to_srgb(p);
     }
-    return vec4<f32>(enc(l.r), enc(l.g), enc(l.b), a);
+    let o = vec3<f32>(enc(l.r), enc(l.g), enc(l.b));
+    return vec4<f32>(select(o, o * a, u.flags.x == 1.0), a);
 }

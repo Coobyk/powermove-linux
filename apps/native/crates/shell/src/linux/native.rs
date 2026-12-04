@@ -655,6 +655,15 @@ pub struct Host {
     viewer_deferred: Cell<bool>,
     viewer_retired: RefCell<Vec<std::sync::Arc<gpui::RenderImage>>>,
     viewer_raster_size: Cell<Option<(u32, u32)>>,
+    /// The newest exported frame, copied into `viewer_gpu` at paint.
+    viewer_shared: RefCell<Option<Box<dyn crate::viewer_share::SharedViewerFrame>>>,
+    viewer_gpu: RefCell<crate::viewer_share::ViewerGpu>,
+    /// Whether the viewer shows `viewer_gpu`'s texture rather than the raster.
+    viewer_on_gpu: Cell<bool>,
+    /// The window's device identity once painted (`Some(None)`: no import).
+    viewer_share_identity: Cell<Option<Option<crate::viewer_share::DeviceIdentity>>>,
+    viewer_share_failure: RefCell<Option<String>>,
+    viewer_share_copied: Cell<u64>,
 }
 
 impl Host {
@@ -727,6 +736,12 @@ impl Host {
             viewer_deferred: Cell::new(false),
             viewer_retired: RefCell::new(Vec::new()),
             viewer_raster_size: Cell::new(None),
+            viewer_shared: RefCell::new(None),
+            viewer_gpu: RefCell::new(Default::default()),
+            viewer_on_gpu: Cell::new(false),
+            viewer_share_identity: Cell::new(None),
+            viewer_share_failure: RefCell::new(None),
+            viewer_share_copied: Cell::new(0),
         };
         (Rc::new(RefCell::new(host)), receiver)
     }
@@ -807,10 +822,10 @@ impl Host {
         }
     }
     pub fn place_cached_viewer(&mut self) -> bool {
-        self.viewer_raster.borrow().is_some()
+        self.viewer_raster.borrow().is_some() || self.viewer_on_gpu.get()
     }
     pub fn stage_viewer_raster<L>(&mut self, _layer: L) -> bool {
-        if self.viewer_raster.borrow().is_some() {
+        if self.viewer_raster.borrow().is_some() || self.viewer_on_gpu.get() {
             self.viewer_deferred.set(true);
             true
         } else {
@@ -820,6 +835,8 @@ impl Host {
     pub fn reveal_viewer_raster(&mut self) {
         self.viewer_deferred.set(false);
         if let Some(staged) = self.viewer_staged.borrow_mut().take() {
+            self.viewer_on_gpu.set(false);
+            self.viewer_gpu.borrow_mut().clear();
             if let Some(old) = self.viewer_raster.borrow_mut().replace(staged) {
                 self.viewer_retired.borrow_mut().push(old);
             }
@@ -834,17 +851,74 @@ impl Host {
         };
         let image = std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(buffer)]));
         self.viewer_raster_size.set(Some((width, height)));
+        self.viewer_shared.borrow_mut().take();
         if self.viewer_deferred.get() {
             if let Some(old) = self.viewer_staged.borrow_mut().replace(image) {
                 self.viewer_retired.borrow_mut().push(old);
             }
-        } else if let Some(old) = self.viewer_raster.borrow_mut().replace(image) {
-            self.viewer_retired.borrow_mut().push(old);
+        } else {
+            self.viewer_on_gpu.set(false);
+            self.viewer_gpu.borrow_mut().clear();
+            if let Some(old) = self.viewer_raster.borrow_mut().replace(image) {
+                self.viewer_retired.borrow_mut().push(old);
+            }
         }
+    }
+    /// Publishes a frame the engine exported in video memory. It is copied
+    /// into the viewer's GPU texture at the next paint, unless a zoom/pan
+    /// transition holds it until [`Self::reveal_viewer_raster`].
+    pub fn set_viewer_shared_frame(&self, frame: Box<dyn crate::viewer_share::SharedViewerFrame>) {
+        self.viewer_raster_size.set(Some((frame.width(), frame.height())));
+        *self.viewer_shared.borrow_mut() = Some(frame);
+    }
+    /// The window's import capability, known after its first viewer paint:
+    /// `Some(None)` when it cannot import video memory.
+    pub fn viewer_share_identity(&self) -> Option<Option<crate::viewer_share::DeviceIdentity>> {
+        self.viewer_share_identity.get()
+    }
+    /// Why importing a shared frame failed, once (the producer falls back).
+    pub fn take_viewer_share_failure(&self) -> Option<String> {
+        self.viewer_share_failure.borrow_mut().take()
+    }
+    /// GPU bytes copied out of shared frames since the last call.
+    pub fn take_viewer_share_copied(&self) -> u64 {
+        self.viewer_share_copied.take()
+    }
+    /// The viewer's GPU texture to paint, after copying in a pending shared
+    /// frame; `None` while the raster is current.
+    pub fn viewer_texture(&self, window: &gpui::Window) -> Option<std::sync::Arc<gpui::NativeTexture>> {
+        if self.viewer_share_identity.get().is_none() {
+            self.viewer_share_identity
+                .set(Some(crate::viewer_share::ViewerGpu::identity(window)));
+        }
+        if !self.viewer_deferred.get()
+            && let Some(frame) = self.viewer_shared.borrow_mut().take()
+        {
+            match self.viewer_gpu.borrow_mut().upload(window, frame) {
+                Ok(bytes) => {
+                    self.viewer_share_copied.set(self.viewer_share_copied.get() + bytes);
+                    if !self.viewer_on_gpu.replace(true) {
+                        let mut retired = self.viewer_retired.borrow_mut();
+                        retired.extend(self.viewer_raster.borrow_mut().take());
+                        retired.extend(self.viewer_staged.borrow_mut().take());
+                    }
+                }
+                Err(reason) => {
+                    *self.viewer_share_failure.borrow_mut() = Some(reason);
+                }
+            }
+        }
+        self.viewer_on_gpu
+            .get()
+            .then(|| self.viewer_gpu.borrow().texture())
+            .flatten()
     }
     pub fn clear_viewer_raster(&self) {
         self.viewer_deferred.set(false);
         self.viewer_raster_size.set(None);
+        self.viewer_shared.borrow_mut().take();
+        self.viewer_on_gpu.set(false);
+        self.viewer_gpu.borrow_mut().clear();
         let mut retired = self.viewer_retired.borrow_mut();
         if let Some(old) = self.viewer_raster.borrow_mut().take() {
             retired.push(old);
