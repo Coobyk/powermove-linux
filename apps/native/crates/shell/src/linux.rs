@@ -51,7 +51,9 @@ pub(crate) fn hosts() -> Vec<Rc<RefCell<native::Host>>> {
         w.iter().filter_map(|e| e.host.upgrade()).collect()
     })
 }
-fn host_of(handle: AnyWindowHandle) -> Option<Rc<RefCell<native::Host>>> {
+pub use menu_overlay::json_menu;
+/// The shell host of an editor window.
+pub fn host_of(handle: AnyWindowHandle) -> Option<Rc<RefCell<native::Host>>> {
     WINDOWS.with(|w| {
         w.borrow()
             .iter()
@@ -426,6 +428,13 @@ fn open_editor_window(
                                     .as_ref()
                                     .map(|h| h.borrow().take_window_ops())
                                     .unwrap_or_default();
+                                let picks = loop_host
+                                    .as_ref()
+                                    .map(|h| h.borrow().take_menu_picks())
+                                    .unwrap_or_default();
+                                for (choose, index) in picks {
+                                    choose(index, cx);
+                                }
                                 for op in ops {
                                     match op {
                                         native::WindowOp::Activate => window.activate(),
