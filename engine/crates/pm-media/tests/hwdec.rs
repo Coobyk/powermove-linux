@@ -29,6 +29,10 @@ fn device_opens(kind: &str) -> bool {
 fn hardware_decode_matches_the_reference_or_falls_back() {
     // Read once per process; this file is its own test binary.
     unsafe { std::env::set_var("PM_MEDIA_HWDEC", "auto") };
+    // FFmpeg says why a hwaccel refused a stream only at its error level.
+    if std::env::var_os("PM_FFMPEG_LOG").is_none() {
+        unsafe { std::env::set_var("PM_FFMPEG_LOG", "error") };
+    }
     let files = videos(&fixtures_dir(), &|name| {
         let n = name.to_ascii_lowercase();
         n.contains("h264") || n.contains("hevc") || n.contains("avc")
@@ -40,9 +44,11 @@ fn hardware_decode_matches_the_reference_or_falls_back() {
     let mut files = files;
     files.truncate(4);
     let (cuda, vaapi) = (device_opens("cuda"), device_opens("vaapi"));
-    // The fixtures are 160x90, under NVDEC's smallest HEVC frame (144x144),
-    // so where NVENC can make one, a 1280x720 clip of each codec is decoded
-    // too. `nvenc-` in the name marks them.
+    // The fixtures are 160x90, and a T4 attached CUDA to the HEVC one yet
+    // decoded it in software. The suspected cause, not yet confirmed, is
+    // NVDEC's smallest HEVC frame; FFmpeg's error line above the summary
+    // says. So where NVENC can make one, a 1280x720 clip of each codec is
+    // decoded too. `nvenc-` in the name marks them.
     let made = std::env::temp_dir().join(format!("pm-media-hwdec-{}", std::process::id()));
     if cuda {
         std::fs::create_dir_all(&made).unwrap();
@@ -87,8 +93,8 @@ fn hardware_decode_matches_the_reference_or_falls_back() {
         assert!(problems.is_empty(), "{}: {problems:?}", path.display());
         // NVDEC decodes plain 8-bit 4:2:0 on every GPU it runs on; alpha
         // layers and other samplings are the driver's to refuse.
-        // A fixture NVDEC refuses for its size (HEVC under 144x144) is
-        // reported, not required.
+        // The small HEVC fixture's fallback is reported, not required, until
+        // its cause is known; the 1280x720 HEVC clip is required.
         let small_hevc = run.source.info.codec == "hevc" && !run.name.starts_with("nvenc-");
         let plain =
             run.source.info.pix_fmt == "yuv420p" && !run.name.contains("alpha") && !small_hevc;
