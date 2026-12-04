@@ -28,6 +28,8 @@ pub mod chromium;
 pub mod clock;
 pub mod conform;
 pub mod device;
+#[cfg(target_os = "linux")]
+pub mod device_linux;
 pub mod device_policy;
 pub mod error;
 pub mod graph;
