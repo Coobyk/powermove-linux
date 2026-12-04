@@ -359,6 +359,93 @@ fn add_to_sample_entry(
     kind: [u8; 4],
     payload: &[u8],
 ) -> Result<(), Error> {
+    add_box_to_sample_entry(path, handler, fields, kind, payload, false)
+}
+
+/// Writes the `mdcv` and `clli` boxes of a finished file's video sample
+/// entry, for encoders that state no HDR metadata themselves (FFmpeg fed raw
+/// frames). Unlike [`set_content_light`] the movie box may come first
+/// (faststart): the media after it moves and every chunk offset follows.
+pub fn set_hdr_metadata(path: &Path, mdcv: &[u8; 24], clli: Option<[u8; 4]>) -> Result<(), Error> {
+    add_box_to_sample_entry(path, b"vide", Some(78), *b"mdcv", mdcv, true)?;
+    match clli {
+        Some(clli) => add_box_to_sample_entry(path, b"vide", Some(78), *b"clli", &clli, true),
+        None => Ok(()),
+    }
+}
+
+/// Adds `by` to every chunk offset at or after `from` in the movie box `d`.
+fn shift_chunk_offsets(d: &mut [u8], from: u64, by: u64) -> Result<(), &'static str> {
+    let mut tables = vec![];
+    for trak in children(d, 8, d.len())
+        .into_iter()
+        .filter(|b| &b.kind == b"trak")
+    {
+        let mut parent = trak;
+        for kind in [b"mdia", b"minf", b"stbl"] {
+            parent = find(&children(d, parent.start, parent.end), kind).ok_or("malformed track")?;
+        }
+        for b in children(d, parent.start, parent.end) {
+            if &b.kind == b"stco" || &b.kind == b"co64" {
+                tables.push(b);
+            }
+        }
+    }
+    for t in tables {
+        let wide = &t.kind == b"co64";
+        let step = if wide { 8 } else { 4 };
+        let count = be32(d, t.start + 4).ok_or("short chunk offset table")? as usize;
+        let first = t.start + 8;
+        if count.checked_mul(step).is_none_or(|n| first + n > t.end) {
+            return Err("short chunk offset table");
+        }
+        for i in 0..count {
+            let o = first + i * step;
+            if wide {
+                let v = be64(d, o).unwrap();
+                if v >= from {
+                    d[o..o + 8].copy_from_slice(&(v + by).to_be_bytes());
+                }
+            } else {
+                let v = u64::from(be32(d, o).unwrap());
+                if v >= from {
+                    let moved = u32::try_from(v + by)
+                        .map_err(|_| "a 32-bit chunk offset would overflow")?;
+                    d[o..o + 4].copy_from_slice(&moved.to_be_bytes());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Moves `file[from..len]` forward by `by` bytes, last block first.
+fn shift_tail(file: &mut std::fs::File, from: u64, len: u64, by: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    const BLOCK: u64 = 8 << 20;
+    let mut buf = vec![0u8; BLOCK.min(len - from) as usize];
+    let mut end = len;
+    while end > from {
+        let n = BLOCK.min(end - from);
+        let start = end - n;
+        let block = &mut buf[..n as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(block)?;
+        file.seek(SeekFrom::Start(start + by))?;
+        file.write_all(block)?;
+        end = start;
+    }
+    Ok(())
+}
+
+fn add_box_to_sample_entry(
+    path: &Path,
+    handler: &[u8; 4],
+    fields: Option<usize>,
+    kind: [u8; 4],
+    payload: &[u8],
+    move_after: bool,
+) -> Result<(), Error> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let bad = |m: &str| Error::Verify(format!("container: {m}"));
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
@@ -429,9 +516,14 @@ fn add_to_sample_entry(
         }
         d[old.start..old.end].copy_from_slice(payload);
     } else {
-        // Growing the movie box moves whatever follows it.
+        // Growing the movie box moves whatever follows it: the media of a
+        // faststart file, whose chunk offsets then move with it.
         if at + size != len {
-            return Err(bad("moov is not the movie's last box"));
+            if !move_after {
+                return Err(bad("moov is not the movie's last box"));
+            }
+            shift_chunk_offsets(&mut d, at + size, boxed as u64).map_err(&bad)?;
+            shift_tail(&mut file, at + size, len, boxed as u64).map_err(io)?;
         }
         chain.push(entry);
         for b in &chain {

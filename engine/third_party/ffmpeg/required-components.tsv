@@ -183,6 +183,7 @@ filter	bwdif	present	software deinterlace reference (plan section 13)
 
 # ── Hardware acceleration ────────────────────────────────────────────────────
 hwaccel	videotoolbox	present-darwin	ProRes, H.264, HEVC decode through VideoToolbox (decision 12)
+hwaccel	cuda	present-linux	pm-media opt-in NVDEC decode (PM_MEDIA_HWDEC); nv-codec-headers load the driver at run time
 
 # ── Must be absent (GPL, nonfree, or ProRes outside VideoToolbox) ────────────
 encoder	libx264	absent	render-encoder.ts:15 encoderArgs (MP4 export, export_video mp4). Real MP4 exports through it: render-encoder.test.ts:41; e2e export-mp4 :7 and :61 (cancel), export-video-frames (5 mp4 export cases), native-export-performance:55 (profile, export at :90), media-intelligence:464 (SRT sidecar, export at :540); apps/desktop/scripts/test-mcp.mjs:77 (export_video mp4, inspected at :79-83). libx264 fixtures: e2e agent-media-tools:30, export-video-frames:19 (mp4 source, -crf 0), media-intelligence:59, video-scrubbing:31; media-tools.test.ts:36; gen.sh h264-aac.mp4, h264-aac.mov, converted.mkv (skipped, gen.sh checks)
