@@ -8,15 +8,18 @@ use crate::surfaces::sheet_layout::{
 };
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, SharedString,
-    Subscription, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
-    div, point, px, rgb, size,
+    AnyWindowHandle, App, Bounds, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, Pixels,
+    Point, Role, SharedString, Subscription, TitlebarOptions, Toggled, Window, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions, canvas, div, hsla, linear_color_stop,
+    linear_gradient, point, px, rgb, size,
 };
 use pm_design::Tokens;
 use pm_shell::text::{TextEvent, TextField, TextKind};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
+    rc::Rc,
+    sync::atomic::Ordering,
 };
 
 enum Msg {
@@ -32,7 +35,8 @@ enum Msg {
 
 thread_local! {
     static CHANNEL: (async_channel::Sender<Msg>, async_channel::Receiver<Msg>) = async_channel::unbounded();
-    static WINDOWS: RefCell<BTreeMap<u64, WindowHandle<SheetView>>> = RefCell::default();
+    /// Open sheets with the window each is a sheet of.
+    static WINDOWS: RefCell<BTreeMap<u64, (WindowHandle<SheetView>, Option<AnyWindowHandle>)>> = RefCell::default();
     static NEXT: Cell<u64> = const { Cell::new(1) };
     static REFRESH_QUEUED: Cell<bool> = const { Cell::new(false) };
 }
@@ -74,6 +78,28 @@ pub fn install(cx: &mut App) {
         }
     })
     .detach();
+    // A sheet goes with its owner: closing the owner cancels its sheets, and
+    // a sheet closed from its title bar is forgotten.
+    cx.on_window_closed(|cx, _| {
+        let live = cx.windows();
+        let orphans: Vec<_> = WINDOWS.with(|w| {
+            let mut windows = w.borrow_mut();
+            windows.retain(|_, (sheet, _)| live.contains(&(*sheet).into()));
+            windows
+                .iter()
+                .filter(|(_, (_, owner))| owner.is_some_and(|o| !live.contains(&o)))
+                .map(|(key, (sheet, _))| (*key, *sheet))
+                .collect()
+        });
+        for (key, sheet) in orphans {
+            WINDOWS.with(|w| w.borrow_mut().remove(&key));
+            let _ = sheet.update(cx, |view, window, _| {
+                view.send("cancel");
+                window.remove_window();
+            });
+        }
+    })
+    .detach();
 }
 
 fn handle(msg: Msg, cx: &mut App) {
@@ -86,49 +112,252 @@ fn handle(msg: Msg, cx: &mut App) {
         } => open(key, sheet, first, tx, cx),
         Msg::Refresh => {
             REFRESH_QUEUED.with(|queued| queued.set(false));
-            let handles: Vec<_> = WINDOWS.with(|w| w.borrow().values().copied().collect());
+            let handles: Vec<_> = WINDOWS.with(|w| w.borrow().values().map(|(sheet, _)| *sheet).collect());
             for handle in handles {
                 let _ = handle.update(cx, |view, _, cx| view.sync(cx));
             }
         }
         Msg::Close(key) => {
-            if let Some(handle) = WINDOWS.with(|w| w.borrow_mut().remove(&key)) {
+            if let Some((handle, _)) = WINDOWS.with(|w| w.borrow_mut().remove(&key)) {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
         }
     }
 }
 
-/// The window height that shows every row of `sheet` without scrolling.
+/// One place the keyboard can be in a sheet, in Tab order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    Field(String),
+    Swatch(String),
+    Toggle(String),
+    Popup(String),
+    Button(String),
+}
+impl Stop {
+    fn id(&self) -> &str {
+        match self {
+            Stop::Field(id) | Stop::Swatch(id) | Stop::Toggle(id) | Stop::Popup(id) | Stop::Button(id) => id,
+        }
+    }
+    /// The focus-handle key: a swatch and its hex field share an id.
+    fn key(&self) -> String {
+        let kind = match self {
+            Stop::Field(_) => "field",
+            Stop::Swatch(_) => "swatch",
+            Stop::Toggle(_) => "toggle",
+            Stop::Popup(_) => "popup",
+            Stop::Button(_) => "button",
+        };
+        format!("{kind}:{}", self.id())
+    }
+}
+
+/// Every control of `sheet`, shown or not, in reading order: rows top to
+/// bottom, then the footer buttons as drawn.
+fn controls(sheet: &Sheet) -> Vec<(Stop, bool)> {
+    let mut all = Vec::new();
+    for row in &sheet.rows {
+        let shown = !row.id().is_some_and(|id| sheet.hidden(id));
+        match row {
+            Row::Text { id, .. } => all.push((Stop::Field(id.clone()), shown)),
+            Row::Pair { ids, .. } => all.extend(ids.iter().map(|(id, _)| (Stop::Field(id.clone()), shown))),
+            Row::Swatch { id, .. } => {
+                all.push((Stop::Swatch(id.clone()), shown));
+                all.push((Stop::Field(id.clone()), shown));
+            }
+            Row::Toggle { id, .. } => all.push((Stop::Toggle(id.clone()), shown)),
+            Row::Popup { id, .. } => all.push((Stop::Popup(id.clone()), shown)),
+            Row::Line { .. } | Row::Heading(_) => {}
+        }
+    }
+    all.extend(sheet.footer_buttons().into_iter().map(|b| (Stop::Button(b.id.clone()), true)));
+    all
+}
+
+/// The Tab order: shown, enabled controls only (a disabled control is
+/// skipped, as AppKit's key view loop skips it).
+pub(crate) fn stops(sheet: &Sheet) -> Vec<Stop> {
+    controls(sheet)
+        .into_iter()
+        .filter(|(stop, shown)| *shown && sheet.enabled(stop.id()))
+        .map(|(stop, _)| stop)
+        .collect()
+}
+
+/// The stop Tab (or Shift-Tab) reaches from `current`, wrapping round.
+pub(crate) fn step(stops: &[Stop], current: Option<&Stop>, forward: bool) -> Option<Stop> {
+    let len = stops.len();
+    let at = current.and_then(|c| stops.iter().position(|s| s == c));
+    let next = match (at, forward) {
+        (Some(at), true) => (at + 1) % len.max(1),
+        (Some(at), false) => (at + len - 1) % len.max(1),
+        (None, true) => 0,
+        (None, false) => len.saturating_sub(1),
+    };
+    stops.get(next).cloned()
+}
+
+/// The item Up/Down reaches in a pop-up from `at`, skipping separators
+/// (empty titles) and stopping at the ends.
+pub(crate) fn popup_step(items: &[String], at: usize, forward: bool) -> usize {
+    let mut range: Box<dyn Iterator<Item = usize>> = if forward {
+        Box::new(at + 1..items.len())
+    } else {
+        Box::new((0..at.min(items.len())).rev())
+    };
+    range.find(|i| !items[*i].is_empty()).unwrap_or(at)
+}
+
+/// Controls ringed as invalid: those the model marks, and the control above
+/// a line of danger copy (a validation note under its field).
+pub(crate) fn invalid_marks(sheet: &Sheet, danger: u32) -> BTreeMap<String, u32> {
+    let mut marks = BTreeMap::new();
+    let mut above: Vec<&str> = Vec::new();
+    for row in &sheet.rows {
+        match row {
+            Row::Line { text, rgb, .. } => {
+                if text.ink().unwrap_or(*rgb) == danger && !text.stringValue().trim().is_empty() {
+                    marks.extend(above.iter().map(|id| ((*id).to_owned(), danger)));
+                }
+            }
+            Row::Heading(_) => above.clear(),
+            Row::Pair { ids, .. } => above = ids.iter().map(|(id, _)| id.as_str()).collect(),
+            row => above = row.id().into_iter().collect(),
+        }
+    }
+    for (stop, _) in controls(sheet) {
+        if let Some(rgb) = sheet.invalid(stop.id()) {
+            marks.insert(stop.id().to_owned(), rgb);
+        }
+    }
+    marks
+}
+
+/// Hue (degrees), saturation and value of `0xRRGGBB`.
+pub(crate) fn rgb_to_hsv(rgb: u32) -> [f32; 3] {
+    let [r, g, b] = [16, 8, 0].map(|shift| ((rgb >> shift) & 0xff) as f32 / 255.);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let delta = max - min;
+    let hue = if delta == 0. {
+        0.
+    } else if max == r {
+        60. * ((g - b) / delta).rem_euclid(6.)
+    } else if max == g {
+        60. * ((b - r) / delta + 2.)
+    } else {
+        60. * ((r - g) / delta + 4.)
+    };
+    [hue, if max == 0. { 0. } else { delta / max }, max]
+}
+
+pub(crate) fn hsv_to_rgb([h, s, v]: [f32; 3]) -> u32 {
+    let f = |n: f32| {
+        let k = (n + h.rem_euclid(360.) / 60.) % 6.;
+        let c = v - v * s * k.min(4. - k).clamp(0., 1.);
+        (c.clamp(0., 1.) * 255.).round() as u32
+    };
+    f(5.) << 16 | f(3.) << 8 | f(1.)
+}
+
+/// The authored form of a picked colour, as the AppKit well reports it.
+/// The action Return sends, if any. In a text field of a sheet that asked
+/// for sheet keys it is `apply`; otherwise the enabled default button, which
+/// may want Ctrl/⌘ held (`command`).
+pub(crate) fn apply_action(sheet: &Sheet, command: bool, from_field: bool) -> Option<String> {
+    if from_field && sheet.sheet_keys.load(Ordering::Relaxed) {
+        return Some("apply".into());
+    }
+    sheet
+        .button_specs
+        .iter()
+        .find(|b| b.default && sheet.enabled(&b.id) && (!b.command || command))
+        .map(|b| b.id.clone())
+}
+
+/// The action Escape sends, if any: `cancel` from a field of a sheet with
+/// sheet keys, otherwise the enabled Cancel button.
+pub(crate) fn cancel_action(sheet: &Sheet, from_field: bool) -> Option<String> {
+    if from_field && sheet.sheet_keys.load(Ordering::Relaxed) {
+        return Some("cancel".into());
+    }
+    sheet
+        .button_specs
+        .iter()
+        .find(|b| b.cancel && sheet.enabled(&b.id))
+        .map(|b| b.id.clone())
+}
+
+pub(crate) fn hex(rgb: u32) -> String {
+    format!("#{:06X}", rgb & 0xff_ffff)
+}
+
+/// What an arrow or page key does to a colour being picked: Left/Right
+/// saturation, Up/Down brightness, Page Up/Down hue. Shift takes larger steps.
+pub(crate) fn nudge(hsv: [f32; 3], key: &str, large: bool) -> Option<[f32; 3]> {
+    let [h, s, v] = hsv;
+    let unit = if large { 0.1 } else { 0.02 };
+    let turn = if large { 30. } else { 5. };
+    Some(match key {
+        "left" => [h, (s - unit).max(0.), v],
+        "right" => [h, (s + unit).min(1.), v],
+        "up" => [h, s, (v + unit).min(1.)],
+        "down" => [h, s, (v - unit).max(0.)],
+        "pageup" => [(h + turn).rem_euclid(360.), s, v],
+        "pagedown" => [(h - turn).rem_euclid(360.), s, v],
+        _ => return None,
+    })
+}
+
+const PICKER_PLANE: f32 = 120.;
+const PICKER_HUE: f32 = 14.;
+const PRESETS: [u32; 10] = [
+    0x000000, 0xFFFFFF, 0x808080, 0xFF3B30, 0xFF9500, 0xFFCC00, 0x34C759, 0x00C7BE, 0x007AFF, 0xAF52DE,
+];
+
+fn line_count(text: &str, reserve: &str) -> usize {
+    text.split('\n').count().max(reserve.split('\n').count())
+}
+
+/// The window height that shows every row of `sheet` without scrolling: the
+/// first guess a sheet opens at (it then fits itself to what it laid out).
 pub(crate) fn sheet_height(sheet: &Sheet, t: &Tokens, layout: &SheetLayout) -> f32 {
     let body = f64::from(t.typography.body);
+    let gap = f64::from(t.metrics.gap);
     let rows: f64 = sheet
         .rows
         .iter()
         .filter(|row| !row.id().is_some_and(|id| sheet.hidden(id)))
         .map(|row| match row {
-            Row::Line { size, .. } => size * 1.5,
-            Row::Text { lines, .. } if *lines > 1 => *lines as f64 * body * 1.3 + layout.gap,
-            _ => layout.row.max(layout.field) + layout.gap,
+            Row::Line { text, reserve, size, .. } => {
+                line_count(&text.stringValue(), reserve) as f64 * size * 1.4 + gap
+            }
+            Row::Text { lines, .. } if *lines > 1 => (*lines as f64 + 1.) * body * 1.3 + 2. * gap,
+            _ => layout.row.max(layout.field) + gap,
         })
         .sum();
     let title = f64::from(t.typography.title) * 1.6;
+    let message = if sheet.footer_message().0.is_empty() { 0. } else { body * 1.4 + gap };
     let footer = layout.field + 2. * layout.gap;
-    (2. * layout.inset + title + rows + footer + layout.gap) as f32
+    (2. * layout.inset + title + rows + message + footer + layout.gap) as f32
+}
+
+/// Where a sheet opens: centred on its owner, hanging under the toolbar.
+pub(crate) fn sheet_origin(owner: Option<Bounds<Pixels>>, width: f32, toolbar: f32) -> Point<Pixels> {
+    owner.map_or(point(px(120.), px(120.)), |b| {
+        point(b.origin.x + (b.size.width - px(width)) / 2., b.origin.y + px(toolbar))
+    })
 }
 
 fn open(key: u64, sheet: Sheet, first: Option<String>, tx: async_channel::Sender<String>, cx: &mut App) {
     let tokens = sheet.tokens.clone().unwrap_or_else(pm_shell::tokens);
     let layout = SheetLayout::resolve(&tokens, sheet.wide);
     let (width, height) = (layout.width as f32, sheet_height(&sheet, &tokens, &layout));
-    let parent = cx.active_window();
+    // The owner is the window the request came from: the active one, which
+    // is a sheet itself when this is an alert over a sheet.
+    let parent = cx.active_window().or_else(|| cx.windows().first().copied());
     let owner = parent.and_then(|h| h.update(cx, |_, window, _| window.bounds()).ok());
-    let origin = owner.map_or(point(px(120.), px(120.)), |b| {
-        point(
-            b.origin.x + (b.size.width - px(width)) / 2.,
-            b.origin.y + px(tokens.metrics.toolbar),
-        )
-    });
+    let origin = sheet_origin(owner, width, tokens.metrics.toolbar);
     let mut options = WindowOptions::new()
         .kind(WindowKind::Dialog)
         .window_bounds(Some(WindowBounds::Windowed(Bounds::new(
@@ -137,6 +366,7 @@ fn open(key: u64, sheet: Sheet, first: Option<String>, tx: async_channel::Sender
         ))));
     options.parent = parent;
     options.is_minimizable = false;
+    options.window_min_size = Some(size(px(width.min(320.)), px(layout.field as f32 * 4.)));
     options.titlebar = Some(TitlebarOptions {
         title: Some(sheet.title.clone().into()),
         ..Default::default()
@@ -146,14 +376,23 @@ fn open(key: u64, sheet: Sheet, first: Option<String>, tx: async_channel::Sender
         cx.new(|cx| SheetView::new(sheet, first, tx, tokens, layout, window, cx))
     });
     match opened {
-        Ok(handle) => WINDOWS.with(|w| {
-            w.borrow_mut().insert(key, handle);
-        }),
+        Ok(handle) => {
+            WINDOWS.with(|w| {
+                w.borrow_mut().insert(key, (handle, parent));
+            });
+            // A sheet is key the moment it is up: its first click presses.
+            let _ = handle.update(cx, |_, window, _| window.activate());
+        }
         Err(error) => {
             eprintln!("sheet: could not open a window: {error:#}");
             let _ = cancel.try_send("cancel".into());
         }
     }
+}
+
+struct Picking {
+    id: String,
+    hsv: [f32; 3],
 }
 
 struct SheetView {
@@ -162,8 +401,15 @@ struct SheetView {
     tokens: Tokens,
     layout: SheetLayout,
     fields: BTreeMap<String, Entity<TextField>>,
-    order: Vec<String>,
-    open_popup: Option<String>,
+    /// Focus handles of the controls that are not text fields, by `Stop::key`.
+    handles: BTreeMap<String, FocusHandle>,
+    /// The open pop-up and its highlighted item.
+    open_popup: Option<(String, usize)>,
+    picking: Option<Picking>,
+    plane: Rc<Cell<Bounds<Pixels>>>,
+    hue: Rc<Cell<Bounds<Pixels>>>,
+    /// The content height the window was last fitted to.
+    fitted: Rc<Cell<f32>>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -179,70 +425,102 @@ impl SheetView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut fields = BTreeMap::new();
-        let mut order = Vec::new();
         let mut subscriptions = Vec::new();
         let values = sheet.values.lock().unwrap().clone();
-        let mut add = |id: &str, placeholder: &str, kind: TextKind, unit: &str, secure: bool, cx: &mut Context<Self>| {
+        let mut add = |id: &str, name: &str, placeholder: &str, kind: TextKind, unit: &str, secure: bool, lines: usize, cx: &mut Context<Self>| {
             let value = values.get(id).cloned().unwrap_or_default();
             let t = tokens.clone();
             let field = cx.new(|cx| {
                 let mut field = TextField::new(kind, placeholder, &value, t, window, cx);
                 field.set_secure(secure);
+                field.set_label(name);
+                field.set_min_lines(lines);
+                if lines > 0 {
+                    field.set_code(pm_design::MONO_FONT);
+                }
                 if !unit.is_empty() {
                     field.set_unit(Some(unit.to_owned().into()));
                 }
                 field
             });
             let id = id.to_owned();
-            subscriptions.push(cx.subscribe(&field, {
+            subscriptions.push(cx.subscribe_in(&field, window, {
                 let id = id.clone();
-                move |this: &mut Self, _, event: &TextEvent, cx| this.field_event(&id, event, cx)
+                move |this: &mut Self, _, event: &TextEvent, window, cx| this.field_event(&id, event, window, cx)
             }));
-            order.push(id.clone());
             fields.insert(id, field);
         };
+        let placeholder = |id: &str| sheet.placeholders.get(id).cloned().unwrap_or_default();
         for row in &sheet.rows {
             match row {
                 Row::Text { id, label, secure, lines, unit, .. } => {
-                    let kind = if *lines > 1 {
-                        TextKind::Multiline
+                    let (kind, lines) = if *lines > 1 {
+                        (TextKind::Multiline, *lines)
                     } else if unit.is_empty() {
-                        TextKind::Form
+                        (TextKind::Form, 0)
                     } else {
-                        TextKind::FormNumber
+                        (TextKind::FormNumber, 0)
                     };
-                    add(id, label, kind, unit, *secure, cx)
+                    add(id, label, &placeholder(id), kind, unit, *secure, lines, cx)
                 }
-                Row::Pair { ids, unit, .. } => {
+                Row::Pair { label, ids, unit, .. } => {
                     for (id, sub) in ids {
-                        add(id, sub, TextKind::FormNumber, unit, false, cx)
+                        add(id, &format!("{label} {sub}"), sub, TextKind::FormNumber, unit, false, 0, cx)
                     }
                 }
-                Row::Swatch { id, .. } => add(id, "#RRGGBB", TextKind::Form, "", false, cx),
+                Row::Swatch { id, label, .. } => add(id, label, "#RRGGBB", TextKind::Form, "", false, 0, cx),
                 _ => {}
             }
         }
-        let tx_close = tx.clone();
+        let handles = controls(&sheet)
+            .into_iter()
+            .filter(|(stop, _)| !matches!(stop, Stop::Field(_)))
+            .map(|(stop, _)| (stop.key(), cx.focus_handle()))
+            .collect();
+        // The title bar's close button is Escape: it presses Cancel, and
+        // does nothing while Cancel is disabled (a request is in flight).
+        let (tx_close, closing) = (tx.clone(), sheet.clone());
         window.on_window_should_close(cx, move |_, _| {
-            let _ = tx_close.try_send("cancel".into());
-            true
+            match cancel_action(&closing, false) {
+                Some(action) => {
+                    let _ = tx_close.try_send(action);
+                    true
+                }
+                None if closing.button_specs.iter().any(|b| b.cancel) => false,
+                None => {
+                    let _ = tx_close.try_send("cancel".into());
+                    true
+                }
+            }
         });
         let focus = cx.focus_handle();
-        match first.and_then(|id| fields.get(&id).cloned()) {
-            Some(field) => field.update(cx, |f, cx| f.begin_editing_selecting_all(cx)),
-            None => window.focus(&focus, cx),
-        }
-        Self {
+        let mut view = Self {
             sheet,
             tx,
             tokens,
             layout,
             fields,
-            order,
+            handles,
             open_popup: None,
+            picking: None,
+            plane: Default::default(),
+            hue: Default::default(),
+            fitted: Default::default(),
             focus,
             _subscriptions: subscriptions,
+        };
+        view.sync(cx);
+        // AppKit starts a sheet on the field it was asked to select, else on
+        // its first key view.
+        let start = first
+            .map(Stop::Field)
+            .filter(|stop| view.fields.contains_key(stop.id()) && view.sheet.enabled(stop.id()))
+            .or_else(|| stops(&view.sheet).into_iter().find(|s| matches!(s, Stop::Field(_))));
+        match start {
+            Some(stop) => view.focus_stop(&stop, window, cx),
+            None => window.focus(&view.focus, cx),
         }
+        view
     }
 
     fn send(&self, id: &str) {
@@ -257,71 +535,292 @@ impl SheetView {
             .insert(id.to_owned(), value.to_owned());
     }
 
-    fn default_button(&self) -> Option<String> {
-        self.sheet
-            .button_specs
-            .iter()
-            .find(|b| b.default && self.sheet.buttons.get(&b.id).is_some_and(|s| s.isEnabled()))
-            .map(|b| b.id.clone())
+    fn value(&self, id: &str) -> String {
+        self.sheet.values.lock().unwrap().get(id).cloned().unwrap_or_default()
     }
 
-    fn field_event(&mut self, id: &str, event: &TextEvent, cx: &mut Context<Self>) {
+    /// Where the keyboard is: the field being edited, else the focused control.
+    fn current(&self, window: &Window, cx: &App) -> Option<Stop> {
+        controls(&self.sheet).into_iter().map(|(stop, _)| stop).find(|stop| match stop {
+            Stop::Field(id) => self.fields.get(id).is_some_and(|f| f.read(cx).is_editing()),
+            stop => self.handles.get(&stop.key()).is_some_and(|h| h.is_focused(window)),
+        })
+    }
+
+    fn focus_stop(&mut self, stop: &Stop, window: &mut Window, cx: &mut Context<Self>) {
+        for (id, field) in &self.fields {
+            if *stop != Stop::Field(id.clone()) {
+                field.update(cx, |f, cx| f.blur(cx));
+            }
+        }
+        if self.open_popup.as_ref().is_some_and(|(id, _)| *stop != Stop::Popup(id.clone())) {
+            self.open_popup = None;
+        }
+        match stop {
+            Stop::Field(id) => {
+                if let Some(field) = self.fields.get(id) {
+                    field.update(cx, |f, cx| f.begin_editing_selecting_all(cx));
+                }
+            }
+            stop => {
+                if let Some(handle) = self.handles.get(&stop.key()) {
+                    window.focus(handle, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn tab(&mut self, from: Option<Stop>, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(next) = step(&stops(&self.sheet), from.as_ref(), forward) {
+            self.focus_stop(&next, window, cx);
+        }
+    }
+
+    /// Return: presses the default button. `command` is whether Ctrl/⌘ is held.
+    fn apply(&self, command: bool) {
+        if let Some(action) = apply_action(&self.sheet, command, false) {
+            self.send(&action);
+        }
+    }
+
+    fn toggle(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.sheet.enabled(id) {
+            return;
+        }
+        let on = self.value(id) == "true";
+        self.set_value(id, if on { "false" } else { "true" });
+        self.send(id);
+        cx.notify();
+    }
+
+    fn toggle_popup(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(control) = self.sheet.controls.get(id).filter(|c| c.enabled()) else {
+            return;
+        };
+        self.picking = None;
+        self.open_popup = match &self.open_popup {
+            Some((open, _)) if open == id => None,
+            _ => Some((id.to_owned(), control.selected())),
+        };
+        cx.notify();
+    }
+
+    fn choose(&mut self, id: &str, index: usize, cx: &mut Context<Self>) {
+        self.open_popup = None;
+        if let Some(control) = self.sheet.controls.get(id).filter(|c| c.enabled()) {
+            if control.items().get(index).is_some_and(|item| !item.is_empty()) {
+                control.select(index);
+                self.send(id);
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_picker(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.sheet.enabled(id) {
+            return;
+        }
+        self.open_popup = None;
+        self.picking = match &self.picking {
+            Some(picking) if picking.id == id => None,
+            _ => Some(Picking {
+                id: id.to_owned(),
+                hsv: rgb_to_hsv(crate::sheets::hex_colour(&self.value(id)).unwrap_or(0)),
+            }),
+        };
+        cx.notify();
+    }
+
+    /// Writes a picked colour through: the value, its hex field, the action.
+    fn pick(&mut self, hsv: [f32; 3], cx: &mut Context<Self>) {
+        let Some(picking) = &mut self.picking else {
+            return;
+        };
+        picking.hsv = hsv;
+        let (id, text) = (picking.id.clone(), hex(hsv_to_rgb(hsv)));
+        if self.value(&id) != text {
+            self.set_value(&id, &text);
+            if let Some(field) = self.fields.get(&id) {
+                field.update(cx, |f, cx| f.set_value(&text, cx));
+            }
+            self.send(&id);
+        }
+        cx.notify();
+    }
+
+    fn drag(&mut self, hue: bool, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(picking) = &self.picking else {
+            return;
+        };
+        let bounds = if hue { self.hue.get() } else { self.plane.get() };
+        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+            return;
+        }
+        let x = ((at.x - bounds.origin.x) / bounds.size.width).clamp(0., 1.);
+        let y = ((at.y - bounds.origin.y) / bounds.size.height).clamp(0., 1.);
+        let [h, s, v] = picking.hsv;
+        self.pick(if hue { [x * 360., s, v] } else { [h, x, 1. - y] }, cx);
+    }
+
+    fn activate(&mut self, stop: &Stop, cx: &mut Context<Self>) {
+        match stop {
+            Stop::Toggle(id) => self.toggle(id, cx),
+            Stop::Popup(id) => self.toggle_popup(id, cx),
+            Stop::Swatch(id) => self.toggle_picker(id, cx),
+            Stop::Button(id) => {
+                if self.sheet.enabled(id) {
+                    self.send(id);
+                }
+            }
+            Stop::Field(_) => {}
+        }
+    }
+
+    fn field_event(&mut self, id: &str, event: &TextEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.sheet.editors.contains_key(id);
         match event {
-            TextEvent::Changed(value) => self.set_value(id, value),
+            TextEvent::Changed(value) => {
+                self.set_value(id, value);
+                if let Some(picking) = self.picking.as_mut().filter(|p| p.id == id)
+                    && let Some(rgb) = crate::sheets::hex_colour(value)
+                {
+                    picking.hsv = rgb_to_hsv(rgb);
+                }
+                // AppKit's `controlTextDidChange:` / `textDidChange:`.
+                self.send(&format!("changed:{id}"));
+            }
             TextEvent::Committed(value) => {
                 self.set_value(id, value);
                 self.send(id);
             }
+            // An editor submits on Ctrl/⌘-Return only; a field on Return.
             TextEvent::Submitted(_) => {
-                if let Some(default) = self.default_button() {
-                    self.send(&default);
+                if let Some(action) = apply_action(&self.sheet, editor, true) {
+                    self.send(&action);
                 }
             }
-            TextEvent::Cancelled | TextEvent::Key("escape") => self.send("cancel"),
-            TextEvent::Key(key @ ("tab" | "backtab")) => {
-                let Some(at) = self.order.iter().position(|o| o == id) else {
-                    return;
-                };
-                let len = self.order.len();
-                let next = if *key == "tab" { (at + 1) % len } else { (at + len - 1) % len };
-                if let Some(field) = self.fields.get(&self.order[next]).cloned() {
-                    if let Some(current) = self.fields.get(id).cloned() {
-                        current.update(cx, |f, cx| f.blur(cx));
+            TextEvent::Cancelled | TextEvent::Key("escape") => {
+                if self.open_popup.take().is_none() && self.picking.take().is_none() {
+                    if let Some(action) = cancel_action(&self.sheet, true) {
+                        self.send(&action);
                     }
-                    field.update(cx, |f, cx| f.begin_editing_selecting_all(cx));
                 }
+            }
+            TextEvent::Key(key @ ("tab" | "backtab")) => {
+                self.tab(Some(Stop::Field(id.to_owned())), *key == "tab", window, cx);
             }
             _ => {}
         }
         cx.notify();
     }
 
-    /// Shows values a controller wrote (an aspect lock, a preset) in fields
-    /// the person is not typing in.
+    /// Shows what a controller wrote (values, enabled states, validation and
+    /// parse marks) in fields the person is not typing in.
     fn sync(&mut self, cx: &mut Context<Self>) {
         let values = self.sheet.values.lock().unwrap().clone();
+        let invalid = invalid_marks(&self.sheet, self.tokens.colors.danger);
         for (id, field) in &self.fields {
-            let Some(value) = values.get(id) else { continue };
+            let enabled = self.sheet.enabled(id);
+            let mark = self.sheet.editors.get(id).and_then(|e| e.mark());
+            let ring = invalid.get(id).copied();
             field.update(cx, |f, cx| {
-                if !f.is_editing() && f.value() != value {
+                f.set_enabled(enabled, cx);
+                f.set_invalid(ring, cx);
+                f.set_mark(mark, cx);
+                if let Some(value) = values.get(id)
+                    && !f.is_editing()
+                    && f.value() != value
+                {
                     f.set_value(value, cx)
                 }
             });
         }
+        if let Some((id, _)) = &self.open_popup
+            && !self.sheet.enabled(id)
+        {
+            self.open_popup = None;
+        }
+        if let Some(picking) = &mut self.picking {
+            if !self.sheet.enabled(&picking.id) {
+                self.picking = None;
+            } else if let Some(rgb) = values.get(&picking.id).and_then(|v| crate::sheets::hex_colour(v))
+                && hsv_to_rgb(picking.hsv) != rgb
+            {
+                picking.hsv = rgb_to_hsv(rgb);
+            }
+        }
         cx.notify();
     }
 
-    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        match event.keystroke.key.as_str() {
-            "escape" if self.open_popup.take().is_some() => cx.notify(),
-            "escape" => self.send("cancel"),
-            "enter" => {
-                if let Some(default) = self.default_button() {
-                    self.send(&default);
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let m = event.keystroke.modifiers;
+        let current = self.current(window, cx);
+        match key {
+            "tab" => self.tab(current, !m.shift, window, cx),
+            "escape" => {
+                if self.open_popup.take().is_some() || self.picking.take().is_some() {
+                    cx.notify();
+                } else if let Some(action) = cancel_action(&self.sheet, false) {
+                    self.send(&action);
                 }
             }
-            _ => {}
+            "enter" | "space" if self.open_popup.is_some() => {
+                if let Some((id, at)) = self.open_popup.clone() {
+                    self.choose(&id, at, cx);
+                }
+            }
+            "enter" if self.picking.is_some() => {
+                self.picking = None;
+                cx.notify();
+            }
+            // Space presses the focused control; Return presses a focused
+            // button, else the default one.
+            "space" => {
+                if let Some(stop) = current {
+                    self.activate(&stop, cx);
+                }
+            }
+            "enter" => match current {
+                Some(stop @ Stop::Button(_)) => self.activate(&stop, cx),
+                _ => self.apply(m.control || m.platform),
+            },
+            "up" | "down" | "home" | "end" if self.open_popup.is_some() => {
+                if let Some((id, at)) = &mut self.open_popup
+                    && let Some(control) = self.sheet.controls.get(id.as_str())
+                {
+                    let items = control.items();
+                    *at = match key {
+                        "up" => popup_step(&items, *at, false),
+                        "down" => popup_step(&items, *at, true),
+                        "home" => popup_step(&items, usize::MAX, true).min(popup_step(&items, 1, false)),
+                        _ => popup_step(&items, items.len(), false),
+                    };
+                    cx.notify();
+                }
+            }
+            "up" | "down" if matches!(current, Some(Stop::Popup(_))) => {
+                if let Some(stop) = current {
+                    self.activate(&stop, cx);
+                }
+            }
+            key => {
+                if let Some(hsv) = self.picking.as_ref().and_then(|p| nudge(p.hsv, key, m.shift)) {
+                    self.pick(hsv, cx);
+                } else {
+                    return;
+                }
+            }
         }
+        cx.stop_propagation();
+    }
+
+    /// The focus ring every control that is not a field shares.
+    fn ring(&self, stop: &Stop, window: &Window) -> (FocusHandle, gpui::Rgba) {
+        let handle = self.handles.get(&stop.key()).cloned().unwrap_or_else(|| self.focus.clone());
+        let alpha = if handle.is_focused(window) { 1. } else { 0. };
+        (handle, pm_shell::kit::ink(self.tokens.colors.focus, alpha))
     }
 
     fn labelled(&self, label: &str, control: impl IntoElement) -> gpui::Div {
@@ -340,7 +839,7 @@ impl SheetView {
             .child(div().w(px(self.layout.value_column as f32)).child(control))
     }
 
-    fn popup(&self, id: &str, cx: &mut Context<Self>) -> gpui::Div {
+    fn popup(&self, id: &str, label: &str, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let t = &self.tokens;
         let Some(control) = self.sheet.controls.get(id).cloned() else {
             return div();
@@ -349,60 +848,78 @@ impl SheetView {
         let selected = control.selected();
         let enabled = control.enabled();
         let title = items.get(selected).cloned().unwrap_or_default();
-        let open = self.open_popup.as_deref() == Some(id);
+        let open = self.open_popup.as_ref().filter(|(open, _)| open == id).map(|(_, at)| *at);
         let field = px(self.layout.field as f32);
-        let mut column = div().flex().flex_col().child(
+        let stop = Stop::Popup(id.to_owned());
+        let (handle, ring) = self.ring(&stop, window);
+        let mut column = div().flex().flex_col().gap(px(t.metrics.gap / 2.)).child(
             div()
                 .id(SharedString::from(format!("popup-{id}")))
+                .track_focus(&handle)
+                .role(Role::ComboBox)
+                .aria_label(SharedString::from(label.to_owned()))
+                .aria_value(SharedString::from(title.clone()))
+                .aria_expanded(open.is_some())
+                .aria_disabled(!enabled)
                 .h(field)
                 .px(px(t.metrics.gap))
                 .flex()
                 .items_center()
                 .justify_between()
                 .rounded(px(t.metrics.control_radius))
+                .border_1()
+                .border_color(ring)
                 .bg(pm_shell::kit::ink(t.colors.text, t.translucency.hover))
                 .text_color(rgb(if enabled { t.colors.text } else { t.colors.muted }))
+                .when(!enabled, |d| d.opacity(0.6))
                 .child(SharedString::from(title))
-                .child("▾")
+                .child(div().text_color(rgb(t.colors.muted)).child("▾"))
                 .when(enabled, |d| {
-                    let id = id.to_owned();
-                    d.on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_popup = (this.open_popup.as_deref() != Some(&id)).then(|| id.clone());
-                        cx.notify();
+                    d.on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus_stop(&stop, window, cx);
+                        this.activate(&stop, cx);
                     }))
                 }),
         );
-        if open {
+        if let Some(highlighted) = open {
             let mut list = div()
+                .id(SharedString::from(format!("popup-{id}-items")))
+                .role(Role::ListBox)
+                .aria_label(SharedString::from(label.to_owned()))
                 .flex()
                 .flex_col()
-                .rounded(px(t.metrics.control_radius))
+                .p(px(t.metrics.gap / 2.))
+                .rounded(px(t.metrics.control_radius + t.metrics.gap / 2.))
                 .bg(rgb(t.colors.floating))
                 .border_1()
                 .border_color(rgb(t.colors.separator));
             for (index, item) in items.into_iter().enumerate() {
                 if item.is_empty() {
-                    list = list.child(div().h(px(1.)).bg(rgb(t.colors.separator)));
+                    list = list.child(div().my(px(t.metrics.gap / 2.)).h(px(1.)).bg(rgb(t.colors.separator)));
                     continue;
                 }
                 let id = id.to_owned();
-                let control = control.clone();
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("popup-{id}-{index}")))
+                        .role(Role::ListBoxOption)
+                        .aria_label(SharedString::from(item.clone()))
+                        .aria_selected(index == selected)
                         .h(field)
                         .px(px(t.metrics.gap))
                         .flex()
                         .items_center()
-                        .when(index == selected, |d| d.bg(pm_shell::kit::ink(t.colors.accent, 0.25)))
-                        .hover_style(|d| d.bg(pm_shell::kit::ink(t.colors.text, 0.1)))
+                        .justify_between()
+                        .rounded(px(t.metrics.control_radius))
+                        .when(index == highlighted, |d| {
+                            d.bg(rgb(t.colors.accent)).text_color(rgb(t.colors.selected_text))
+                        })
+                        .when(index != highlighted, |d| {
+                            d.hover_style(|d| d.bg(pm_shell::kit::ink(t.colors.text, t.translucency.hover)))
+                        })
                         .child(SharedString::from(item))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            control.select(index);
-                            this.open_popup = None;
-                            this.send(&id);
-                            cx.notify();
-                        })),
+                        .when(index == selected, |d| d.child("✓"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose(&id, index, cx))),
                 );
             }
             column = column.child(list);
@@ -410,20 +927,152 @@ impl SheetView {
         column
     }
 
-    fn row(&self, row: &Row, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    /// The colour being picked: a saturation-brightness plane, a hue strip
+    /// and a row of presets, under the swatch that opened it.
+    fn picker(&self, picking: &Picking, cx: &mut Context<Self>) -> gpui::Div {
+        let t = &self.tokens;
+        let [h, s, v] = picking.hsv;
+        let pure = hsv_to_rgb([h, 1., 1.]);
+        let thumb = |x: f32, y: f32, ink: u32| {
+            div()
+                .absolute()
+                .left(px(x - 6.))
+                .top(px(y - 6.))
+                .size(px(12.))
+                .rounded_full()
+                .border_2()
+                .border_color(rgb(0xFFFFFF))
+                .bg(rgb(ink))
+        };
+        let track = |cell: &Rc<Cell<Bounds<Pixels>>>| {
+            let cell = cell.clone();
+            canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| {})
+                .absolute()
+                .inset_0()
+                .size_full()
+        };
+        let (plane, hue) = (self.plane.get().size, self.hue.get().size);
+        let radius = px(t.metrics.control_radius);
+        let stops = [0., 60., 120., 180., 240., 300., 360.].map(|h| rgb(hsv_to_rgb([h, 1., 1.])));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(t.metrics.gap))
+            .p(px(t.metrics.gap))
+            .rounded(px(t.metrics.control_radius + t.metrics.gap))
+            .bg(rgb(t.colors.floating))
+            .border_1()
+            .border_color(rgb(t.colors.separator))
+            .child(
+                div()
+                    .id("picker-plane")
+                    .role(Role::Slider)
+                    .aria_label("Saturation and brightness")
+                    .aria_value(SharedString::from(format!(
+                        "saturation {:.0}%, brightness {:.0}%",
+                        s * 100.,
+                        v * 100.
+                    )))
+                    .relative()
+                    .h(px(PICKER_PLANE))
+                    .rounded(radius)
+                    .overflow_hidden()
+                    .bg(rgb(pure))
+                    .child(div().absolute().inset_0().bg(linear_gradient(
+                        90.,
+                        linear_color_stop(hsla(0., 0., 1., 1.), 0.),
+                        linear_color_stop(hsla(0., 0., 1., 0.), 1.),
+                    )))
+                    .child(div().absolute().inset_0().bg(linear_gradient(
+                        180.,
+                        linear_color_stop(hsla(0., 0., 0., 0.), 0.),
+                        linear_color_stop(hsla(0., 0., 0., 1.), 1.),
+                    )))
+                    .child(track(&self.plane))
+                    .child(thumb(
+                        s * f32::from(plane.width),
+                        (1. - v) * f32::from(plane.height),
+                        hsv_to_rgb(picking.hsv),
+                    ))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                        this.drag(false, e.position, cx)
+                    }))
+                    .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| {
+                        if e.pressed_button == Some(MouseButton::Left) {
+                            this.drag(false, e.position, cx)
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .id("picker-hue")
+                    .role(Role::Slider)
+                    .aria_label("Hue")
+                    .aria_numeric_value(f64::from(h.round()))
+                    .aria_min_numeric_value(0.)
+                    .aria_max_numeric_value(360.)
+                    .relative()
+                    .h(px(PICKER_HUE))
+                    .flex()
+                    .rounded(radius)
+                    .overflow_hidden()
+                    .children(stops.windows(2).map(|pair| {
+                        div().flex_1().h_full().bg(linear_gradient(
+                            90.,
+                            linear_color_stop(pair[0], 0.),
+                            linear_color_stop(pair[1], 1.),
+                        ))
+                    }))
+                    .child(track(&self.hue))
+                    .child(thumb(h / 360. * f32::from(hue.width), PICKER_HUE / 2., pure))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                        this.drag(true, e.position, cx)
+                    }))
+                    .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| {
+                        if e.pressed_button == Some(MouseButton::Left) {
+                            this.drag(true, e.position, cx)
+                        }
+                    })),
+            )
+            .child(div().flex().gap(px(t.metrics.gap / 2.)).children(PRESETS.iter().map(|preset| {
+                let preset = *preset;
+                div()
+                    .id(SharedString::from(format!("picker-preset-{preset:06X}")))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(hex(preset)))
+                    .flex_1()
+                    .h(px(self.layout.field as f32 * 0.7))
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(rgb(t.colors.separator))
+                    .bg(rgb(preset))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick(rgb_to_hsv(preset), cx)))
+            })))
+    }
+
+    fn row(&self, row: &Row, window: &Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         if row.id().is_some_and(|id| self.sheet.hidden(id)) {
             return None;
         }
         let t = &self.tokens;
         let field = |id: &str| self.fields.get(id).cloned();
         Some(match row {
-            Row::Line { text, size, rgb: ink } => div()
-                .text_size(px(*size as f32))
-                .text_color(rgb(*ink))
-                .child(SharedString::from(text.stringValue()))
-                .into_any_element(),
+            Row::Line { text, reserve, size, rgb: ink } => {
+                let copy = text.stringValue();
+                div()
+                    .min_h(px(line_count(&copy, reserve) as f32 * *size as f32 * 1.4))
+                    .text_size(px(*size as f32))
+                    .text_color(rgb(text.ink().unwrap_or(*ink)))
+                    .child(SharedString::from(copy))
+                    .into_any_element()
+            }
             Row::Heading(text) => div()
+                .id(SharedString::from(format!("heading-{text}")))
+                .role(Role::Heading)
+                .aria_label(SharedString::from(text.clone()))
                 .pt(px(t.metrics.gap))
+                .text_size(px(t.typography.label))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb(t.colors.secondary))
                 .child(SharedString::from(text.clone()))
                 .into_any_element(),
@@ -431,7 +1080,7 @@ impl SheetView {
                 .flex()
                 .flex_col()
                 .gap(px(t.metrics.gap / 2.))
-                .child(SharedString::from(label.clone()))
+                .when(!label.is_empty(), |d| d.child(SharedString::from(label.clone())))
                 .children(field(id))
                 .into_any_element(),
             Row::Text { id, label, .. } => self.labelled(label, div().children(field(id))).into_any_element(),
@@ -445,162 +1094,435 @@ impl SheetView {
                         .child(div().flex_1().children(field(&ids[1].0))),
                 )
                 .into_any_element(),
-            Row::Swatch { id, label } => {
-                let colour = self
-                    .sheet
-                    .values
-                    .lock()
-                    .unwrap()
-                    .get(id)
-                    .and_then(|hex| crate::sheets::hex_colour(hex));
-                self.labelled(
+            Row::Swatch { id, label, .. } => {
+                let value = self.value(id);
+                let colour = crate::sheets::hex_colour(&value);
+                let enabled = self.sheet.enabled(id);
+                let stop = Stop::Swatch(id.clone());
+                let (handle, ring) = self.ring(&stop, window);
+                let picking = self.picking.as_ref().filter(|p| p.id == *id);
+                let well = div()
+                    .id(SharedString::from(format!("swatch-{id}")))
+                    .track_focus(&handle)
+                    .role(Role::ColorWell)
+                    .aria_label(SharedString::from(label.clone()))
+                    .aria_value(SharedString::from(value))
+                    .aria_expanded(picking.is_some())
+                    .aria_disabled(!enabled)
+                    .w(px(self.layout.field as f32 * 1.6))
+                    .h(px(self.layout.field as f32))
+                    .p(px(2.))
+                    .rounded(px(t.metrics.control_radius))
+                    .border_1()
+                    .border_color(ring)
+                    .bg(pm_shell::kit::ink(t.colors.text, t.translucency.hover))
+                    .when(!enabled, |d| d.opacity(0.45))
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded(px((t.metrics.control_radius - 2.).max(1.)))
+                            .border_1()
+                            .border_color(rgb(t.colors.separator))
+                            .when_some(colour, |d, c| d.bg(rgb(c))),
+                    )
+                    .when(enabled, |d| {
+                        d.on_click(cx.listener(move |this, _, window, cx| {
+                            this.focus_stop(&stop, window, cx);
+                            this.activate(&stop, cx);
+                        }))
+                    });
+                let line = self.labelled(
                     label,
                     div()
                         .flex()
                         .items_center()
                         .gap(px(t.metrics.gap))
-                        .child(
-                            div()
-                                .size(px(self.layout.field as f32))
-                                .rounded(px(t.metrics.control_radius))
-                                .border_1()
-                                .border_color(rgb(t.colors.separator))
-                                .when_some(colour, |d, c| d.bg(rgb(c))),
-                        )
+                        .child(well)
                         .child(div().flex_1().children(field(id))),
-                )
-                .into_any_element()
+                );
+                match picking {
+                    Some(picking) => div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(t.metrics.gap / 2.))
+                        .child(line)
+                        .child(self.picker(picking, cx))
+                        .into_any_element(),
+                    None => line.into_any_element(),
+                }
             }
-            Row::Toggle { id, label, enabled } => {
-                let on = self.sheet.values.lock().unwrap().get(id).is_some_and(|v| v == "true");
-                let id = id.clone();
-                let enabled = *enabled;
+            Row::Toggle { id, label, .. } => {
+                let on = self.value(id) == "true";
+                let enabled = self.sheet.enabled(id);
+                let stop = Stop::Toggle(id.clone());
+                let (handle, ring) = self.ring(&stop, window);
+                let height = self.layout.field as f32 * 0.8;
                 self.labelled(
                     label,
-                    div()
-                        .id(SharedString::from(format!("toggle-{id}")))
-                        .size(px(self.layout.field as f32 * 0.8))
-                        .rounded(px(t.metrics.control_radius))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(if on { rgb(t.colors.accent).into() } else { pm_shell::kit::ink(t.colors.text, t.translucency.hover) })
-                        .text_color(rgb(t.colors.selected_text))
-                        .when(on, |d| d.child("✓"))
-                        .when(enabled, |d| {
-                            d.on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_value(&id, if on { "false" } else { "true" });
-                                this.send(&id);
-                                cx.notify();
-                            }))
-                        }),
+                    div().flex().justify_end().child(
+                        div()
+                            .id(SharedString::from(format!("toggle-{id}")))
+                            .track_focus(&handle)
+                            .role(Role::Switch)
+                            .aria_label(SharedString::from(label.clone()))
+                            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                            .aria_disabled(!enabled)
+                            .w(px(height * 1.8))
+                            .h(px(height))
+                            .p(px(2.))
+                            .flex()
+                            .items_center()
+                            .when(on, |d| d.justify_end())
+                            .rounded_full()
+                            .border_1()
+                            .border_color(ring)
+                            .bg(if on { rgb(t.colors.accent).into() } else { pm_shell::kit::ink(t.colors.text, t.translucency.hover * 2.) })
+                            .when(!enabled, |d| d.opacity(0.45))
+                            .child(div().size(px(height - 6.)).rounded_full().bg(rgb(0xFFFFFF)))
+                            .when(enabled, |d| {
+                                d.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.focus_stop(&stop, window, cx);
+                                    this.activate(&stop, cx);
+                                }))
+                            }),
+                    ),
                 )
                 .into_any_element()
             }
             Row::Popup { id, label } => {
-                let popup = self.popup(id, cx);
+                let popup = self.popup(id, label, window, cx);
                 if label.is_empty() {
                     popup.into_any_element()
                 } else {
-                    self.labelled(label, popup).into_any_element()
+                    self.labelled(label, popup).items_start().into_any_element()
                 }
             }
         })
     }
 
-    fn buttons(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn buttons(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let t = &self.tokens;
-        let order = self.sheet.footer_order.lock().unwrap().clone();
-        let mut specs: Vec<_> = self.sheet.button_specs.iter().filter(|b| !b.label.is_empty()).collect();
-        if !order.is_empty() {
-            specs.sort_by_key(|b| order.iter().position(|o| *o == b.id).unwrap_or(usize::MAX));
+        let leading = self.sheet.leading.lock().unwrap().clone();
+        let mut footer = div().flex().items_center().gap(px(t.metrics.gap));
+        if leading.is_none() {
+            footer = footer.child(div().flex_1());
         }
-        let mut footer = div().flex().justify_end().gap(px(t.metrics.gap));
-        for spec in specs {
-            let enabled = self.sheet.buttons.get(&spec.id).is_some_and(|b| b.isEnabled());
+        for spec in self.sheet.footer_buttons() {
+            let enabled = self.sheet.enabled(&spec.id);
             let (fill, ink) = if spec.default {
                 (rgb(t.colors.accent).into(), t.colors.selected_text)
             } else {
                 (pm_shell::kit::ink(t.colors.text, t.translucency.hover), if spec.destructive { t.colors.danger } else { t.colors.text })
             };
+            let stop = Stop::Button(spec.id.clone());
+            let (handle, ring) = self.ring(&stop, window);
             let id = spec.id.clone();
             footer = footer.child(
                 div()
                     .id(SharedString::from(format!("button-{id}")))
+                    .track_focus(&handle)
+                    .role(if spec.default { Role::DefaultButton } else { Role::Button })
+                    .aria_label(SharedString::from(spec.label.clone()))
+                    .aria_disabled(!enabled)
+                    .when(spec.default, |d| {
+                        d.aria_keyshortcuts(if spec.command { "Control+Enter" } else { "Enter" })
+                    })
+                    .when(spec.cancel, |d| d.aria_keyshortcuts("Escape"))
                     .h(px(self.layout.field as f32))
                     .px(px(t.metrics.gap * 2.))
                     .flex()
                     .items_center()
                     .rounded(px(t.metrics.control_radius))
+                    .border_1()
+                    .border_color(ring)
                     .bg(fill)
                     .text_color(rgb(ink))
                     .when(!enabled, |d| d.opacity(0.45))
                     .child(SharedString::from(spec.label.clone()))
                     .when(enabled, |d| {
-                        d.on_click(cx.listener(move |this, _, _, _| this.send(&id)))
+                        d.on_click(cx.listener(move |this, _, window, cx| {
+                            this.focus_stop(&stop, window, cx);
+                            this.activate(&stop, cx);
+                        }))
                     }),
             );
+            if leading.as_deref() == Some(id.as_str()) {
+                footer = footer.child(div().flex_1());
+            }
         }
         footer
     }
 }
 
 impl Render for SheetView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.tokens.clone();
-        let rows: Vec<_> = self.sheet.rows.clone().iter().filter_map(|row| self.row(row, cx)).collect();
+        let rows: Vec<_> = self.sheet.rows.clone().iter().filter_map(|row| self.row(row, window, cx)).collect();
         let (message, message_ink) = self.sheet.footer_message();
+        // The sheet is as tall as what it holds: once laid out, the window
+        // follows a row shown or hidden, an opened pop-up, a longer message.
+        let fitted = self.fitted.clone();
+        let fit = canvas(
+            move |bounds, window, _| {
+                let height = f32::from(bounds.size.height).ceil();
+                if (height - fitted.get()).abs() >= 1. {
+                    fitted.set(height);
+                    window.on_next_frame(move |window, _| {
+                        let width = window.viewport_size().width;
+                        window.resize(size(width, px(height)));
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
         div()
             .id("sheet")
             .track_focus(&self.focus)
+            .role(Role::Dialog)
+            .aria_label(SharedString::from(self.sheet.title.clone()))
+            .aria_modal(true)
             .on_key_down(cx.listener(Self::key_down))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                window.focus(&this.focus, cx);
-            }))
             .size_full()
             .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(t.metrics.gap))
-            .p(px(self.layout.inset as f32))
             .bg(rgb(t.colors.window))
             .text_color(rgb(t.colors.text))
             .text_size(px(t.typography.body))
             .font_family(pm_design::TEXT_FONT)
             .child(
                 div()
-                    .text_size(px(t.typography.title))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(SharedString::from(self.sheet.title.clone())),
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .gap(px(t.metrics.gap))
+                    .p(px(self.layout.inset as f32))
+                    .child(fit)
+                    .child(
+                        div()
+                            .text_size(px(t.typography.title))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(SharedString::from(self.sheet.title.clone())),
+                    )
+                    .children(rows)
+                    .when(!message.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("sheet-message")
+                                .role(Role::Status)
+                                .aria_label(SharedString::from(message.clone()))
+                                .aria_live(gpui::accesskit::Live::Polite)
+                                .text_color(rgb(message_ink))
+                                .child(SharedString::from(message)),
+                        )
+                    })
+                    .child(div().pt(px(t.metrics.gap)).child(self.buttons(window, cx))),
             )
-            .children(rows)
-            .child(div().flex_1())
-            .when(!message.is_empty(), |d| {
-                d.child(div().text_color(rgb(message_ink)).child(SharedString::from(message)))
-            })
-            .child(self.buttons(cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::sheet_height;
-    use crate::surfaces::sheet_layout::{SheetLayout, native::Sheet};
+    use super::*;
+    use crate::surfaces::sheet_layout::native::NSControl;
+    use std::sync::Arc;
+
+    fn project() -> (Tokens, Sheet) {
+        let tokens = pm_shell::tokens();
+        let mut sheet = Sheet::new("New Project", &tokens, false, ());
+        sheet.text("name", "Name", "Untitled", false, true);
+        sheet.control(
+            "resolution",
+            "Resolution",
+            Arc::new(NSControl::popup_with(["HD".to_owned(), "4K".into(), String::new(), "Custom".into()], 0, true)),
+        );
+        sheet.pair("Size", [("width", "Width", "1920"), ("height", "Height", "1080")], "", true);
+        sheet.number("fps", "Frame Rate", "30", "fps", true);
+        sheet.swatch("background", "Background", Arc::new(NSControl::default()));
+        sheet.toggle("loop", "Loop", false, true);
+        sheet.button("cancel", "Cancel", true, false, true);
+        sheet.button("create", "Create", false, true, false);
+        sheet.footer(&["cancel", "create"], None);
+        (tokens, sheet)
+    }
+
+    fn ids(stops: &[Stop]) -> Vec<String> {
+        stops.iter().map(Stop::key).collect()
+    }
 
     #[test]
     fn sheet_rows_are_recorded_and_hidden_rows_take_no_height() {
-        let tokens = pm_shell::tokens();
+        let (tokens, sheet) = project();
         let layout = SheetLayout::resolve(&tokens, false);
-        let mut sheet = Sheet::new("New Project", &tokens, false, ());
-        sheet.text("name", "Name", "Untitled", false, true);
-        sheet.number("fps", "Frame Rate", "30", "fps", true);
-        sheet.button("cancel", "Cancel", false, false, true);
-        sheet.button("create", "Create", true, false, false);
-        assert_eq!(sheet.rows.len(), 2);
+        assert_eq!(sheet.rows.len(), 6);
         assert_eq!(sheet.values.lock().unwrap()["fps"], "30");
         assert!(!sheet.buttons["create"].isEnabled());
         let full = sheet_height(&sheet, &tokens, &layout);
         sheet.show_row("fps", false);
         assert!(sheet_height(&sheet, &tokens, &layout) < full);
+        sheet.set_footer_message("Could not create the project", tokens.colors.danger);
+        sheet.show_row("fps", true);
+        assert!(sheet_height(&sheet, &tokens, &layout) > full);
+    }
+
+    #[test]
+    fn buttons_take_the_appkit_argument_order() {
+        let (_, sheet) = project();
+        let specs: Vec<_> = sheet.footer_buttons().iter().map(|b| (b.id.as_str(), b.default, b.cancel)).collect();
+        assert_eq!(specs, [("cancel", false, true), ("create", true, false)]);
+        assert!(sheet.enabled("cancel") && !sheet.enabled("create"));
+    }
+
+    #[test]
+    fn tab_visits_every_enabled_shown_control_and_wraps() {
+        let (_, sheet) = project();
+        let all = stops(&sheet);
+        assert_eq!(
+            ids(&all),
+            [
+                "field:name", "popup:resolution", "field:width", "field:height", "field:fps",
+                "swatch:background", "field:background", "toggle:loop", "button:cancel",
+            ]
+        );
+        assert_eq!(step(&all, None, true), Some(Stop::Field("name".into())));
+        assert_eq!(step(&all, None, false), Some(Stop::Button("cancel".into())));
+        assert_eq!(step(&all, Some(&Stop::Button("cancel".into())), true), Some(Stop::Field("name".into())));
+        assert_eq!(step(&all, Some(&Stop::Field("name".into())), false), Some(Stop::Button("cancel".into())));
+        assert_eq!(step(&all, Some(&Stop::Field("fps".into())), true), Some(Stop::Swatch("background".into())));
+        assert_eq!(step(&[], None, true), None);
+    }
+
+    #[test]
+    fn disabled_and_hidden_controls_leave_the_tab_order() {
+        let (_, sheet) = project();
+        sheet.set_enabled("width", false);
+        sheet.set_enabled("background", false);
+        sheet.controls["resolution"].set_enabled(false);
+        sheet.show_row("loop", false);
+        sheet.buttons["create"].setEnabled(true);
+        assert_eq!(
+            ids(&stops(&sheet)),
+            ["field:name", "field:height", "field:fps", "button:cancel", "button:create"]
+        );
+        assert!(!sheet.enabled("width") && sheet.enabled("height"));
+        // A row built disabled disables both fields of a pair.
+        let tokens = pm_shell::tokens();
+        let mut busy = Sheet::new("Busy", &tokens, false, ());
+        busy.pair("Size", [("w", "Width", "1"), ("h", "Height", "1")], "", false);
+        busy.text("name", "Name", "", false, false);
+        busy.toggle("on", "On", true, false);
+        assert!(stops(&busy).is_empty());
+    }
+
+    #[test]
+    fn the_leading_footer_button_is_first() {
+        let tokens = pm_shell::tokens();
+        let mut sheet = Sheet::new("Import", &tokens, false, ());
+        sheet.button("reimport", "Reimport…", true, false, false);
+        sheet.button("cancel", "Cancel", true, false, true);
+        sheet.button("import", "Import", true, true, false);
+        sheet.button("link", "", true, false, false);
+        sheet.footer(&["cancel", "import"], Some("reimport"));
+        let order: Vec<_> = sheet.footer_buttons().iter().map(|b| b.id.clone()).collect();
+        assert_eq!(order, ["reimport", "cancel", "import"]);
+    }
+
+    #[test]
+    fn return_and_escape_press_the_default_and_cancel_buttons() {
+        let (_, mut sheet) = project();
+        assert_eq!(apply_action(&sheet, false, false), None, "a disabled default button does not apply");
+        assert_eq!(cancel_action(&sheet, false).as_deref(), Some("cancel"));
+        sheet.buttons["create"].setEnabled(true);
+        assert_eq!(apply_action(&sheet, false, true).as_deref(), Some("create"));
+        sheet.buttons["cancel"].setEnabled(false);
+        assert_eq!(cancel_action(&sheet, true), None, "Escape does nothing while Cancel is disabled");
+        // An editor sheet applies on Ctrl/⌘-Return only.
+        sheet.command_default("create");
+        assert_eq!(apply_action(&sheet, false, false), None);
+        assert_eq!(apply_action(&sheet, true, false).as_deref(), Some("create"));
+        // Sheet keys: a field sends the actions itself, whatever the buttons say.
+        sheet.sheet_keys.store(true, Ordering::Relaxed);
+        assert_eq!(apply_action(&sheet, false, true).as_deref(), Some("apply"));
+        assert_eq!(cancel_action(&sheet, true).as_deref(), Some("cancel"));
+        assert_eq!(cancel_action(&sheet, false), None);
+    }
+
+    #[test]
+    fn popup_keys_skip_separators_and_stop_at_the_ends() {
+        let items = ["HD".to_owned(), "4K".into(), String::new(), "Custom".into()];
+        assert_eq!(popup_step(&items, 0, true), 1);
+        assert_eq!(popup_step(&items, 1, true), 3);
+        assert_eq!(popup_step(&items, 3, true), 3);
+        assert_eq!(popup_step(&items, 3, false), 1);
+        assert_eq!(popup_step(&items, 0, false), 0);
+        assert_eq!(popup_step(&items, items.len(), false), 3);
+    }
+
+    #[test]
+    fn a_danger_note_rings_the_control_above_it() {
+        let tokens = pm_shell::tokens();
+        let danger = tokens.colors.danger;
+        let mut sheet = Sheet::new("New Project", &tokens, false, ());
+        sheet.text("name", "Name", "", false, true);
+        sheet.note("Enter a name", "Enter a name", danger);
+        sheet.pair("Size", [("width", "Width", "0"), ("height", "Height", "1080")], "", true);
+        sheet.note("Sizes start at 1", "Sizes start at 1", danger);
+        sheet.number("fps", "Frame Rate", "30", "fps", true);
+        let status = sheet.note("Frames per second", "Frames per second", tokens.colors.muted);
+        let marks = invalid_marks(&sheet, danger);
+        assert_eq!(marks.keys().collect::<Vec<_>>(), ["height", "name", "width"]);
+        // A description turned into an error (`OpenSheet::describe`) rings too,
+        // and clears when it reads normally again.
+        status.set_ink(danger);
+        assert!(invalid_marks(&sheet, danger).contains_key("fps"));
+        status.set_ink(tokens.colors.muted);
+        assert!(!invalid_marks(&sheet, danger).contains_key("fps"));
+        sheet.set_invalid("fps", Some(tokens.colors.warning));
+        assert_eq!(invalid_marks(&sheet, danger)["fps"], tokens.colors.warning);
+        sheet.set_invalid("fps", None);
+        assert!(!invalid_marks(&sheet, danger).contains_key("fps"));
+    }
+
+    #[test]
+    fn colours_round_trip_through_the_picker() {
+        for rgb in [0x000000, 0xFFFFFF, 0x09090A, 0xFF3B30, 0x34C759, 0x007AFF, 0x123456, 0xFEDCBA] {
+            assert_eq!(hsv_to_rgb(rgb_to_hsv(rgb)), rgb, "{rgb:06X}");
+        }
+        assert_eq!(rgb_to_hsv(0xFF0000), [0., 1., 1.]);
+        assert_eq!(rgb_to_hsv(0x00FF00), [120., 1., 1.]);
+        assert_eq!(rgb_to_hsv(0x0000FF), [240., 1., 1.]);
+        assert_eq!(hsv_to_rgb([360., 1., 1.]), 0xFF0000);
+        assert_eq!(hex(0x09090a), "#09090A");
+        assert_eq!(crate::sheets::hex_colour(&hex(0xABCDEF)), Some(0xABCDEF));
+    }
+
+    #[test]
+    fn picker_keys_nudge_within_range() {
+        assert_eq!(nudge([10., 0.5, 0.5], "right", false), Some([10., 0.52, 0.5]));
+        assert_eq!(nudge([10., 0.99, 0.5], "right", true), Some([10., 1., 0.5]));
+        assert_eq!(nudge([10., 0.5, 0.01], "down", false), Some([10., 0.5, 0.]));
+        assert_eq!(nudge([355., 0.5, 0.5], "pageup", true), Some([25., 0.5, 0.5]));
+        assert_eq!(nudge([2., 0.5, 0.5], "pagedown", false), Some([357., 0.5, 0.5]));
+        assert_eq!(nudge([2., 0.5, 0.5], "a", false), None);
+    }
+
+    #[test]
+    fn a_sheet_hangs_centred_under_its_owner_toolbar() {
+        let owner = Bounds::new(point(px(100.), px(50.)), size(px(1000.), px(700.)));
+        assert_eq!(sheet_origin(Some(owner), 400., 40.), point(px(400.), px(90.)));
+        assert_eq!(sheet_origin(None, 400., 40.), point(px(120.), px(120.)));
+    }
+
+    #[test]
+    fn a_reserved_line_keeps_its_height() {
+        let tokens = pm_shell::tokens();
+        let layout = SheetLayout::resolve(&tokens, true);
+        let mut sheet = Sheet::new("Expression", &tokens, true, ());
+        sheet.editor("expression", "", "1 +", 7);
+        let status = sheet.line_reserving("", "\n", tokens.typography.label.into(), tokens.colors.muted);
+        let before = sheet_height(&sheet, &tokens, &layout);
+        status.setStringValue("Unexpected end\nof input");
+        assert_eq!(sheet_height(&sheet, &tokens, &layout), before);
     }
 }
