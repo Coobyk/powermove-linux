@@ -1894,7 +1894,7 @@ impl SurfaceView {
             control.update(cx, |v, _| v.host_text(&text, revision));
         }
         if let Some(placeholder) = placeholder {
-            control.read(cx).placeholder(&placeholder);
+            control.update(cx, |v, _| v.placeholder(&placeholder));
         }
         self.controls.insert(id, control);
     }
