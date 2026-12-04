@@ -18,16 +18,24 @@ use objc2_foundation::{NSArray, NSDictionary, NSRect};
 #[link(name = "Vision", kind = "framework")]
 #[cfg(target_os = "macos")]
 unsafe extern "C" {}
-/// Off macOS: text boxes from the text reader; no face or body detector.
+/// Off macOS: Vision's three requests, answered in-process. Faces by YuNet
+/// and upper bodies by NanoDet-Plus (`pm-vision`, the same top-left
+/// fractions), text boxes by the text reader. A detector whose model isn't
+/// there finds nothing, as macOS does when Vision fails.
 #[cfg(not(target_os = "macos"))]
 fn in_frame(pixels: &[u8], w: u32, h: u32, request: &std::ffi::CStr) -> Vec<[f64; 4]> {
-    if request != c"VNDetectTextRectanglesRequest" {
-        return vec![];
-    }
-    crate::text_reader_linux::lines(pixels, w, h)
-        .into_iter()
-        .map(|(_, r)| r)
-        .collect()
+    let found = match request.to_bytes() {
+        b"VNDetectTextRectanglesRequest" => {
+            return crate::text_reader_linux::lines(pixels, w, h)
+                .into_iter()
+                .map(|(_, r)| r)
+                .collect();
+        }
+        b"VNDetectFaceRectanglesRequest" => pm_vision::faces(pixels, w, h),
+        b"VNDetectHumanRectanglesRequest" => pm_vision::upper_bodies(pixels, w, h),
+        _ => return vec![],
+    };
+    found.unwrap_or_default()
 }
 /// What a Vision rectangle request (faces, text) finds in one RGBA8 frame:
 /// `[x0, y0, x1, y1]` as fractions of the frame from the top left. Empty

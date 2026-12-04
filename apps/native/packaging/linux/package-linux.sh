@@ -23,7 +23,7 @@
 # exe-relative lookups):
 #   usr/bin/      powermove-native, pm-store-helper, pm-glsl-compiler, ffmpeg, ffprobe
 #   usr/lib/      FFmpeg (libav*, libsw*) and other bundled shared libraries
-#   usr/Resources/  notification sound, Credits.rtf, licences, transcribe/ (optional)
+#   usr/Resources/  notification sound, Credits.rtf, licences, transcribe/ and vision/ (optional)
 #   usr/share/licenses/ffmpeg/   FFmpeg NOTICE.txt, manifest.json, component licences
 set -euo pipefail
 
@@ -150,6 +150,18 @@ if [ -n "${PM_TRANSCRIBE_RUNTIME:-}" ] && [ -f "$PM_TRANSCRIBE_RUNTIME/contract.
   done
 else
   echo "note: PM_TRANSCRIBE_RUNTIME is unset; Generate Captions will say its runtime is missing." >&2
+fi
+# Face and person models (pm-vision): from PM_VISION_MODELS or the user's
+# cache (scripts/linux-vision-models.sh); without them the app fetches them
+# on first use.
+VISION_SRC="${PM_VISION_MODELS:-${XDG_CACHE_HOME:-$HOME/.cache}/powermove/vision}"
+if [ -f "$VISION_SRC/face_detection_yunet_2023mar.onnx" ] && [ -f "$VISION_SRC/object_detection_nanodet_2022nov.onnx" ]; then
+  mkdir -p "$STAGE/usr/Resources/vision"
+  cp "$VISION_SRC/face_detection_yunet_2023mar.onnx" "$VISION_SRC/object_detection_nanodet_2022nov.onnx" \
+    "$STAGE/usr/Resources/vision/"
+  cp "$ROOT/apps/native/crates/vision/MODELS.md" "$STAGE/usr/Resources/vision/"
+else
+  echo "note: no vision models in $VISION_SRC; the app fetches them on first use (scripts/linux-vision-models.sh)." >&2
 fi
 # A development bundle runs only on a profile it is given (main.rs
 # `profile_refusal` reads <exe>/../Info.plist, as on macOS).
