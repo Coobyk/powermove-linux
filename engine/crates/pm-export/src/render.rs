@@ -1531,6 +1531,7 @@ pub fn preview_jpeg(
 
 /// Encodes a GPU-box-filtered `pw × ph` working RGBA preview into a JPEG,
 /// honoring the export's `working` encoding.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn preview_jpeg_from_downsampled(
     rgba: &[f32],
     pw: u32,
@@ -1578,6 +1579,7 @@ impl Progress {
 
 enum Rendered {
     Frame(u64, Vec<f32>, Chroma),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Encoded(u64, crate::convert::EncoderInput, Option<Arc<PreviewFrame>>),
     #[cfg(target_os = "macos")]
     Surface(
@@ -1705,8 +1707,10 @@ where
     let working = spec.working;
     let frames = spec.frames;
     let spec_format = spec.input_format();
+    #[cfg(target_os = "macos")]
     let spec_alpha = spec.alpha;
     let spec_tags = spec.tags;
+    #[cfg(target_os = "macos")]
     let spec_dither = spec.dither_enabled();
     // One chroma decimation for each continuous piece of the composition's
     // picture, whatever range of it is exported.
@@ -1752,6 +1756,8 @@ where
     });
     #[cfg(target_os = "macos")]
     let gpu_eligible = gpu.is_some();
+    #[cfg(not(target_os = "macos"))]
+    let gpu: Option<()> = None;
     #[cfg(not(target_os = "macos"))]
     let gpu_eligible = false;
     let mixer = audio.map(|a| {
@@ -1997,173 +2003,246 @@ where
             && !request.depth_id
             && job.settings.delivery.compat.is_empty();
 
-        #[cfg(target_os = "macos")]
-        if let Some((mut gpu_conv, iosurface_pool)) = gpu {
-            let target_fmt = renderer.device_target_format(&document, &request);
-            let target_size = request.target_size();
-            let make_target = |renderer: &Renderer| {
-                GPU_TARGETS_MADE.with(|made| made.set(made.get() + 1));
-                pm_gpu::target::Target::new(
-                    renderer.device(),
-                    "pm export gpu target",
-                    target_size.width,
-                    target_size.height,
-                    target_fmt,
-                    pm_gpu::target::working_usage(),
-                )
-            };
-            // A working target is made when a whole frame first needs its
-            // slot: an export admitted in bands throughout makes none, and one
-            // that never overlaps makes one.
-            let mut targets: Vec<Option<pm_gpu::target::Target>> =
-                (0..if overlap { 2 } else { 1 }).map(|_| None).collect();
-            let mut last_preview: Option<Instant> = None;
-            // Frames admitted in bands are read back band by band within
-            // their grants and converted on the CPU, as the CPU path does:
-            // a whole-frame conversion pass after the last grant would make
-            // playback queue behind it.
-            let mut staging = crate::readback::ExportReadback::default();
-            let mut spare_pixels: Vec<Vec<f32>> = Vec::new();
-
-            struct GpuInFlight<'g> {
-                n: u64,
-                slot: usize,
-                conv_job: crate::gpu_convert::GpuConvertJob,
-                submitted: Instant,
-                units: u32,
-                admission: Admitted<'g>,
-                sub: crate::gpu_convert::SubmittedGpuConvert,
-                buffer: crate::mac::pixbuf::PixelBuffer,
-            }
-            let canary_frames = crate::evidence::sampled_frames(frames);
-
-            let finish_gpu = |renderer: &mut Renderer,
-                              gpu_conv: &crate::gpu_convert::GpuConverter,
-                              targets: &[Option<pm_gpu::target::Target>],
-                              flight: GpuInFlight<'_>|
-             -> Result<bool, JobError> {
-                let GpuInFlight {
-                    n,
-                    slot,
-                    conv_job,
-                    submitted,
-                    units,
-                    admission,
-                    sub,
-                    buffer,
-                } = flight;
-                let _ = renderer.device().poll(wgpu::PollType::Poll);
-                while !sub.done.load(Ordering::Acquire) {
-                    let _ = renderer.device().poll(wgpu::PollType::Wait {
-                        submission_index: None,
-                        timeout: Some(Duration::from_millis(1)),
-                    });
-                    renderer.watchdog_watch();
-                }
-                renderer.watchdog_watch();
-                if let Some(why) = renderer.watchdog_stopped() {
-                    return Err(pm_render::RenderError::Watchdog(why.to_owned()).into());
-                }
-                admission.finish(units, submitted.elapsed().as_secs_f64() * 1e6, false);
-                let target = targets[slot]
-                    .as_ref()
-                    .expect("a submitted frame's working target");
-                let (light, preview_pixels) =
-                    gpu_conv.finish_iosurface_aux(renderer.device(), &sub)?;
-                let preview = match (preview_pixels, &sub.preview) {
-                    (Some(pixels), Some(meta)) => {
-                        let jpeg = preview_jpeg_from_downsampled(
-                            &pixels,
-                            meta.width,
-                            meta.height,
-                            working,
-                        )?;
-                        Some(Arc::new(PreviewFrame {
-                            frame: n,
-                            width: meta.width,
-                            height: meta.height,
-                            jpeg,
-                        }))
-                    }
-                    _ => None,
+        // CPU conversion: every sink without a probed GPU pool.
+        #[allow(clippy::match_single_binding)]
+        match gpu {
+            #[cfg(target_os = "macos")]
+            Some((mut gpu_conv, iosurface_pool)) => {
+                let target_fmt = renderer.device_target_format(&document, &request);
+                let target_size = request.target_size();
+                let make_target = |renderer: &Renderer| {
+                    GPU_TARGETS_MADE.with(|made| made.set(made.get() + 1));
+                    pm_gpu::target::Target::new(
+                        renderer.device(),
+                        "pm export gpu target",
+                        target_size.width,
+                        target_size.height,
+                        target_fmt,
+                        pm_gpu::target::working_usage(),
+                    )
                 };
-                if !gpu_conv.decided_exactly(renderer.device(), &sub)? {
-                    // A colour lay within f32 error of a codable bound, where
-                    // the GPU may choose differently from the CPU: the CPU
-                    // converts this frame from the same working pixels.
-                    drop(buffer);
-                    let input = crate::gpu_convert::convert_on_cpu(
-                        renderer.device(),
-                        renderer.queue(),
-                        &target.texture,
-                        &conv_job,
-                    )?;
-                    return Ok(tx.send(Rendered::Encoded(n, input, preview)).is_ok());
-                }
-                if canary_frames.contains(&n) {
-                    crate::gpu_convert::verify_iosurface_canary(
-                        renderer.device(),
-                        renderer.queue(),
-                        &target.texture,
-                        &buffer,
-                        &conv_job,
-                    )?;
-                }
-                Ok(tx
-                    .send(Rendered::Surface(n, buffer, light, preview))
-                    .is_ok())
-            };
+                // A working target is made when a whole frame first needs its
+                // slot: an export admitted in bands throughout makes none, and one
+                // that never overlaps makes one.
+                let mut targets: Vec<Option<pm_gpu::target::Target>> =
+                    (0..if overlap { 2 } else { 1 }).map(|_| None).collect();
+                let mut last_preview: Option<Instant> = None;
+                // Frames admitted in bands are read back band by band within
+                // their grants and converted on the CPU, as the CPU path does:
+                // a whole-frame conversion pass after the last grant would make
+                // playback queue behind it.
+                let mut staging = crate::readback::ExportReadback::default();
+                let mut spare_pixels: Vec<Vec<f32>> = Vec::new();
 
-            let mut gpu_flight: Option<GpuInFlight<'_>> = None;
-            let mut next_slot = 0usize;
-
-            for n in 0..frames {
-                pm_perf::stall::stall(pm_perf::stall::Stage::Export);
-                gate.sync_worker_qos();
-                if cancel.load(Ordering::Relaxed) {
-                    render_error = Some(JobError::Cancelled);
-                    break;
+                struct GpuInFlight<'g> {
+                    n: u64,
+                    slot: usize,
+                    conv_job: crate::gpu_convert::GpuConvertJob,
+                    submitted: Instant,
+                    units: u32,
+                    admission: Admitted<'g>,
+                    sub: crate::gpu_convert::SubmittedGpuConvert,
+                    buffer: crate::mac::pixbuf::PixelBuffer,
                 }
-                let frame_started = Instant::now();
-                let step = (|| -> Result<bool, JobError> {
-                    let time = timeline.tick(n);
-                    let units = gate
-                        .admit(pass, total_units, cancel)
-                        .ok_or(JobError::Cancelled)?
-                        .clamp(1, total_units);
+                let canary_frames = crate::evidence::sampled_frames(frames);
 
-                    if units < total_units {
-                        // Admitted in bands: the frame before goes first, then
-                        // this one takes the CPU path's banded readback.
-                        if let Some(prev) = gpu_flight.take()
-                            && !finish_gpu(renderer, &gpu_conv, &targets, prev)?
-                        {
-                            return Ok(false);
+                let finish_gpu = |renderer: &mut Renderer,
+                                  gpu_conv: &crate::gpu_convert::GpuConverter,
+                                  targets: &[Option<pm_gpu::target::Target>],
+                                  flight: GpuInFlight<'_>|
+                 -> Result<bool, JobError> {
+                    let GpuInFlight {
+                        n,
+                        slot,
+                        conv_job,
+                        submitted,
+                        units,
+                        admission,
+                        sub,
+                        buffer,
+                    } = flight;
+                    let _ = renderer.device().poll(wgpu::PollType::Poll);
+                    while !sub.done.load(Ordering::Acquire) {
+                        let _ = renderer.device().poll(wgpu::PollType::Wait {
+                            submission_index: None,
+                            timeout: Some(Duration::from_millis(1)),
+                        });
+                        renderer.watchdog_watch();
+                    }
+                    renderer.watchdog_watch();
+                    if let Some(why) = renderer.watchdog_stopped() {
+                        return Err(pm_render::RenderError::Watchdog(why.to_owned()).into());
+                    }
+                    admission.finish(units, submitted.elapsed().as_secs_f64() * 1e6, false);
+                    let target = targets[slot]
+                        .as_ref()
+                        .expect("a submitted frame's working target");
+                    let (light, preview_pixels) =
+                        gpu_conv.finish_iosurface_aux(renderer.device(), &sub)?;
+                    let preview = match (preview_pixels, &sub.preview) {
+                        (Some(pixels), Some(meta)) => {
+                            let jpeg = preview_jpeg_from_downsampled(
+                                &pixels,
+                                meta.width,
+                                meta.height,
+                                working,
+                            )?;
+                            Some(Arc::new(PreviewFrame {
+                                frame: n,
+                                width: meta.width,
+                                height: meta.height,
+                                jpeg,
+                            }))
                         }
-                        spare_pixels.extend(back_rx.try_iter());
-                        let mut read = render_frame_output(
-                            renderer,
+                        _ => None,
+                    };
+                    if !gpu_conv.decided_exactly(renderer.device(), &sub)? {
+                        // A colour lay within f32 error of a codable bound, where
+                        // the GPU may choose differently from the CPU: the CPU
+                        // converts this frame from the same working pixels.
+                        drop(buffer);
+                        let input = crate::gpu_convert::convert_on_cpu(
+                            renderer.device(),
+                            renderer.queue(),
+                            &target.texture,
+                            &conv_job,
+                        )?;
+                        return Ok(tx.send(Rendered::Encoded(n, input, preview)).is_ok());
+                    }
+                    if canary_frames.contains(&n) {
+                        crate::gpu_convert::verify_iosurface_canary(
+                            renderer.device(),
+                            renderer.queue(),
+                            &target.texture,
+                            &buffer,
+                            &conv_job,
+                        )?;
+                    }
+                    Ok(tx
+                        .send(Rendered::Surface(n, buffer, light, preview))
+                        .is_ok())
+                };
+
+                let mut gpu_flight: Option<GpuInFlight<'_>> = None;
+                let mut next_slot = 0usize;
+
+                for n in 0..frames {
+                    pm_perf::stall::stall(pm_perf::stall::Stage::Export);
+                    gate.sync_worker_qos();
+                    if cancel.load(Ordering::Relaxed) {
+                        render_error = Some(JobError::Cancelled);
+                        break;
+                    }
+                    let frame_started = Instant::now();
+                    let step = (|| -> Result<bool, JobError> {
+                        let time = timeline.tick(n);
+                        let units = gate
+                            .admit(pass, total_units, cancel)
+                            .ok_or(JobError::Cancelled)?
+                            .clamp(1, total_units);
+
+                        if units < total_units {
+                            // Admitted in bands: the frame before goes first, then
+                            // this one takes the CPU path's banded readback.
+                            if let Some(prev) = gpu_flight.take()
+                                && !finish_gpu(renderer, &gpu_conv, &targets, prev)?
+                            {
+                                return Ok(false);
+                            }
+                            spare_pixels.extend(back_rx.try_iter());
+                            let mut read = render_frame_output(
+                                renderer,
+                                &document,
+                                &job.composition,
+                                time,
+                                &request,
+                                &job.media,
+                                gate,
+                                pass,
+                                cancel,
+                                Some(&mut staging),
+                                spare_pixels.pop().unwrap_or_default(),
+                                Some(units),
+                            )?;
+                            check_frame_failures(
+                                &mut read.failures,
+                                isolated,
+                                &offline,
+                                &document,
+                                &timeline,
+                                n,
+                            )?;
+                            let chroma = policy.frame(n, read.footage, renderer, &mut |r, m| {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return None;
+                                }
+                                r.footage(
+                                    &document,
+                                    &job.composition,
+                                    timeline.tick_at(m),
+                                    &request,
+                                    &*job.media,
+                                )
+                                .ok()
+                            });
+                            return Ok(tx.send(Rendered::Frame(n, read.rgba, chroma)).is_ok());
+                        }
+
+                        let preview_edge = if wants_preview
+                            && (n + 1 == frames
+                                || last_preview.is_none_or(|t| t.elapsed() >= PREVIEW_EVERY))
+                        {
+                            last_preview = Some(Instant::now());
+                            Some(pm_protocol::priority::JOB_PREVIEW_MAX_EDGE)
+                        } else {
+                            None
+                        };
+                        let slot = if overlap {
+                            let s = next_slot;
+                            next_slot = (next_slot + 1) % targets.len();
+                            s
+                        } else {
+                            0
+                        };
+                        if targets[slot].is_none() {
+                            targets[slot] = Some(make_target(renderer));
+                        }
+                        let target = targets[slot].as_ref().expect("made above");
+                        gate.sync_worker_qos();
+                        let admission = Admitted {
+                            gate,
+                            pass,
+                            open: true,
+                        };
+                        let mut rendered = match renderer.render_into(
                             &document,
                             &job.composition,
                             time,
                             &request,
-                            &job.media,
-                            gate,
-                            pass,
-                            cancel,
-                            Some(&mut staging),
-                            spare_pixels.pop().unwrap_or_default(),
-                            Some(units),
-                        )?;
-                        check_frame_failures(
-                            &mut read.failures,
+                            &*job.media,
+                            target,
+                            None,
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                wait_idle(renderer);
+                                drop(admission);
+                                return Err(e.into());
+                            }
+                        };
+                        if let Err(e) = check_frame_failures(
+                            &mut rendered.failures,
                             isolated,
                             &offline,
                             &document,
                             &timeline,
                             n,
-                        )?;
-                        let chroma = policy.frame(n, read.footage, renderer, &mut |r, m| {
+                        ) {
+                            wait_idle(renderer);
+                            drop(admission);
+                            return Err(e);
+                        }
+                        let chroma = policy.frame(n, rendered.footage, renderer, &mut |r, m| {
                             if cancel.load(Ordering::Relaxed) {
                                 return None;
                             }
@@ -2176,227 +2255,218 @@ where
                             )
                             .ok()
                         });
-                        return Ok(tx.send(Rendered::Frame(n, read.rgba, chroma)).is_ok());
-                    }
-
-                    let preview_edge = if wants_preview
-                        && (n + 1 == frames
-                            || last_preview.is_none_or(|t| t.elapsed() >= PREVIEW_EVERY))
-                    {
-                        last_preview = Some(Instant::now());
-                        Some(pm_protocol::priority::JOB_PREVIEW_MAX_EDGE)
-                    } else {
-                        None
-                    };
-                    let slot = if overlap {
-                        let s = next_slot;
-                        next_slot = (next_slot + 1) % targets.len();
-                        s
-                    } else {
-                        0
-                    };
-                    if targets[slot].is_none() {
-                        targets[slot] = Some(make_target(renderer));
-                    }
-                    let target = targets[slot].as_ref().expect("made above");
-                    gate.sync_worker_qos();
-                    let admission = Admitted {
-                        gate,
-                        pass,
-                        open: true,
-                    };
-                    let mut rendered = match renderer.render_into(
-                        &document,
-                        &job.composition,
-                        time,
-                        &request,
-                        &*job.media,
-                        target,
-                        None,
-                    ) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            wait_idle(renderer);
-                            drop(admission);
-                            return Err(e.into());
+                        let conv_job = crate::gpu_convert::GpuConvertJob {
+                            format: spec_format,
+                            width: w,
+                            height: h,
+                            working,
+                            alpha: spec_alpha,
+                            tags: spec_tags,
+                            chroma,
+                            dither: spec_dither,
+                            frame: n as u32,
+                        };
+                        let submitted =
+                            iosurface_pool
+                                .buffer_with_cancel(cancel)
+                                .and_then(|buffer| {
+                                    gpu_conv
+                                        .submit_iosurface(
+                                            renderer.device(),
+                                            renderer.queue(),
+                                            slot,
+                                            &target.view,
+                                            &conv_job,
+                                            &buffer,
+                                            preview_edge,
+                                        )
+                                        .map(|sub| (sub, buffer))
+                                });
+                        let (sub, buffer) = match submitted {
+                            Ok(submitted) => submitted,
+                            Err(e) => {
+                                wait_idle(renderer);
+                                drop(admission);
+                                return Err(e.into());
+                            }
+                        };
+                        let next = GpuInFlight {
+                            n,
+                            slot,
+                            conv_job,
+                            submitted: Instant::now(),
+                            units,
+                            admission,
+                            sub,
+                            buffer,
+                        };
+                        if overlap {
+                            match gpu_flight.replace(next) {
+                                Some(prev) => finish_gpu(renderer, &gpu_conv, &targets, prev),
+                                None => Ok(true),
+                            }
+                        } else {
+                            finish_gpu(renderer, &gpu_conv, &targets, next)
                         }
-                    };
-                    if let Err(e) = check_frame_failures(
-                        &mut rendered.failures,
+                    })();
+                    render_ns += frame_started.elapsed().as_nanos();
+                    match step {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) => {
+                            render_error = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if render_error.is_none()
+                    && let Some(prev) = gpu_flight.take()
+                {
+                    renderer.wait_idle();
+                    if let Err(e) = finish_gpu(renderer, &gpu_conv, &targets, prev) {
+                        render_error = Some(e);
+                    }
+                }
+                drop(gpu_flight);
+                renderer.wait_idle();
+                if std::env::var("PM_EXPORT_PROFILE").as_deref() == Ok("1") {
+                    eprintln!(
+                        "[export timing] mode=gpu_iosurface render_ms={:.3} render_pipeline_ms={:.3} qos={:?}",
+                        render_ns as f64 / 1e6,
+                        render_started.elapsed().as_secs_f64() * 1e3,
+                        crate::par::current_qos()
+                    );
+                }
+            }
+            _ => {
+                let mut staging = crate::readback::ExportReadback::default();
+                let mut available_pixels: Vec<Vec<f32>> = Vec::new();
+                // The frame submitted whole whose pixels are still on their way
+                // back (`GpuGate::overlaps`), and the readback slots it uses.
+                let mut flight: Option<(u64, InFlight<'_>)> = None;
+                let mut whole = WholeReadback::default();
+                let mut cpu_sent = 0u64;
+                // Three frames' pixels circulate.
+                let mut pixels = |cpu_sent: u64| {
+                    if cpu_sent >= PIXEL_BUFFERS
+                        && let Ok(rgba) = back_rx.recv()
+                    {
+                        available_pixels.push(rgba);
+                    }
+                    available_pixels.pop().unwrap_or_default()
+                };
+                // A read frame, checked and finished as the exporting window leaves
+                // it, to the encoder in order. False: the encoder is gone.
+                let mut deliver = |renderer: &mut Renderer,
+                                   n: u64,
+                                   read: Result<ReadFrame, JobError>|
+                 -> Result<bool, JobError> {
+                    let mut f = read?;
+                    check_frame_failures(
+                        &mut f.failures,
                         isolated,
                         &offline,
                         &document,
                         &timeline,
                         n,
-                    ) {
-                        wait_idle(renderer);
-                        drop(admission);
-                        return Err(e);
-                    }
-                    let chroma = policy.frame(n, rendered.footage, renderer, &mut |r, m| {
+                    )?;
+                    // The frame as the exporting window's compatibility context
+                    // leaves it (today's WebM frames: `frame:rendered` handlers drew
+                    // on the compositor's canvas before it was encoded).
+                    let rgba = match &frame_post {
+                        None => f.rgba,
+                        Some(post) => post.frame(n, timeline.tick(n), w, h, working, f.rgba)?,
+                    };
+                    // Frames are delivered in order; a piece of untouched footage
+                    // is looked along, by its plans alone, at its first frame.
+                    let chroma = policy.frame(n, f.footage, renderer, &mut |renderer, m| {
                         if cancel.load(Ordering::Relaxed) {
                             return None;
                         }
-                        r.footage(
-                            &document,
-                            &job.composition,
-                            timeline.tick_at(m),
-                            &request,
-                            &*job.media,
-                        )
-                        .ok()
+                        renderer
+                            .footage(
+                                &document,
+                                &job.composition,
+                                timeline.tick_at(m),
+                                &request,
+                                &*job.media,
+                            )
+                            .ok()
                     });
-                    let conv_job = crate::gpu_convert::GpuConvertJob {
-                        format: spec_format,
-                        width: w,
-                        height: h,
-                        working,
-                        alpha: spec_alpha,
-                        tags: spec_tags,
-                        chroma,
-                        dither: spec_dither,
-                        frame: n as u32,
-                    };
-                    let submitted = iosurface_pool
-                        .buffer_with_cancel(cancel)
-                        .and_then(|buffer| {
-                            gpu_conv
-                                .submit_iosurface(
-                                    renderer.device(),
-                                    renderer.queue(),
-                                    slot,
-                                    &target.view,
-                                    &conv_job,
-                                    &buffer,
-                                    preview_edge,
-                                )
-                                .map(|sub| (sub, buffer))
-                        });
-                    let (sub, buffer) = match submitted {
-                        Ok(submitted) => submitted,
-                        Err(e) => {
-                            wait_idle(renderer);
-                            drop(admission);
-                            return Err(e.into());
-                        }
-                    };
-                    let next = GpuInFlight {
-                        n,
-                        slot,
-                        conv_job,
-                        submitted: Instant::now(),
-                        units,
-                        admission,
-                        sub,
-                        buffer,
-                    };
-                    if overlap {
-                        match gpu_flight.replace(next) {
-                            Some(prev) => finish_gpu(renderer, &gpu_conv, &targets, prev),
-                            None => Ok(true),
-                        }
-                    } else {
-                        finish_gpu(renderer, &gpu_conv, &targets, next)
-                    }
-                })();
-                render_ns += frame_started.elapsed().as_nanos();
-                match step {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(e) => {
-                        render_error = Some(e);
+                    Ok(tx.send(Rendered::Frame(n, rgba, chroma)).is_ok())
+                };
+                for n in 0..frames {
+                    pm_perf::stall::stall(pm_perf::stall::Stage::Export);
+                    gate.sync_worker_qos();
+                    if cancel.load(Ordering::Relaxed) {
+                        render_error = Some(JobError::Cancelled);
                         break;
                     }
-                }
-            }
-            if render_error.is_none()
-                && let Some(prev) = gpu_flight.take()
-            {
-                renderer.wait_idle();
-                if let Err(e) = finish_gpu(renderer, &gpu_conv, &targets, prev) {
-                    render_error = Some(e);
-                }
-            }
-            drop(gpu_flight);
-            renderer.wait_idle();
-            if std::env::var("PM_EXPORT_PROFILE").as_deref() == Ok("1") {
-                eprintln!(
-                    "[export timing] mode=gpu_iosurface render_ms={:.3} render_pipeline_ms={:.3} qos={:?}",
-                    render_ns as f64 / 1e6,
-                    render_started.elapsed().as_secs_f64() * 1e3,
-                    crate::par::current_qos()
-                );
-            }
-        } else {
-            let mut staging = crate::readback::ExportReadback::default();
-            let mut available_pixels: Vec<Vec<f32>> = Vec::new();
-            // The frame submitted whole whose pixels are still on their way
-            // back (`GpuGate::overlaps`), and the readback slots it uses.
-            let mut flight: Option<(u64, InFlight<'_>)> = None;
-            let mut whole = WholeReadback::default();
-            let mut cpu_sent = 0u64;
-            // Three frames' pixels circulate.
-            let mut pixels = |cpu_sent: u64| {
-                if cpu_sent >= PIXEL_BUFFERS
-                    && let Ok(rgba) = back_rx.recv()
-                {
-                    available_pixels.push(rgba);
-                }
-                available_pixels.pop().unwrap_or_default()
-            };
-            // A read frame, checked and finished as the exporting window leaves
-            // it, to the encoder in order. False: the encoder is gone.
-            let mut deliver = |renderer: &mut Renderer,
-                               n: u64,
-                               read: Result<ReadFrame, JobError>|
-             -> Result<bool, JobError> {
-                let mut f = read?;
-                check_frame_failures(
-                    &mut f.failures,
-                    isolated,
-                    &offline,
-                    &document,
-                    &timeline,
-                    n,
-                )?;
-                // The frame as the exporting window's compatibility context
-                // leaves it (today's WebM frames: `frame:rendered` handlers drew
-                // on the compositor's canvas before it was encoded).
-                let rgba = match &frame_post {
-                    None => f.rgba,
-                    Some(post) => post.frame(n, timeline.tick(n), w, h, working, f.rgba)?,
-                };
-                // Frames are delivered in order; a piece of untouched footage
-                // is looked along, by its plans alone, at its first frame.
-                let chroma = policy.frame(n, f.footage, renderer, &mut |renderer, m| {
-                    if cancel.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    renderer
-                        .footage(
-                            &document,
-                            &job.composition,
-                            timeline.tick_at(m),
-                            &request,
-                            &*job.media,
-                        )
-                        .ok()
-                });
-                Ok(tx.send(Rendered::Frame(n, rgba, chroma)).is_ok())
-            };
-            for n in 0..frames {
-                pm_perf::stall::stall(pm_perf::stall::Stage::Export);
-                gate.sync_worker_qos();
-                if cancel.load(Ordering::Relaxed) {
-                    render_error = Some(JobError::Cancelled);
-                    break;
-                }
-                let frame_started = Instant::now();
-                // Whether a frame went to the encoder (`None`: none yet; false:
-                // the encoder is gone).
-                let step = (|| -> Result<Option<bool>, JobError> {
-                    let time = timeline.tick(n);
-                    if !overlap {
+                    let frame_started = Instant::now();
+                    // Whether a frame went to the encoder (`None`: none yet; false:
+                    // the encoder is gone).
+                    let step = (|| -> Result<Option<bool>, JobError> {
+                        let time = timeline.tick(n);
+                        if !overlap {
+                            let read = render_frame_output(
+                                renderer,
+                                &document,
+                                &job.composition,
+                                time,
+                                &request,
+                                &job.media,
+                                gate,
+                                pass,
+                                cancel,
+                                Some(&mut staging),
+                                pixels(cpu_sent),
+                                None,
+                            );
+                            return deliver(renderer, n, read).map(Some);
+                        }
+                        let units = gate
+                            .admit(pass, total_units, cancel)
+                            .ok_or(JobError::Cancelled)?
+                            .clamp(1, total_units);
+                        if units == total_units {
+                            // Submitted now; the frame before it is read while this
+                            // one's commands run.
+                            let next = submit_whole(
+                                renderer,
+                                &document,
+                                &job.composition,
+                                time,
+                                &request,
+                                &job.media,
+                                gate,
+                                pass,
+                                units,
+                                &mut whole,
+                            )?;
+                            return match flight.replace((n, next)) {
+                                Some((m, prev)) => {
+                                    let read = finish_whole(
+                                        renderer,
+                                        prev,
+                                        &mut whole,
+                                        pixels(cpu_sent),
+                                        w,
+                                        h,
+                                    );
+                                    deliver(renderer, m, read).map(Some)
+                                }
+                                None => Ok(None),
+                            };
+                        }
+                        // Admitted in bands: the frame before goes first.
+                        if let Some((m, prev)) = flight.take() {
+                            let read =
+                                finish_whole(renderer, prev, &mut whole, pixels(cpu_sent), w, h);
+                            if !deliver(renderer, m, read)? {
+                                return Ok(Some(false));
+                            }
+                            cpu_sent += 1;
+                        }
                         let read = render_frame_output(
                             renderer,
                             &document,
@@ -2409,94 +2479,43 @@ where
                             cancel,
                             Some(&mut staging),
                             pixels(cpu_sent),
-                            None,
+                            Some(units),
                         );
-                        return deliver(renderer, n, read).map(Some);
-                    }
-                    let units = gate
-                        .admit(pass, total_units, cancel)
-                        .ok_or(JobError::Cancelled)?
-                        .clamp(1, total_units);
-                    if units == total_units {
-                        // Submitted now; the frame before it is read while this
-                        // one's commands run.
-                        let next = submit_whole(
-                            renderer,
-                            &document,
-                            &job.composition,
-                            time,
-                            &request,
-                            &job.media,
-                            gate,
-                            pass,
-                            units,
-                            &mut whole,
-                        )?;
-                        return match flight.replace((n, next)) {
-                            Some((m, prev)) => {
-                                let read =
-                                    finish_whole(renderer, prev, &mut whole, pixels(cpu_sent), w, h);
-                                deliver(renderer, m, read).map(Some)
-                            }
-                            None => Ok(None),
-                        };
-                    }
-                    // Admitted in bands: the frame before goes first.
-                    if let Some((m, prev)) = flight.take() {
-                        let read = finish_whole(renderer, prev, &mut whole, pixels(cpu_sent), w, h);
-                        if !deliver(renderer, m, read)? {
-                            return Ok(Some(false));
+                        deliver(renderer, n, read).map(Some)
+                    })();
+                    render_ns += frame_started.elapsed().as_nanos();
+                    match step {
+                        Ok(Some(true)) => cpu_sent += 1,
+                        Ok(None) => {}
+                        Ok(Some(false)) => break,
+                        Err(e) => {
+                            render_error = Some(e);
+                            break;
                         }
-                        cpu_sent += 1;
                     }
-                    let read = render_frame_output(
-                        renderer,
-                        &document,
-                        &job.composition,
-                        time,
-                        &request,
-                        &job.media,
-                        gate,
-                        pass,
-                        cancel,
-                        Some(&mut staging),
-                        pixels(cpu_sent),
-                        Some(units),
-                    );
-                    deliver(renderer, n, read).map(Some)
-                })();
-                render_ns += frame_started.elapsed().as_nanos();
-                match step {
-                    Ok(Some(true)) => cpu_sent += 1,
-                    Ok(None) => {}
-                    Ok(Some(false)) => break,
-                    Err(e) => {
+                }
+                if render_error.is_none()
+                    && let Some((m, prev)) = flight.take()
+                {
+                    // Collect the watchdog's final timestamps before delivery.
+                    renderer.wait_idle();
+                    let read = finish_whole(renderer, prev, &mut whole, pixels(cpu_sent), w, h);
+                    if let Err(e) = deliver(renderer, m, read) {
                         render_error = Some(e);
-                        break;
                     }
                 }
-            }
-            if render_error.is_none()
-                && let Some((m, prev)) = flight.take()
-            {
-                // Collect the watchdog's final timestamps before delivery.
+                drop(flight);
+                // Whatever an abandoned frame submitted completes before the
+                // renderer is reused.
                 renderer.wait_idle();
-                let read = finish_whole(renderer, prev, &mut whole, pixels(cpu_sent), w, h);
-                if let Err(e) = deliver(renderer, m, read) {
-                    render_error = Some(e);
+                if std::env::var("PM_EXPORT_PROFILE").as_deref() == Ok("1") {
+                    eprintln!(
+                        "[export timing] mode=cpu render_ms={:.3} render_pipeline_ms={:.3} qos={:?}",
+                        render_ns as f64 / 1e6,
+                        render_started.elapsed().as_secs_f64() * 1e3,
+                        crate::par::current_qos()
+                    );
                 }
-            }
-            drop(flight);
-            // Whatever an abandoned frame submitted completes before the
-            // renderer is reused.
-            renderer.wait_idle();
-            if std::env::var("PM_EXPORT_PROFILE").as_deref() == Ok("1") {
-                eprintln!(
-                    "[export timing] mode=cpu render_ms={:.3} render_pipeline_ms={:.3} qos={:?}",
-                    render_ns as f64 / 1e6,
-                    render_started.elapsed().as_secs_f64() * 1e3,
-                    crate::par::current_qos()
-                );
             }
         }
         if let Some(e) = render_error {
@@ -2731,6 +2750,7 @@ pub fn gpu_working_targets_made() -> u64 {
 /// Whether encoder input must be converted on the CPU: the
 /// `PM_EXPORT_CPU_CONVERT=1` escape hatch, or the retry of an export whose
 /// GPU conversion failed its canary.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn cpu_conversion_forced() -> bool {
     CPU_CONVERSION.with(std::cell::Cell::get)
         || std::env::var_os("PM_EXPORT_CPU_CONVERT").as_deref() == Some(std::ffi::OsStr::new("1"))
