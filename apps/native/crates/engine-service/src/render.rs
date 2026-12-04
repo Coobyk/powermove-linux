@@ -593,20 +593,132 @@ pub type NativeDevice = metal::Device;
 #[cfg(not(target_os = "macos"))]
 pub type NativeDevice = wgpu::Device;
 
+/// A frame presented to a Linux [`NativeLayer`] as tightly packed straight
+/// sRGB BGRA8 bytes (`width * 4` bytes per row), ready for GPUI `RenderImage`.
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug)]
+pub struct PresentedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub generation: u64,
+    pub bgra8: Arc<Vec<u8>>,
+}
+
+#[cfg(not(target_os = "macos"))]
+struct LinuxLayerState {
+    latest: std::sync::Mutex<Option<PresentedFrame>>,
+    generation: std::sync::atomic::AtomicU64,
+    on_frame: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl std::fmt::Debug for LinuxLayerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinuxLayerState")
+            .field(
+                "generation",
+                &self.generation.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 /// The native viewer layer type. macOS viewers attach a CAMetalLayer; Linux
-/// presentation is offscreen, so this is an inert marker preserving the
-/// viewer configuration shape for cross-platform callers.
+/// publishes completed Vulkan presentation rasters into a shared frame slot
+/// that GPUI paints into the viewer aperture.
 #[cfg(target_os = "macos")]
 pub type NativeLayer = metal::MetalLayer;
 #[cfg(not(target_os = "macos"))]
 #[derive(Clone, Debug)]
-pub struct NativeLayer(Arc<()>);
+pub struct NativeLayer(Arc<LinuxLayerState>);
 
 #[cfg(not(target_os = "macos"))]
 impl Default for NativeLayer {
     fn default() -> Self {
-        Self(Arc::new(()))
+        Self(Arc::new(LinuxLayerState {
+            latest: std::sync::Mutex::new(None),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            on_frame: std::sync::Mutex::new(None),
+        }))
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl NativeLayer {
+    pub fn latest_frame(&self) -> Option<PresentedFrame> {
+        self.0.latest.lock().unwrap().clone()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.0
+            .generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set_on_frame(&self, callback: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.0.on_frame.lock().unwrap() = callback;
+    }
+
+    pub(crate) fn publish_frame(&self, width: u32, height: u32, bgra8: Vec<u8>) {
+        let generation = self
+            .0
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        *self.0.latest.lock().unwrap() = Some(PresentedFrame {
+            width,
+            height,
+            generation,
+            bgra8: Arc::new(bgra8),
+        });
+        let cb = self.0.on_frame.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let s = if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (s.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+#[cfg(not(target_os = "macos"))]
+fn rgba16f_rows_to_straight_bgra8(
+    mapped: &[u8],
+    width: usize,
+    height: usize,
+    padded_row: usize,
+) -> Vec<u8> {
+    let mut out = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let src_row = &mapped[y * padded_row..y * padded_row + width * 8];
+        let dst_row = &mut out[y * width * 4..(y + 1) * width * 4];
+        for x in 0..width {
+            let s = &src_row[x * 8..x * 8 + 8];
+            let r = half::f16::from_le_bytes([s[0], s[1]]).to_f32();
+            let g = half::f16::from_le_bytes([s[2], s[3]]).to_f32();
+            let b = half::f16::from_le_bytes([s[4], s[5]]).to_f32();
+            let a = half::f16::from_le_bytes([s[6], s[7]]).to_f32().clamp(0.0, 1.0);
+            let (sr, sg, sb) = if a > 0.0 {
+                (r / a, g / a, b / a)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            let d = &mut dst_row[x * 4..x * 4 + 4];
+            d[0] = linear_to_srgb_u8(sb);
+            d[1] = linear_to_srgb_u8(sg);
+            d[2] = linear_to_srgb_u8(sr);
+            d[3] = (a * 255.0).round() as u8;
+        }
+    }
+    out
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -846,6 +958,8 @@ pub struct LinuxCommand {
     pub(crate) queue: wgpu::Queue,
     pub(crate) device: wgpu::Device,
     pub(crate) submission: std::sync::Mutex<Option<wgpu::SubmissionIndex>>,
+    pub(crate) present_target:
+        std::sync::Mutex<Option<(NativeLayer, LinuxReadback, u32, u32)>>,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1449,6 +1563,7 @@ impl Engine {
                     "const SDR_MAX: f32 = 1.05;",
                     &format!("const SDR_MAX: f32 = {:?}f;", pm_color::delivery::SDR_MAX),
                 );
+            let validation_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let shader = gpu
                 .device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1516,6 +1631,11 @@ impl Engine {
                     multiview_mask: Default::default(),
                     cache: None,
                 });
+            if let Some(err) = pop_validation_scope(validation_scope) {
+                return Err(anyhow!(
+                    "viewer presentation shader/pipeline validation failed: {err}"
+                ));
+            }
             (gpu.device.clone(), pipeline)
         };
         let memory_request = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
@@ -3097,10 +3217,21 @@ fn linux_texture(device: &wgpu::Device, output: Output, label: &'static str) -> 
 }
 
 #[cfg(not(target_os = "macos"))]
+fn pop_validation_scope(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+    use std::future::Future;
+    let mut fut = std::pin::pin!(scope.pop());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(err) => err,
+        std::task::Poll::Pending => None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn present_platform(
     engine: &mut Engine,
     surface: &Arc<ExportedSurface>,
-    _layer: Option<&NativeLayer>,
+    layer: Option<&NativeLayer>,
     output: Output,
     size: Size,
     whole: bool,
@@ -3283,11 +3414,20 @@ fn present_platform(
     } else {
         None
     };
+    let present_target = layer.map(|layer| {
+        (
+            layer.clone(),
+            read_texture(&mut encoder, &destination),
+            output.width,
+            output.height,
+        )
+    });
     let command = LinuxCommand {
         buffer: std::sync::Mutex::new(Some(encoder.finish())),
         queue: engine.gpu.queue.clone(),
         device: engine.gpu.device.clone(),
         submission: std::sync::Mutex::new(None),
+        present_target: std::sync::Mutex::new(present_target),
     };
     Ok(Some((drawable, command, readback, presented, output)))
 }
@@ -3746,6 +3886,51 @@ impl Submission {
     }
 
     #[cfg(not(target_os = "macos"))]
+    pub(crate) fn publish_linux_frame(&self) {
+        let Some((layer, readback, width, height)) =
+            self.command.present_target.lock().unwrap().take()
+        else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback
+            .buffer
+            .slice(..readback.size)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        if let Err(err) = readback.device.poll(wgpu::PollType::wait_indefinitely()) {
+            eprintln!("pm-engine-service: linux present poll failed: {err:?}");
+            return;
+        }
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!("pm-engine-service: linux present map failed: {err}");
+                return;
+            }
+            Err(_) => {
+                eprintln!("pm-engine-service: linux present map callback dropped");
+                return;
+            }
+        }
+        let Ok(mapped) = readback.buffer.slice(..readback.size).get_mapped_range() else {
+            eprintln!("pm-engine-service: linux present get_mapped_range failed");
+            readback.buffer.unmap();
+            return;
+        };
+        let bgra8 = rgba16f_rows_to_straight_bgra8(
+            &mapped,
+            width as usize,
+            height as usize,
+            readback.padded_row,
+        );
+        drop(mapped);
+        readback.buffer.unmap();
+        layer.publish_frame(width, height, bgra8);
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn readback_bytes(&self) -> Vec<u8> {
         let b = self.readback.as_ref().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3754,17 +3939,23 @@ impl Submission {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = tx.send(result);
             });
-        loop {
-            if let Ok(result) = rx.try_recv() {
-                if result.is_err() {
-                    return Vec::new();
-                }
-                break;
+        if let Err(err) = b.device.poll(wgpu::PollType::wait_indefinitely()) {
+            eprintln!("pm-engine-service: readback device poll failed: {err:?}");
+            return Vec::new();
+        }
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!("pm-engine-service: readback buffer map failed: {err}");
+                return Vec::new();
             }
-            let _ = b.device.poll(wgpu::PollType::Poll);
-            std::thread::yield_now();
+            Err(_) => {
+                eprintln!("pm-engine-service: readback buffer map callback dropped");
+                return Vec::new();
+            }
         }
         let Ok(mapped) = b.buffer.slice(..b.size).get_mapped_range() else {
+            eprintln!("pm-engine-service: readback get_mapped_range failed");
             b.buffer.unmap();
             return Vec::new();
         };
@@ -7674,5 +7865,159 @@ mod playback_prepare_tests {
         let prepared = engine.prepare(&scene, Ticks::from_whole_seconds(1), spec);
         assert_eq!(prepared.len(), 1);
         assert_eq!(prepared[0].0, "upcoming");
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod linux_vulkan_tests {
+    use super::*;
+
+    #[test]
+    fn viewer_presentation_pipeline_validates_and_handles_hlg_and_scaled_modes() {
+        let gpu = pm_gpu::Gpu::new("viewer-test").expect("Vulkan GPU should initialize");
+        let engine = Engine::new(gpu).expect("Engine::new should validate viewer.wgsl on Vulkan");
+        assert_eq!(engine.gpu.info.backend, wgpu::Backend::Vulkan);
+
+        let device = &engine.gpu.device;
+        let queue = &engine.gpu.queue;
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        // Source is deliberately smaller than target so any unconditional OOB
+        // textureLoad at target coordinates would read outside src.
+        let src = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewer test src"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        // Zeroed pixels (black, alpha = 0) exercise HLG l <= 1/12, y == 0, and alpha == 0.
+        let src_bytes = vec![0u8; 4 * 4 * 8];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &src,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &src_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * 8),
+                rows_per_image: Some(4),
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        let src_view = src.create_view(&Default::default());
+
+        let dst = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewer test dst"),
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let dst_view = dst.create_view(&Default::default());
+
+        for (whole, reduced, output_mode) in [
+            (1u32, 0u32, [2.0f32, 1000.0, 1000.0, 203.0]), // whole + HLG mastering
+            (0u32, 1u32, [1.0f32, 1000.0, 1000.0, 203.0]), // reduced + PQ mastering
+            (0u32, 0u32, [3.0f32, 0.0, 0.0, 0.0]),         // 1:1 + SDR delivery
+        ] {
+            let params = crate::OverlayParams {
+                count: 0,
+                reduced,
+                whole,
+                channels: 0,
+                output: output_mode,
+                canvas: [0.0, 0.0, 16.0, 16.0],
+                drawable: [16.0, 16.0],
+                range: [1.0, 0.0],
+                lines: [crate::OverlayLine {
+                    ends: [0.0; 4],
+                    color: [0.0; 4],
+                }; crate::OverlayGeometry::MAX_LINES],
+            };
+            let uniform_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&params as *const crate::OverlayParams).cast::<u8>(),
+                    std::mem::size_of::<crate::OverlayParams>(),
+                )
+            };
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("viewer test params"),
+                size: uniform_bytes.len() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&uniform, 0, uniform_bytes);
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("viewer test bind group"),
+                layout: &engine.pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: uniform.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("viewer test pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &dst_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&engine.pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            queue.submit([encoder.finish()]);
+            let bytes = pm_gpu::readback::read_raw(device, queue, &dst).unwrap();
+            assert_eq!(bytes.len(), 16 * 16 * 8);
+            for chunk in bytes.chunks_exact(2) {
+                let v = half::f16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
+                assert!(v.is_finite(), "viewer.wgsl produced non-finite value {v}");
+            }
+        }
+
+        let validation_err = pop_validation_scope(validation_scope);
+        assert!(
+            validation_err.is_none(),
+            "unexpected Vulkan validation error: {validation_err:?}"
+        );
     }
 }

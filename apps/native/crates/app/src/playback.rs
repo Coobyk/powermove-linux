@@ -233,6 +233,42 @@ mod linux_impl {
                         let Some(viewer) = v.viewer.clone() else {
                             return;
                         };
+                        if let Some(slot) = v.host.borrow().viewer_rect.get()
+                            && slot.w >= 2.
+                            && slot.h >= 2.
+                        {
+                            let bounds = v.host.borrow().viewer_image_bounds(slot);
+                            let w = bounds.w.round().clamp(2., 4096.) as u32;
+                            let h = bounds.h.round().clamp(2., 4096.) as u32;
+                            let desired = pm_engine_service::Output {
+                                width: w,
+                                height: h,
+                                display: 0,
+                                headroom: 1.,
+                                crop: None,
+                            };
+                            if v.viewer_output != Some(desired) {
+                                v.viewer_output = Some(desired);
+                                let _ = viewer.configure(desired);
+                            }
+                        }
+                        if let Some(layer) = v.viewer_layer.clone() {
+                            let generation = layer.generation();
+                            if generation != v.viewer_layer_generation
+                                && let Some(presented) = layer.latest_frame()
+                            {
+                                v.viewer_layer_generation = presented.generation;
+                                v.host.borrow().set_viewer_raster(
+                                    presented.width,
+                                    presented.height,
+                                    (*presented.bgra8).clone(),
+                                );
+                                if let Some(shell) = v.shell.as_ref().and_then(|s| s.upgrade()) {
+                                    shell.update(cx, |_, cx| cx.notify());
+                                }
+                                cx.notify();
+                            }
+                        }
                         let (status, viewer_stamp) =
                             viewer.tick_and_status(Some((target, 1. / hz)));
                         if status.frame.as_ref().is_some_and(|f| {

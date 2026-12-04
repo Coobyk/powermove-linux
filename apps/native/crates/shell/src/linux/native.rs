@@ -649,6 +649,12 @@ pub struct Host {
     flowchart_open: Cell<bool>,
     chooser: RefCell<Option<agent_chooser::Spec>>,
     menu_open: Cell<bool>,
+    viewer_transform: RefCell<Option<([f64; 2], Option<f64>, [f64; 2])>>,
+    viewer_raster: RefCell<Option<std::sync::Arc<gpui::RenderImage>>>,
+    viewer_staged: RefCell<Option<std::sync::Arc<gpui::RenderImage>>>,
+    viewer_deferred: Cell<bool>,
+    viewer_retired: RefCell<Vec<std::sync::Arc<gpui::RenderImage>>>,
+    viewer_raster_size: Cell<Option<(u32, u32)>>,
 }
 
 impl Host {
@@ -715,6 +721,12 @@ impl Host {
             flowchart_open: Cell::new(false),
             chooser: RefCell::new(None),
             menu_open: Cell::new(false),
+            viewer_transform: RefCell::new(None),
+            viewer_raster: RefCell::new(None),
+            viewer_staged: RefCell::new(None),
+            viewer_deferred: Cell::new(false),
+            viewer_retired: RefCell::new(Vec::new()),
+            viewer_raster_size: Cell::new(None),
         };
         (Rc::new(RefCell::new(host)), receiver)
     }
@@ -786,16 +798,102 @@ impl Host {
         }
     }
     pub fn viewer_transform(&mut self, dimensions: [f64; 2], zoom: Option<f64>, pan: [f64; 2]) {
-        let _ = (dimensions, zoom, pan);
+        *self.viewer_transform.borrow_mut() = Some((dimensions, zoom, pan));
     }
-    pub fn defer_viewer_raster(&mut self, _active: bool) {}
+    pub fn defer_viewer_raster(&mut self, active: bool) {
+        self.viewer_deferred.set(active);
+        if !active {
+            self.reveal_viewer_raster();
+        }
+    }
     pub fn place_cached_viewer(&mut self) -> bool {
-        false
+        self.viewer_raster.borrow().is_some()
     }
     pub fn stage_viewer_raster<L>(&mut self, _layer: L) -> bool {
-        false
+        if self.viewer_raster.borrow().is_some() {
+            self.viewer_deferred.set(true);
+            true
+        } else {
+            false
+        }
     }
-    pub fn reveal_viewer_raster(&mut self) {}
+    pub fn reveal_viewer_raster(&mut self) {
+        self.viewer_deferred.set(false);
+        if let Some(staged) = self.viewer_staged.borrow_mut().take() {
+            if let Some(old) = self.viewer_raster.borrow_mut().replace(staged) {
+                self.viewer_retired.borrow_mut().push(old);
+            }
+        }
+    }
+    /// Publishes a presented BGRA8 frame from the Linux Vulkan engine into the
+    /// GPUI viewer aperture. If a zoom/pan transition is staged, holds the new
+    /// raster until [`Self::reveal_viewer_raster`] promotes it.
+    pub fn set_viewer_raster(&self, width: u32, height: u32, bgra8: Vec<u8>) {
+        let Some(buffer) = image::RgbaImage::from_raw(width, height, bgra8) else {
+            return;
+        };
+        let image = std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(buffer)]));
+        self.viewer_raster_size.set(Some((width, height)));
+        if self.viewer_deferred.get() {
+            if let Some(old) = self.viewer_staged.borrow_mut().replace(image) {
+                self.viewer_retired.borrow_mut().push(old);
+            }
+        } else if let Some(old) = self.viewer_raster.borrow_mut().replace(image) {
+            self.viewer_retired.borrow_mut().push(old);
+        }
+    }
+    pub fn clear_viewer_raster(&self) {
+        self.viewer_deferred.set(false);
+        self.viewer_raster_size.set(None);
+        let mut retired = self.viewer_retired.borrow_mut();
+        if let Some(old) = self.viewer_raster.borrow_mut().take() {
+            retired.push(old);
+        }
+        if let Some(old) = self.viewer_staged.borrow_mut().take() {
+            retired.push(old);
+        }
+    }
+    pub fn viewer_raster(&self) -> Option<std::sync::Arc<gpui::RenderImage>> {
+        self.viewer_raster.borrow().clone()
+    }
+    pub fn take_retired_viewer_rasters(&self) -> Vec<std::sync::Arc<gpui::RenderImage>> {
+        std::mem::take(&mut *self.viewer_retired.borrow_mut())
+    }
+    pub fn viewer_image_bounds(&self, slot: crate::layout::Rect) -> crate::layout::Rect {
+        if let Some((dims, zoom, pan)) = *self.viewer_transform.borrow()
+            && dims[0] > 0.
+            && dims[1] > 0.
+        {
+            let scale = zoom.unwrap_or_else(|| {
+                (f64::from(slot.w) / dims[0]).min(f64::from(slot.h) / dims[1])
+            });
+            let w = (dims[0] * scale) as f32;
+            let h = (dims[1] * scale) as f32;
+            return crate::layout::Rect {
+                x: slot.x + (slot.w - w) * 0.5 + pan[0] as f32,
+                y: slot.y + (slot.h - h) * 0.5 + pan[1] as f32,
+                w,
+                h,
+            };
+        }
+        if let Some((rw, rh)) = self.viewer_raster_size.get()
+            && rw > 0
+            && rh > 0
+            && slot.w > 0.
+            && slot.h > 0.
+        {
+            let scale = (slot.w / rw as f32).min(slot.h / rh as f32);
+            let w = rw as f32 * scale;
+            let h = rh as f32 * scale;
+            return crate::layout::Rect {
+                x: slot.x + (slot.w - w) * 0.5,
+                y: slot.y + (slot.h - h) * 0.5,
+                w,
+                h,
+            };
+        }
+        slot
+    }
     pub fn viewer_zoom_limit(&self, dimensions: [f64; 2]) -> f64 {
         zoom_limit(dimensions, 2.)
     }

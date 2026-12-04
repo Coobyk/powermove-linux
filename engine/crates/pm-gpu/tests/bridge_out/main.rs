@@ -1,12 +1,11 @@
 //! Renders the bridge test source through the display transform into real
-//! IOSurface-backed viewer surfaces and checks their bytes (plan section 18;
-//! the S1 quality lines).
-#![cfg(target_os = "macos")]
+//! viewer surfaces (IOSurface-backed on macOS, offscreen Vulkan textures on
+//! Linux) and checks their bytes (plan section 18; the S1 quality lines).
 
 mod test_source;
 
 use pm_gpu::bridge_out::display::{DisplayParams, DisplayTransform, WorkingTexture};
-use pm_gpu::bridge_out::{metal_device, surface::ExportedSurface};
+use pm_gpu::bridge_out::{gpu_device, surface::ExportedSurface};
 use pm_protocol::color::{ViewerColorSpace, WorkingEncoding, display_decode, display_encode};
 use pm_protocol::common::Size;
 use pm_protocol::frame::{EditorCamera, Projection};
@@ -25,7 +24,7 @@ struct Gpu {
 }
 
 fn gpu() -> Gpu {
-    let (device, queue, _) = metal_device("bridge-out test").unwrap();
+    let (device, queue, _) = gpu_device("bridge-out test").unwrap();
     let transform = DisplayTransform::new(&device, &queue);
     let size = Size::new(W, H);
     let source = TestSource::new(&device, size);
@@ -96,11 +95,28 @@ struct Pixels {
 }
 
 impl Pixels {
-    fn of(surface: &ExportedSurface) -> Self {
-        Self {
-            bytes: surface.iosurface.read(),
-            bpr: surface.iosurface.bytes_per_row() as usize,
-            format: surface.format,
+    fn of(gpu: &Gpu, surface: &ExportedSurface) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = gpu;
+            Self {
+                bytes: surface.iosurface.read(),
+                bpr: surface.iosurface.bytes_per_row() as usize,
+                format: surface.format,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let bpp = match surface.format {
+                SurfaceFormat::Bgra8Unorm => 4,
+                _ => 8,
+            };
+            Self {
+                bytes: pm_gpu::readback::read_raw(&gpu.device, &gpu.queue, &surface.texture)
+                    .unwrap(),
+                bpr: surface.size.width as usize * bpp,
+                format: surface.format,
+            }
         }
     }
 
@@ -147,7 +163,7 @@ fn rgbaf16_keeps_ten_bit_ramps_and_values_above_one() {
     let gpu = gpu();
     let target = surface(&gpu, Size::new(W, H), SurfaceFormat::Rgba16Float);
     render(&gpu, &target, &frame(0xA5A5_1234, 77), STANDARD_SRGB);
-    let px = Pixels::of(&target);
+    let px = Pixels::of(&gpu, &target);
     assert_eq!(px.code(), (0xA5A5_1234, 77));
     let mut codes = std::collections::BTreeSet::new();
     let mut max_err = 0f32;
@@ -190,7 +206,7 @@ fn rgbaf16_on_a_display_p3_canvas_keeps_ten_bit_grey_ramps() {
             ..STANDARD_SRGB
         },
     );
-    let px = Pixels::of(&target);
+    let px = Pixels::of(&gpu, &target);
     let mut codes = std::collections::BTreeSet::new();
     let mut max_err = 0f32;
     let mut previous = -1.0;
@@ -220,7 +236,7 @@ fn bgra_dither_keeps_the_ten_bit_mean_and_eight_bit_values_exact() {
     let gpu = gpu();
     let target = surface(&gpu, Size::new(W, H), SurfaceFormat::Bgra8Unorm);
     render(&gpu, &target, &frame(5, 1), STANDARD_SRGB);
-    let px = Pixels::of(&target);
+    let px = Pixels::of(&gpu, &target);
     assert_eq!(px.code(), (5, 1));
     // The 8-bit grid ramp passes the dither untouched (what capturePage reads).
     for x in 0..W {
@@ -304,7 +320,7 @@ fn srgb8_maps_straight_color_then_quantizes_premultiplied_alpha() {
             timeout: Some(std::time::Duration::from_secs(5)),
         })
         .unwrap();
-    let pixels = Pixels::of(&target);
+    let pixels = Pixels::of(&gpu, &target);
     assert_eq!(&pixels.bytes[..4], &[0, 0, 128, 128]);
 }
 
@@ -322,7 +338,7 @@ fn the_dither_moves_with_the_noise_offset_but_keeps_its_mean() {
                 ..STANDARD_SRGB
             },
         );
-        let px = Pixels::of(&target);
+        let px = Pixels::of(&gpu, &target);
         let row: Vec<f32> = (0..W).map(|x| px.r(x, 100)).collect();
         (row.iter().sum::<f32>() / W as f32, row)
     };
@@ -362,7 +378,7 @@ fn a_display_p3_canvas_gets_p3_values_and_linear_input_gets_encoded() {
             ..STANDARD_SRGB
         },
     );
-    let got = Pixels::of(&target).rgb(3040, 1540);
+    let got = Pixels::of(&gpu, &target).rgb(3040, 1540);
     for c in 0..3 {
         assert!(
             (f64::from(got[c]) - want[c]).abs() < 2e-3,
@@ -379,7 +395,7 @@ fn a_display_p3_canvas_gets_p3_values_and_linear_input_gets_encoded() {
             ..STANDARD_SRGB
         },
     );
-    let px = Pixels::of(&target);
+    let px = Pixels::of(&gpu, &target);
     let x = 1900;
     let v = (x as f64 + 0.5) / f64::from(W);
     assert!((f64::from(px.r(x, 100)) - display_encode(v)).abs() < 2e-3);
@@ -402,7 +418,7 @@ fn the_cube_field_draws_under_the_frame_code() {
         ..frame(42, 9)
     };
     render(&gpu, &target, &test, STANDARD_SRGB);
-    let px = Pixels::of(&target);
+    let px = Pixels::of(&gpu, &target);
     assert_eq!(px.code(), (42, 9));
     // Lit cubes: many distinct shades in the middle of the frame.
     let shades: std::collections::BTreeSet<u32> = (0..W)
