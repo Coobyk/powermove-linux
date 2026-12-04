@@ -36,9 +36,17 @@ enum Msg {
 thread_local! {
     static CHANNEL: (async_channel::Sender<Msg>, async_channel::Receiver<Msg>) = async_channel::unbounded();
     /// Open sheets with the window each is a sheet of.
-    static WINDOWS: RefCell<BTreeMap<u64, (WindowHandle<SheetView>, Option<AnyWindowHandle>)>> = RefCell::default();
+    static WINDOWS: RefCell<BTreeMap<u64, Open>> = RefCell::default();
     static NEXT: Cell<u64> = const { Cell::new(1) };
     static REFRESH_QUEUED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// An open sheet: its window, the window it is a sheet of, and the hold on
+/// that owner's keyboard.
+struct Open {
+    sheet: WindowHandle<SheetView>,
+    owner: Option<AnyWindowHandle>,
+    _keys: Option<Subscription>,
 }
 
 fn send(msg: Msg) {
@@ -84,11 +92,11 @@ pub fn install(cx: &mut App) {
         let live = cx.windows();
         let orphans: Vec<_> = WINDOWS.with(|w| {
             let mut windows = w.borrow_mut();
-            windows.retain(|_, (sheet, _)| live.contains(&(*sheet).into()));
+            windows.retain(|_, open| live.contains(&open.sheet.into()));
             windows
                 .iter()
-                .filter(|(_, (_, owner))| owner.is_some_and(|o| !live.contains(&o)))
-                .map(|(key, (sheet, _))| (*key, *sheet))
+                .filter(|(_, open)| open.owner.is_some_and(|o| !live.contains(&o)))
+                .map(|(key, open)| (*key, open.sheet))
                 .collect()
         });
         for (key, sheet) in orphans {
@@ -112,14 +120,14 @@ fn handle(msg: Msg, cx: &mut App) {
         } => open(key, sheet, first, tx, cx),
         Msg::Refresh => {
             REFRESH_QUEUED.with(|queued| queued.set(false));
-            let handles: Vec<_> = WINDOWS.with(|w| w.borrow().values().map(|(sheet, _)| *sheet).collect());
+            let handles: Vec<_> = WINDOWS.with(|w| w.borrow().values().map(|open| open.sheet).collect());
             for handle in handles {
                 let _ = handle.update(cx, |view, _, cx| view.sync(cx));
             }
         }
         Msg::Close(key) => {
-            if let Some((handle, _)) = WINDOWS.with(|w| w.borrow_mut().remove(&key)) {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            if let Some(open) = WINDOWS.with(|w| w.borrow_mut().remove(&key)) {
+                let _ = open.sheet.update(cx, |_, window, _| window.remove_window());
             }
         }
     }
@@ -377,8 +385,25 @@ fn open(key: u64, sheet: Sheet, first: Option<String>, tx: async_channel::Sender
     });
     match opened {
         Ok(handle) => {
+            // While a sheet is up its owner takes no keys: they are the
+            // sheet's, as under AppKit. That also carries what is typed
+            // before the window manager has mapped and focused the sheet.
+            let keys = parent.map(|owner| {
+                cx.intercept_keystrokes(move |event, window, cx| {
+                    if window.window_handle() != owner {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let keystroke = event.keystroke.clone();
+                    cx.defer(move |cx| {
+                        let _ = AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
+                            window.dispatch_keystroke(keystroke, cx);
+                        });
+                    });
+                })
+            });
             WINDOWS.with(|w| {
-                w.borrow_mut().insert(key, (handle, parent));
+                w.borrow_mut().insert(key, Open { sheet: handle, owner: parent, _keys: keys });
             });
             // A sheet is key the moment it is up: its first click presses.
             let _ = handle.update(cx, |_, window, _| window.activate());
@@ -695,9 +720,13 @@ impl SheetView {
                 self.send(id);
             }
             // An editor submits on Ctrl/⌘-Return only; a field on Return.
+            // Return leaves the field first responder, its text selected.
             TextEvent::Submitted(_) => {
                 if let Some(action) = apply_action(&self.sheet, editor, true) {
                     self.send(&action);
+                }
+                if let Some(field) = self.fields.get(id) {
+                    field.update(cx, |f, cx| f.begin_editing_selecting_all(cx));
                 }
             }
             TextEvent::Cancelled | TextEvent::Key("escape") => {
@@ -808,6 +837,13 @@ impl SheetView {
             key => {
                 if let Some(hsv) = self.picking.as_ref().and_then(|p| nudge(p.hsv, key, m.shift)) {
                     self.pick(hsv, cx);
+                } else if let Some(Stop::Field(id)) = &current
+                    && let Some(field) = self.fields.get(id).cloned()
+                    && !field.read(cx).focus_handle().is_focused(window)
+                {
+                    // Typed before the field took the window's focus (the
+                    // sheet's first frame): the key is still the field's.
+                    field.update(cx, |f, cx| f.type_key(event, window, cx));
                 } else {
                     return;
                 }
@@ -1257,6 +1293,11 @@ impl SheetView {
 impl Render for SheetView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.tokens.clone();
+        // Keys always have somewhere to go: the sheet itself when no control
+        // holds the keyboard (a field gave it up, a click landed on nothing).
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
         let rows: Vec<_> = self.sheet.rows.clone().iter().filter_map(|row| self.row(row, window, cx)).collect();
         let (message, message_ink) = self.sheet.footer_message();
         // The sheet is as tall as what it holds: once laid out, the window
@@ -1345,6 +1386,180 @@ mod tests {
         sheet.button("create", "Create", false, true, false);
         sheet.footer(&["cancel", "create"], None);
         (tokens, sheet)
+    }
+
+    type Opened<'a> = (Entity<SheetView>, &'a mut gpui::VisualTestContext, async_channel::Receiver<String>);
+
+    fn open_view(sheet: Sheet, cx: &mut gpui::TestAppContext) -> Opened<'_> {
+        let (tx, actions) = async_channel::unbounded();
+        let tokens = pm_shell::tokens();
+        let layout = SheetLayout::resolve(&tokens, sheet.wide);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            SheetView::new(sheet, Some("name".into()), tx, tokens, layout, window, cx)
+        });
+        vcx.run_until_parked();
+        (view, vcx, actions)
+    }
+
+    fn sent(actions: &async_channel::Receiver<String>) -> Vec<String> {
+        std::iter::from_fn(|| actions.try_recv().ok()).collect()
+    }
+
+    #[gpui::test]
+    fn the_keyboard_drives_a_presented_sheet(cx: &mut gpui::TestAppContext) {
+        let (_, sheet) = project();
+        sheet.buttons["create"].setEnabled(true);
+        let (view, vcx, actions) = open_view(sheet.clone(), cx);
+        let current = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| view.read(cx).current(window, cx))
+        };
+        // The sheet opens typing in the field it was asked to select.
+        assert_eq!(current(vcx), Some(Stop::Field("name".into())));
+        vcx.simulate_keystrokes("tab");
+        assert_eq!(current(vcx), Some(Stop::Popup("resolution".into())));
+        assert_eq!(sent(&actions), ["name"], "leaving a field commits it");
+        // Space opens the pop-up, Down skips to the next item, Return picks.
+        vcx.simulate_keystrokes("space down enter");
+        assert_eq!(sheet.controls["resolution"].selected(), 1);
+        assert_eq!(sent(&actions), ["resolution"]);
+        // Escape closes an open pop-up before it cancels the sheet.
+        vcx.simulate_keystrokes("space escape");
+        assert!(sent(&actions).is_empty());
+        vcx.simulate_keystrokes("shift-tab");
+        assert_eq!(current(vcx), Some(Stop::Field("name".into())));
+        // Tab reaches the switch and the buttons; Space presses each.
+        vcx.simulate_keystrokes("tab tab tab tab tab tab tab");
+        assert_eq!(current(vcx), Some(Stop::Toggle("loop".into())));
+        vcx.simulate_keystrokes("space");
+        assert_eq!(sheet.values.lock().unwrap()["loop"], "true");
+        vcx.simulate_keystrokes("tab");
+        assert_eq!(current(vcx), Some(Stop::Button("cancel".into())));
+        sent(&actions);
+        // Return presses the focused button, not the default one.
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(sent(&actions), ["cancel"]);
+        vcx.simulate_keystrokes("tab");
+        assert_eq!(current(vcx), Some(Stop::Button("create".into())));
+        vcx.simulate_keystrokes("space");
+        assert_eq!(sent(&actions), ["create"]);
+        // From a field, Return presses the default button and Escape Cancel.
+        vcx.simulate_keystrokes("tab");
+        assert_eq!(current(vcx), Some(Stop::Field("name".into())));
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(sent(&actions), ["name", "create"]);
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(sent(&actions), ["cancel"]);
+    }
+
+    struct Owner;
+    impl Render for Owner {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[gpui::test]
+    fn keys_typed_at_the_owner_reach_its_sheet(cx: &mut gpui::TestAppContext) {
+        let (_, sheet) = project();
+        sheet.buttons["create"].setEnabled(true);
+        let owner = cx.add_window(|_, _| Owner);
+        let owner: AnyWindowHandle = owner.into();
+        owner.update(cx, |_, window, _| window.activate()).unwrap();
+        cx.run_until_parked();
+        let (tx, actions) = async_channel::unbounded();
+        cx.update(|cx| {
+            open(7, sheet.clone(), Some("name".into()), tx, cx);
+            // Typed at once, before the sheet has drawn or taken focus.
+            for key in ["o", "n", "e"] {
+                let _ = owner.update(cx, |_, window, cx| {
+                    window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx)
+                });
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(sheet.values.lock().unwrap()["name"], "one");
+        assert_eq!(sent(&actions), ["changed:name", "changed:name", "changed:name"]);
+        // Return at the owner is the sheet's Return.
+        cx.update(|cx| {
+            let _ = owner.update(cx, |_, window, cx| {
+                window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx)
+            });
+        });
+        cx.run_until_parked();
+        assert!(sent(&actions).ends_with(&["create".to_owned()]));
+        // Closing the sheet gives the owner its keyboard back.
+        cx.update(|cx| handle(Msg::Close(7), cx));
+        cx.run_until_parked();
+        assert!(WINDOWS.with(|w| w.borrow().is_empty()));
+    }
+
+    #[gpui::test]
+    fn disabled_controls_take_no_input(cx: &mut gpui::TestAppContext) {
+        let (_, sheet) = project();
+        let (view, vcx, actions) = open_view(sheet.clone(), cx);
+        for id in ["name", "width", "background", "loop"] {
+            sheet.set_enabled(id, false);
+        }
+        sheet.controls["resolution"].set_enabled(false);
+        vcx.update(|_, cx| view.update(cx, |view, cx| view.sync(cx)));
+        vcx.run_until_parked();
+        sent(&actions);
+        vcx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                // Disabling ended the edit the sheet opened with.
+                assert_eq!(view.current(window, cx), None);
+                let name = view.fields["name"].clone();
+                name.update(cx, |f, cx| f.begin_editing_selecting_all(cx));
+                assert!(!name.read(cx).is_editing() && !name.read(cx).is_enabled());
+                view.toggle("loop", cx);
+                view.toggle_popup("resolution", cx);
+                view.choose("resolution", 1, cx);
+                view.toggle_picker("background", cx);
+                assert!(view.open_popup.is_none() && view.picking.is_none());
+            })
+        });
+        assert_eq!(sheet.values.lock().unwrap()["loop"], "false");
+        assert_eq!(sheet.controls["resolution"].selected(), 0);
+        assert!(sent(&actions).is_empty());
+        // Return does nothing while the default button is disabled.
+        vcx.simulate_keystrokes("enter");
+        assert!(sent(&actions).is_empty());
+    }
+
+    #[gpui::test]
+    fn the_picker_writes_the_colour_its_field_and_the_action(cx: &mut gpui::TestAppContext) {
+        let (_, sheet) = project();
+        sheet.values.lock().unwrap().insert("background".into(), "#09090A".into());
+        let (view, vcx, actions) = open_view(sheet.clone(), cx);
+        vcx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.sync(cx);
+                view.focus_stop(&Stop::Swatch("background".into()), window, cx)
+            })
+        });
+        sent(&actions);
+        vcx.simulate_keystrokes("space");
+        vcx.update(|_, cx| {
+            assert_eq!(view.read(cx).picking.as_ref().map(|p| hsv_to_rgb(p.hsv)), Some(0x09090A))
+        });
+        vcx.simulate_keystrokes("up");
+        let picked = sheet.values.lock().unwrap()["background"].clone();
+        assert_ne!(picked, "#09090A");
+        assert!(crate::sheets::hex_colour(&picked).is_some());
+        assert_eq!(sent(&actions), ["background"]);
+        vcx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                assert_eq!(view.fields["background"].read(cx).value(), picked);
+                view.pick(rgb_to_hsv(0xFF3B30), cx);
+            })
+        });
+        assert_eq!(sheet.values.lock().unwrap()["background"], "#FF3B30");
+        // Escape closes the picker first, then cancels.
+        vcx.simulate_keystrokes("escape");
+        vcx.update(|_, cx| assert!(view.read(cx).picking.is_none()));
+        assert_eq!(sent(&actions), ["background"]);
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(sent(&actions), ["cancel"]);
     }
 
     fn ids(stops: &[Stop]) -> Vec<String> {

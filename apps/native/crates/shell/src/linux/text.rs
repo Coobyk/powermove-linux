@@ -297,6 +297,11 @@ impl TextField {
         cx.emit(TextEvent::Changed(self.value.clone()));
         cx.notify()
     }
+    /// Types a key the host received while this field was editing but did
+    /// not hold the window's focus yet (a sheet's first keys).
+    pub fn type_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.key_down(event, window, cx)
+    }
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editing || !self.enabled {
             return;
