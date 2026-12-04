@@ -62,3 +62,23 @@ jobs:
                 console.log("macos-haptics no-op on Linux: OK");
               });
           '
+  linux-js-tests:
+    # js/v4 and js/remote-dom under bun; the suites build the Rust wire
+    # validators they check against. The app crate's own tests run with
+    # `apps/native/scripts/linux-test.sh app` (they need the pinned FFmpeg).
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Linux build dependencies, bun and the Rust toolchain
+        run: |
+          apps/native/scripts/linux-deps.sh
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: JavaScript dependencies
+        run: bun install --frozen-lockfile
+      - name: js/v4 and js/remote-dom tests
+        run: apps/native/scripts/linux-test.sh js
