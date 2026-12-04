@@ -703,7 +703,14 @@ pub(crate) fn rotate_cursor(degrees: f64) -> CursorStyle {
             ))
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let step = ((degrees / 15.).round() as i64).rem_euclid(24) as u64;
+        pm_shell::icons::rotate_cursor_png(step as f32 * 15.)
+            .map(|png| gpui_linux::register_cursor_png((1 << 40) | step, &png, 12, 12))
+            .unwrap_or(CursorStyle::OpenHand)
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
     {
         let _ = degrees;
         CursorStyle::OpenHand

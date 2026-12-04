@@ -380,8 +380,8 @@ pub use imp::*;
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
-    /// Linux GPUI delivers relative pointer motion directly; there is no
-    /// AppKit event stream or CoreGraphics cursor warp to bridge here.
+    /// Linux has no platform pointer lock in GPUI yet. Staying unlocked lets
+    /// callers use absolute pointer-motion deltas instead of suppressing them.
     #[derive(Default)]
     pub struct InfiniteDrag {
         active: bool,
@@ -402,7 +402,7 @@ mod imp {
     }
     impl PointerLock {
         pub fn new() -> Self { Self::default() }
-        pub fn engage(&mut self, _: Option<(f64, f64)>) { self.locked = true; }
+        pub fn engage(&mut self, _: Option<(f64, f64)>) {}
         pub fn is_locked(&self) -> bool { self.locked }
         pub fn take_delta(&self) -> Option<(f64, f64)> { None }
         pub fn release(&mut self) { self.locked = false; }

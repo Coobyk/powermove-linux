@@ -1333,7 +1333,7 @@ impl TimelineSurface {
                         )
                         && !pm_shell::left_button_held()
                     {
-                        timeline.on_up(cx);
+                        timeline.cancel_pointer_gesture(cx);
                         return std::time::Duration::ZERO;
                     }
                     let remaining =
@@ -4344,9 +4344,10 @@ impl TimelineSurface {
                 && !pm_shell::left_button_held());
         if button_up {
             if !matches!(self.gesture, Gesture::Idle) {
-                // Button release must commit the gesture (`on_up`), never
-                // cancel/revert it! (Escape / Right-click handle cancel.)
-                self.on_up(cx);
+                // A real release arrives as mouse-up and commits. An unpressed
+                // move means that release was lost; continuing or committing
+                // then would apply a drag the user never finished.
+                self.cancel_pointer_gesture(cx);
             }
             return false;
         } else {

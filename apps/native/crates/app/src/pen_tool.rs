@@ -810,7 +810,13 @@ impl GizmoSurface {
                 ))
             })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            pm_shell::icons::pen_cursor_png(mark, accent)
+                .map(|png| gpui_linux::register_cursor_png(key, &png, 3, 16))
+                .unwrap_or(CursorStyle::Crosshair)
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
         {
             let _ = key;
             match mark {

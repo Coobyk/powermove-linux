@@ -920,6 +920,59 @@ pub(super) fn read_fd_with_timeout(
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) const DEFAULT_CURSOR_ICON_NAME: &str = "left_ptr";
 
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+#[derive(Clone)]
+pub(crate) struct CustomCursorImage {
+    pub width: u16,
+    pub height: u16,
+    pub hot_x: u16,
+    pub hot_y: u16,
+    /// Premultiplied ARGB pixels, as X11 stores them in a 32-bit pixel.
+    pub argb: Vec<u32>,
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+thread_local! {
+    static CUSTOM_CURSORS: std::cell::RefCell<std::collections::HashMap<u64, CustomCursorImage>> =
+        Default::default();
+}
+
+/// Registers a PNG cursor image and returns its platform-independent style.
+/// Linux platforms create the native cursor lazily when it is first shown.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub fn register_cursor_png(id: u64, png: &[u8], hot_x: u16, hot_y: u16) -> CursorStyle {
+    let decoded = image::load_from_memory(png).ok().map(|image| {
+        let rgba = image.to_rgba8();
+        let mut argb = Vec::with_capacity(rgba.len() / 4);
+        for px in rgba.chunks_exact(4) {
+            let a = u32::from(px[3]);
+            let scale = |c: u8| ((u32::from(c) * a + 127) / 255) & 0xff;
+            argb.push((a << 24) | (scale(px[0]) << 16) | (scale(px[1]) << 8) | scale(px[2]));
+        }
+        CustomCursorImage {
+            width: rgba.width() as u16,
+            height: rgba.height() as u16,
+            hot_x,
+            hot_y,
+            argb,
+        }
+    });
+    if let Some(image) = decoded {
+        CUSTOM_CURSORS.with_borrow_mut(|cursors| {
+            cursors.insert(id, image);
+        });
+        CursorStyle::Custom(id)
+    } else {
+        CursorStyle::Crosshair
+    }
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) fn custom_cursor_image(id: u64) -> Option<CustomCursorImage> {
+    CUSTOM_CURSORS.with_borrow(|cursors| cursors.get(&id).cloned())
+}
+
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'static str] {
     // Based on cursor names from chromium:

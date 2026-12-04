@@ -50,6 +50,7 @@ use super::{
 
 use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, LinuxClient, capslock_from_xkb, cursor_style_to_icon_names,
+    custom_cursor_image,
     get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
     keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context,
     open_uri_internal,
@@ -2035,9 +2036,82 @@ impl X11ClientState {
             .expect("Failed to initialize window refresh timer")
     }
 
+    fn create_custom_cursor(
+        &mut self,
+        image: &crate::linux::CustomCursorImage,
+    ) -> anyhow::Result<xproto::Cursor> {
+        let conn = self.xcb_connection.clone();
+        let formats = render::query_pict_formats(&*conn)?.reply()?;
+        let format = formats
+            .formats
+            .iter()
+            .find(|format| {
+                format.type_ == render::PictType::DIRECT
+                    && format.depth == 32
+                    && format.direct.red_shift == 16
+                    && format.direct.red_mask == 0xff
+                    && format.direct.green_shift == 8
+                    && format.direct.green_mask == 0xff
+                    && format.direct.blue_shift == 0
+                    && format.direct.blue_mask == 0xff
+                    && format.direct.alpha_shift == 24
+                    && format.direct.alpha_mask == 0xff
+            })
+            .map(|format| format.id)
+            .ok_or_else(|| anyhow!("X11 render has no ARGB32 cursor format"))?;
+        let root = conn.setup().roots[self.x_root_index].root;
+        let (width, height) = (image.width, image.height);
+        let pixmap = conn.generate_id()?;
+        conn.create_pixmap(32, pixmap, root, width, height)?;
+        let gc = conn.generate_id()?;
+        conn.create_gc(gc, pixmap, &xproto::CreateGCAux::new())?;
+        let little = conn.setup().image_byte_order == xproto::ImageOrder::LSB_FIRST;
+        let mut bytes = Vec::with_capacity(image.argb.len() * 4);
+        for pixel in &image.argb {
+            bytes.extend(if little {
+                pixel.to_le_bytes()
+            } else {
+                pixel.to_be_bytes()
+            });
+        }
+        conn.put_image(
+            xproto::ImageFormat::Z_PIXMAP,
+            pixmap,
+            gc,
+            width,
+            height,
+            0,
+            0,
+            0,
+            32,
+            &bytes,
+        )?;
+        conn.free_gc(gc)?;
+        let picture = conn.generate_id()?;
+        render::create_picture(
+            &*conn,
+            picture,
+            pixmap,
+            format,
+            &render::CreatePictureAux::new(),
+        )?;
+        let cursor = conn.generate_id()?;
+        render::create_cursor(&*conn, cursor, picture, image.hot_x, image.hot_y)?;
+        render::free_picture(&*conn, picture)?;
+        conn.free_pixmap(pixmap)?;
+        conn.flush()?;
+        Ok(cursor)
+    }
+
     fn get_cursor_icon(&mut self, style: CursorStyle) -> Option<xproto::Cursor> {
         if let Some(cursor) = self.cursor_cache.get(&style) {
             return *cursor;
+        }
+        if let CursorStyle::Custom(id) = style {
+            let cursor = custom_cursor_image(id)
+                .and_then(|image| self.create_custom_cursor(&image).log_err());
+            self.cursor_cache.insert(style, cursor);
+            return cursor;
         }
 
         let result = 'outer: {

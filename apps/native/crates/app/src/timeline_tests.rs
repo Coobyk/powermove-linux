@@ -2319,7 +2319,9 @@ fn a_marquee_dragged_past_the_panel_selects_the_rows_it_covers_off_screen(cx: &m
     assert!(row("l60") > frame.viewport.height);
     let key = op_center(&mut s, "key:");
     let start = s.at(0, 3.);
-    let end = point(key.x - px(12.), s.origin().y + px(row("l61") as f32 - 2.));
+    // The drag moves right-to-left, so its outside-the-key end is right of
+    // the key's centre.
+    let end = point(key.x + px(12.), s.origin().y + px(row("l61") as f32 - 2.));
     s.drag(cx, start, end, Modifiers::none());
     assert!(
         s.recorder.reports.borrow().is_empty(),
@@ -5701,7 +5703,7 @@ fn g6_pointer_split_in_both_modes_is_one_undo_and_stays_selected(cx: &mut TestAp
         assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.model().index.layers.len()), if all { 5 } else { 4 });
         assert_eq!(s.out_of("b"), if all { 1. } else { 2. });
         assert_eq!(s.out_of("c"), 2., "locked layer stays intact");
-        if all { assert!(s.recorder.reports.borrow().iter().any(|r| r.contains("Locked"))); }
+        if all { assert!(s.recorder.effects.borrow().iter().any(|e| matches!(e, pm_panel_timeline::HostEffect::LockedStrip { .. })), "{:?}", s.recorder.effects.borrow()); }
         if mode == "tracks" {
             s.surface.read_with(&s.vcx, |t, _| {
                 let model = t.model();

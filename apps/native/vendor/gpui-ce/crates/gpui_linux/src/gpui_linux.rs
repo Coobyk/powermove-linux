@@ -4,3 +4,5 @@ mod linux;
 pub mod perf;
 
 pub use linux::current_platform;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub use linux::register_cursor_png;
