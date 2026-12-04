@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { createRoot, type Commit } from "../../src";
 import { AgentView } from "./view";
 import { citationLabel, quoteSelection, isCitation } from "./citations";
-import { breakable } from "./present";
+import { breakable, inline } from "./present";
 import { withRows } from "./fixtures";
 
 test("UTF-16 quote offsets and Unicode truncation", () => {
@@ -170,7 +170,12 @@ test("selectable prose keeps breakable display text and exact source metadata", 
     leaf?.children
       .map((id) => root.inspect().nodes.find((n) => n.id === id)?.text ?? "")
       .join("");
-  expect(displayed).toBe(breakable(text));
+  // A link is its own run, so each run gets its own break points.
+  expect(displayed).toBe(
+    inline(text)
+      .map((r) => breakable(r.t))
+      .join(""),
+  );
   expect(displayed).toContain("\u200b");
   const source = root
     .inspect()
