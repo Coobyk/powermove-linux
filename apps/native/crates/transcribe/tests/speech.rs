@@ -1,10 +1,11 @@
 //! Real speech through the real runtime and a real model. Ignored by default:
-//! it needs the runtime folder (`PM_TRANSCRIBE_RUNTIME`: libtranscribe.dylib,
+//! it needs the runtime folder (`PM_TRANSCRIBE_RUNTIME`: libtranscribe.dylib/.so,
 //! ggml, contract.json) and a downloaded model (`PM_TRANSCRIBE_MODEL`, a
 //! catalog GGUF). Run it with `--ignored`; without those it fails.
 use pm_transcribe::runtime::Runtime;
 use std::{path::PathBuf, process::Command, sync::atomic::AtomicBool};
 
+#[cfg(not(target_os = "linux"))]
 fn samples(text: &str) -> Vec<f32> {
     let out = std::env::temp_dir().join(format!("pm-transcribe-say-{}.wav", std::process::id()));
     let ok = Command::new("/usr/bin/say")
@@ -54,4 +55,31 @@ fn spoken_words_come_back_with_their_times() {
         matches!(cancelled, Err(pm_transcribe::runtime::Error::Cancelled)),
         "{cancelled:?}"
     );
+}
+
+/// The words spoken by the system voice, as 16 kHz mono samples: `say` on
+/// macOS; on Linux espeak-ng, resampled by ffmpeg.
+#[cfg(target_os = "linux")]
+fn samples(text: &str) -> Vec<f32> {
+    let wav = std::env::temp_dir().join(format!("pm-transcribe-espeak-{}.wav", std::process::id()));
+    let ok = Command::new("espeak-ng")
+        .args(["-s", "150", "-w"])
+        .arg(&wav)
+        .arg(text)
+        .status()
+        .expect("espeak-ng")
+        .success();
+    assert!(ok, "espeak-ng failed");
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&wav)
+        .args(["-ar", "16000", "-ac", "1", "-f", "f32le", "-"])
+        .output()
+        .expect("ffmpeg");
+    std::fs::remove_file(&wav).unwrap();
+    assert!(out.status.success(), "ffmpeg failed");
+    out.stdout
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }

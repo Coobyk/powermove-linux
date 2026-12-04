@@ -41,6 +41,7 @@ fn downloads_land_checked() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(not(target_os = "linux"))]
 fn say(text: &str) -> Vec<f32> {
     let out = std::env::temp_dir().join(format!("pm-aligned-say-{}.wav", std::process::id()));
     assert!(Command::new("/usr/bin/say")
@@ -107,4 +108,31 @@ fn aligned_words_start_on_their_sound() {
     assert!(words.windows(2).all(|p| p[0].start <= p[1].start && p[0].end <= p[1].start + 0.02));
     // Nothing in the silences.
     assert!(words.iter().all(|w| w.end <= first - 0.05 || w.start >= first - 0.05));
+}
+
+/// The words spoken by the system voice, as 16 kHz mono samples: `say` on
+/// macOS; on Linux espeak-ng, resampled by ffmpeg.
+#[cfg(target_os = "linux")]
+fn say(text: &str) -> Vec<f32> {
+    let wav = std::env::temp_dir().join(format!("pm-transcribe-espeak-{}.wav", std::process::id()));
+    let ok = Command::new("espeak-ng")
+        .args(["-s", "150", "-w"])
+        .arg(&wav)
+        .arg(text)
+        .status()
+        .expect("espeak-ng")
+        .success();
+    assert!(ok, "espeak-ng failed");
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&wav)
+        .args(["-ar", "16000", "-ac", "1", "-f", "f32le", "-"])
+        .output()
+        .expect("ffmpeg");
+    std::fs::remove_file(&wav).unwrap();
+    assert!(out.status.success(), "ffmpeg failed");
+    out.stdout
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }

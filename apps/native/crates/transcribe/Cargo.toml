@@ -13,3 +13,8 @@ realfft = "3.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+
+# The aligner's matrix products: Accelerate on macOS; elsewhere a packed,
+# SIMD (AVX/FMA, NEON) sgemm, its rows split across the cores.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+matrixmultiply = "0.3.9"
