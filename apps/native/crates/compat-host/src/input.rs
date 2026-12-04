@@ -99,7 +99,16 @@ pub fn page_takes_key(key: &str, modifiers: Modifiers) -> bool {
     }
     matches!(
         key,
-        "a" | "c" | "v" | "x" | "z" | "y" | "left" | "right" | "backspace" | "delete" | "home"
+        "a" | "c"
+            | "v"
+            | "x"
+            | "z"
+            | "y"
+            | "left"
+            | "right"
+            | "backspace"
+            | "delete"
+            | "home"
             | "end"
     )
 }

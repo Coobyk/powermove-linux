@@ -72,6 +72,10 @@ executable (`std::env::current_exe()`):
   `POWERMOVE_GLSL_COMPILER=<path>` overrides the location.
 - `pm-store-helper` runs Store extensions in a separate process.
 
+Extension panels and pages render with the system WebKitGTK 4.1
+(`libwebkit2gtk-4.1-0`, sandboxed with `bubblewrap` and `xdg-dbus-proxy`);
+`linux-deps.sh` installs the development packages.
+
 `linux-build.sh` builds both into the same `$CARGO_TARGET_DIR/<profile>/` as
 `powermove-native` (the `apps/native` and `engine` workspaces share the target
 directory), and `package-linux.sh` refuses to bundle without them.

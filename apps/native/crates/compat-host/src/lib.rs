@@ -21,8 +21,8 @@ mod linux_input;
 pub mod linux_visual;
 #[cfg(target_os = "linux")]
 pub use linux::{
-    LinuxDomHost, LinuxPanelImage, MacDomHost, PageLayer, PanelSnapshotCache, SheetCall,
-    SheetGate, StoreDataStores, pump, set_sheet_gate,
+    LinuxDomHost, LinuxPanelImage, MacDomHost, PageLayer, PanelSnapshotCache, SheetCall, SheetGate,
+    StoreDataStores, pump, set_sheet_gate,
 };
 #[cfg(target_os = "linux")]
 pub use linux_visual as visual;

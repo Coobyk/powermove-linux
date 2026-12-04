@@ -358,7 +358,8 @@ fn route_scheme(request: &URISchemeRequest) {
             .next()
             .map(str::to_owned)
     });
-    let page = token.and_then(|token| ROUTES.with_borrow(|r| r.get(&token).and_then(Weak::upgrade)));
+    let page =
+        token.and_then(|token| ROUTES.with_borrow(|r| r.get(&token).and_then(Weak::upgrade)));
     match page {
         Some(page) => page.serve(request),
         None => fail(request),
@@ -543,10 +544,9 @@ impl Shared {
                 }
             }
             Ok((route, Some(q))) if route == "call" => {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.handle(&q)
-                }))
-                .unwrap_or(Err(Error::InvalidRequest));
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.handle(&q)))
+                        .unwrap_or(Err(Error::InvalidRequest));
                 let value = match result {
                     Ok(v) => json!({"ok":true,"value":v}),
                     Err(e) => json!({"ok":false,"error":e.to_string()}),
@@ -960,7 +960,12 @@ fn panel_aperture(body: Rect, clip: Rect) -> Rect {
 fn covering_rect(a: Rect, b: Rect) -> Rect {
     let x = a.x.min(b.x);
     let y = a.y.min(b.y);
-    Rect::new(x, y, (a.x + a.w).max(b.x + b.w) - x, (a.y + a.h).max(b.y + b.h) - y)
+    Rect::new(
+        x,
+        y,
+        (a.x + a.w).max(b.x + b.w) - x,
+        (a.y + a.h).max(b.y + b.h) - y,
+    )
 }
 
 struct PanelMirror {
@@ -1471,12 +1476,9 @@ impl LinuxDomHost {
                     Some(page)
                         if !page.closed.get() && page.channel.borrow().generation == generation =>
                     {
-                        result
-                            .map_err(|_| Error::InvalidRequest)
-                            .and_then(|value| {
-                                serde_json::from_str(&value.to_str())
-                                    .map_err(|_| Error::InvalidRequest)
-                            })
+                        result.map_err(|_| Error::InvalidRequest).and_then(|value| {
+                            serde_json::from_str(&value.to_str()).map_err(|_| Error::InvalidRequest)
+                        })
                     }
                     _ => Err(Error::StaleGeneration),
                 };
@@ -1537,7 +1539,11 @@ impl LinuxDomHost {
         }
         self.shared.ready.get()
     }
-    fn snapshot(&self, generation: Generation, crop: Option<Rect>) -> Result<CaptureTicket<Vec<u8>>> {
+    fn snapshot(
+        &self,
+        generation: Generation,
+        crop: Option<Rect>,
+    ) -> Result<CaptureTicket<Vec<u8>>> {
         if !self.shared.ready.get() {
             return Err(Error::Backpressure);
         }
@@ -1814,8 +1820,7 @@ impl LinuxDomHost {
                     clip: viewport,
                 },
             );
-            if page.shared.queue_document().is_err() || page.prepare_panel_document(&id).is_err()
-            {
+            if page.shared.queue_document().is_err() || page.prepare_panel_document(&id).is_err() {
                 continue;
             }
             let template = Batch {
@@ -2294,7 +2299,10 @@ impl LinuxDomHost {
         if let Some(renderers) = &self.renderers {
             for (id, mirror) in &renderers.views {
                 if mirror.page.panel_is_attached()
-                    && mirror.page.panel_frame.is_some_and(|(_, clip)| clip.contains(x, y))
+                    && mirror
+                        .page
+                        .panel_frame
+                        .is_some_and(|(_, clip)| clip.contains(x, y))
                 {
                     return Some(Target::Panel(id.clone()));
                 }

@@ -120,7 +120,11 @@ pub(crate) fn keyval(key: &str, text: Option<&str>) -> Option<u32> {
     let ch = text
         .filter(|t| t.chars().count() == 1)
         .and_then(|t| t.chars().next())
-        .or_else(|| (key.chars().count() == 1).then(|| key.chars().next()).flatten())?;
+        .or_else(|| {
+            (key.chars().count() == 1)
+                .then(|| key.chars().next())
+                .flatten()
+        })?;
     Some(unsafe { gdk_sys::gdk_unicode_to_keyval(ch as u32) })
 }
 
@@ -158,7 +162,10 @@ pub(crate) fn focus(toplevel: &gtk::Window, web: &WebView, on: bool) {
     unsafe {
         let event = new_event(gdk_sys::GDK_FOCUS_CHANGE, &window, devices.keyboard);
         (*(event as *mut gdk_sys::GdkEventFocus)).in_ = i16::from(on);
-        gtk::ffi::gtk_widget_send_focus_change(web.upcast_ref::<gtk::Widget>().to_glib_none().0, event);
+        gtk::ffi::gtk_widget_send_focus_change(
+            web.upcast_ref::<gtk::Widget>().to_glib_none().0,
+            event,
+        );
         gdk_sys::gdk_event_free(event);
     }
 }

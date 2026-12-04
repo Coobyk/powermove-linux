@@ -94,8 +94,7 @@ mod imp {
             println!("linux_webkit: skipped (set PM_COMPAT_PAGE_JS to js/compat's page.js)");
             return;
         };
-        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none()
-        {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
             println!("linux_webkit: skipped (no display; run under xvfb-run)");
             return;
         }
@@ -103,7 +102,10 @@ mod imp {
         let session = json!({"panel":"synthetic","generation":1});
 
         let (mut host, inbox) = page(Trust::Trusted, &bundle);
-        host.apply(1, 1, json!({"version":1,"session":session,"seq":1,"caused_by":null,"ops":[
+        host.apply(
+            1,
+            1,
+            json!({"version":1,"session":session,"seq":1,"caused_by":null,"ops":[
             {"op":"create","id":6,"kind":"element","name":"div","namespace":null},
             {"op":"attribute","id":6,"name":"style","namespace":null,
              "value":"position:fixed;left:0;top:0;width:160px;height:90px;background:rgb(255,0,0)"},
@@ -117,7 +119,8 @@ mod imp {
             {"op":"listen","id":9,"event":"click","enabled":true,"policy":"observe"},
             {"op":"insert","id":6,"parent":4,"before":null},
             {"op":"insert","id":7,"parent":4,"before":null},
-            {"op":"insert","id":9,"parent":4,"before":null}]}))
+            {"op":"insert","id":9,"parent":4,"before":null}]}),
+        )
         .unwrap();
         until("applied", || {
             inbox
@@ -135,9 +138,11 @@ mod imp {
         assert_eq!((w, h), (320, 180));
         let at = |x: u32, y: u32| &rgba[((y * w + x) * 4) as usize..((y * w + x) * 4 + 4) as usize];
         assert_eq!(at(40, 40), [255, 0, 0, 255], "the red block is real pixels");
-        let (cw, ch, crop) = decode(
-            &take("rect capture", host.capture_rect_png(Rect::new(100., 50., 100., 60.)).unwrap()),
-        );
+        let (cw, ch, crop) = decode(&take(
+            "rect capture",
+            host.capture_rect_png(Rect::new(100., 50., 100., 60.))
+                .unwrap(),
+        ));
         assert_eq!((cw, ch), (100, 60));
         assert_eq!(&crop[..4], [255, 0, 0, 255]);
         assert_ne!(&crop[(59 * 100 + 99) as usize * 4..][..4], [255, 0, 0, 255]);
@@ -161,9 +166,25 @@ mod imp {
             modifiers: mods
         }));
         for input in [
-            PageInput::Move { x: 240., y: 120., buttons: 0, modifiers: mods },
-            PageInput::Down { x: 240., y: 120., button: 1, clicks: 1, modifiers: mods },
-            PageInput::Up { x: 240., y: 120., button: 1, modifiers: mods },
+            PageInput::Move {
+                x: 240.,
+                y: 120.,
+                buttons: 0,
+                modifiers: mods,
+            },
+            PageInput::Down {
+                x: 240.,
+                y: 120.,
+                button: 1,
+                clicks: 1,
+                modifiers: mods,
+            },
+            PageInput::Up {
+                x: 240.,
+                y: 120.,
+                button: 1,
+                modifiers: mods,
+            },
         ] {
             assert!(host.dispatch_input(&input));
         }
@@ -176,16 +197,23 @@ mod imp {
                 .cloned()
         });
         assert_eq!(click["target"], 9);
-        println!("linux_webkit: a synthesized click reaches the realm: {}", click["data"]);
+        println!(
+            "linux_webkit: a synthesized click reaches the realm: {}",
+            click["data"]
+        );
 
         let missing = host.read_contribution("missing").unwrap();
         assert!(until("contribution", || missing.try_take()).is_err());
 
-        host.apply(1, 1, json!({"version":1,"session":session,"seq":2,"caused_by":null,"ops":[
+        host.apply(
+            1,
+            1,
+            json!({"version":1,"session":session,"seq":2,"caused_by":null,"ops":[
             {"op":"create","id":10,"kind":"element","name":"input","namespace":null},
             {"op":"attribute","id":10,"name":"style","namespace":null,
              "value":"position:fixed;left:10px;top:120px;width:150px;height:30px"},
-            {"op":"insert","id":10,"parent":4,"before":null}]}))
+            {"op":"insert","id":10,"parent":4,"before":null}]}),
+        )
         .unwrap();
         until("applied 2", || {
             inbox
@@ -196,8 +224,19 @@ mod imp {
                 .then_some(())
         });
         for input in [
-            PageInput::Down { x: 60., y: 135., button: 1, clicks: 1, modifiers: mods },
-            PageInput::Up { x: 60., y: 135., button: 1, modifiers: mods },
+            PageInput::Down {
+                x: 60.,
+                y: 135.,
+                button: 1,
+                clicks: 1,
+                modifiers: mods,
+            },
+            PageInput::Up {
+                x: 60.,
+                y: 135.,
+                button: 1,
+                modifiers: mods,
+            },
         ] {
             assert!(host.dispatch_input(&input));
         }
@@ -218,9 +257,15 @@ mod imp {
             down: true,
             key: "s".into(),
             text: None,
-            modifiers: Modifiers { control: true, ..mods },
+            modifiers: Modifiers {
+                control: true,
+                ..mods
+            },
         };
-        assert!(!host.dispatch_input(&control_s), "app shortcuts stay with the app");
+        assert!(
+            !host.dispatch_input(&control_s),
+            "app shortcuts stay with the app"
+        );
         let typed = until("typed", || {
             for _ in 0..10 {
                 pump();
@@ -236,7 +281,10 @@ mod imp {
             clicks: 1,
             modifiers: mods
         }));
-        assert!(!host.holds_keyboard(), "a press outside the page takes the keyboard back");
+        assert!(
+            !host.holds_keyboard(),
+            "a press outside the page takes the keyboard back"
+        );
         drop(host);
     }
 

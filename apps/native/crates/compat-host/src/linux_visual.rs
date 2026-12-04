@@ -4,8 +4,8 @@
 use gtk::{glib, prelude::*};
 use std::cell::RefCell;
 use webkit2gtk::{
-    PermissionRequestExt, PolicyDecisionExt, PolicyDecisionType, Settings, SettingsExt,
-    WebContext, WebView, WebViewExt,
+    PermissionRequestExt, PolicyDecisionExt, PolicyDecisionType, Settings, SettingsExt, WebContext,
+    WebView, WebViewExt,
 };
 
 /// The reply's window (a token when no display is available).

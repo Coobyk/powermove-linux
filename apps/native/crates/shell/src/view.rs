@@ -3717,6 +3717,26 @@ impl Editor {
                 .text_size(px(t.typography.body))
                 .text_color(rgb(c.text))
                 .track_focus(&self.focus)
+                .when(cfg!(not(target_os = "macos")), |d| {
+                    d.capture_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                        if this
+                            .host
+                            .as_ref()
+                            .is_some_and(|h| h.borrow().forward_native_key(true, &e.keystroke))
+                        {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_key_up(cx.listener(|this, e: &KeyUpEvent, _, cx| {
+                        if this
+                            .host
+                            .as_ref()
+                            .is_some_and(|h| h.borrow().forward_native_key(false, &e.keystroke))
+                        {
+                            cx.stop_propagation();
+                        }
+                    }))
+                })
                 .when(dragging, |d| d.cursor(CursorStyle::ClosedHand))
                 .when_some(resizing, |d, cursor| d.cursor(cursor))
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -3726,10 +3746,27 @@ impl Editor {
                 }))
                 .child(
                     canvas(
-                        move |_, _, _| (),
-                        move |b, _, window, _| {
+                        {
+                            #[cfg(not(target_os = "macos"))]
+                            let host = self.host.clone();
+                            move |_, window, _| {
+                                #[cfg(not(target_os = "macos"))]
+                                return host
+                                    .as_ref()
+                                    .map(|h| Host::native_page_hitboxes(h, window))
+                                    .unwrap_or_default();
+                                #[cfg(target_os = "macos")]
+                                {
+                                    let _ = window;
+                                    Vec::<()>::new()
+                                }
+                            }
+                        },
+                        move |b, page_hitboxes, window, _| {
                             let (width, height) =
                                 (f32::from(b.size.width), f32::from(b.size.height));
+                            #[cfg(target_os = "macos")]
+                            let _ = page_hitboxes;
                             let mut holes: Vec<Rect> =
                                 canvas_viewer.filter(|_| native).into_iter().collect();
                             let panels = paint_geometry.get().expect("panel layout before paint");
@@ -3811,6 +3848,16 @@ impl Editor {
                             }
                             for (_, body) in &panels.bodies {
                                 fill_rounded_off(window, *body, body_radius, [true, true], fill);
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            if let Some(host) = &host {
+                                Host::paint_native_pages(
+                                    host,
+                                    window,
+                                    panels,
+                                    (width, height),
+                                    page_hitboxes,
+                                );
                             }
                             // Native/compat panel clips punch holes through `ground`
                             // so the views below show through. Paint the matching
