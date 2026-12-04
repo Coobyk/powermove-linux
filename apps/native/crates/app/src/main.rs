@@ -365,7 +365,7 @@ mod profile_guard_tests {
         );
         // The product's native (Powermove and Preview) and v1 profiles,
         // spelled any way, refuse.
-        let support = home.path().join("Library/Application Support");
+        let support = crate::first_run::application_support(h.unwrap());
         std::fs::create_dir_all(support.join("com.zellzoi.powermove.native-beta")).unwrap();
         let native = support.join("com.zellzoi.powermove.native-beta");
         let roundabout = support.join("Powermove/../com.zellzoi.powermove.native-beta");
