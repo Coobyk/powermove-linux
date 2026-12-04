@@ -5243,6 +5243,29 @@ impl Editor {
                 }
                 panel = panel.child(empty);
             }
+            // The viewer paints into a canvas, so it gets its own node for
+            // assistive technology (macOS: the viewer NSView's label).
+            #[cfg(target_os = "linux")]
+            if is_viewer
+                && let Some(label) = self
+                    .host
+                    .as_ref()
+                    .map(|h| h.borrow().viewer_label())
+                    .filter(|label| !label.is_empty())
+            {
+                panel = panel.child(
+                    div()
+                        .id("viewer-surface")
+                        .role(Role::Image)
+                        .accessibility_id("shell.viewer")
+                        .aria_label(label)
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .top(px(header_height)),
+                );
+            }
             if let Some(header) = stuck_header {
                 panel = panel.child(header);
             }

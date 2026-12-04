@@ -5,6 +5,8 @@ use pm_design::{Scheme, Tokens};
 use std::{path::PathBuf, process::Command as ProcessCommand, rc::Rc};
 
 pub(crate) mod accessibility;
+#[cfg(test)]
+mod a11y_tests;
 
 pub fn run() -> anyhow::Result<()> {
     launch(false, None, None, None, None)

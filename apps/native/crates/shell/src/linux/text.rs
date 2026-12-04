@@ -701,7 +701,6 @@ impl Render for TextField {
             .aria_label(self.accessible_label())
             .aria_value(spoken)
             .aria_placeholder(self.placeholder.clone())
-            .tab_stop(true)
             .on_a11y_action(gpui::accesskit::Action::SetValue, {
                 let entity = entity.clone();
                 move |data, _, cx| {
@@ -728,7 +727,7 @@ impl Render for TextField {
                 .absolute()
                 .size_full(),
             )
-            .track_focus(&self.focus)
+            .track_focus(&self.focus.clone().tab_stop(true))
             .w_full()
             .flex()
             .items_center()

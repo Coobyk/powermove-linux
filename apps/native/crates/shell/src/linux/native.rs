@@ -595,6 +595,7 @@ impl Popup {
 }
 
 pub struct Host {
+    viewer_label: RefCell<String>,
     pub window: std::sync::Arc<NativeWindow>,
     pub gpui: NativeView,
     pub viewer_rect: Rc<Cell<Option<crate::layout::Rect>>>,
@@ -667,6 +668,7 @@ impl Host {
         let mut gpui = NativeView::default();
         gpui.set_layer(layer.clone());
         let host = Self {
+            viewer_label: RefCell::default(),
             window: std::sync::Arc::new(NativeWindow::new("editor")),
             gpui,
             viewer_rect: Default::default(),
@@ -927,7 +929,13 @@ impl Host {
         self.gpui.clone()
     }
     pub fn replace_viewer_layer<L>(&mut self, _layer: L) {}
-    pub fn set_viewer_label(&self, _label: &str) {}
+    pub fn set_viewer_label(&self, label: &str) {
+        *self.viewer_label.borrow_mut() = label.into();
+    }
+    /// What the viewer's accessibility node is called.
+    pub fn viewer_label(&self) -> String {
+        self.viewer_label.borrow().clone()
+    }
     pub fn pointer(&self) -> (f32, f32) {
         (0., 0.)
     }

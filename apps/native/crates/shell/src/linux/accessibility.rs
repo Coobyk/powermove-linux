@@ -52,6 +52,7 @@ pub(crate) fn parse_string(answer: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
+#[cfg_attr(test, allow(dead_code))]
 fn gsettings(schema: &str, key: &str) -> Option<String> {
     let out = Command::new("gsettings")
         .args(["get", schema, key])
@@ -63,6 +64,13 @@ fn gsettings(schema: &str, key: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Unit tests see a plain desktop: no `gsettings` from the host machine.
+#[cfg(test)]
+fn probe_desktop() -> Desktop {
+    Desktop::default()
+}
+
+#[cfg(not(test))]
 fn probe_desktop() -> Desktop {
     let interface = "org.gnome.desktop.interface";
     Desktop {
