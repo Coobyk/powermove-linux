@@ -797,3 +797,29 @@ fn probe_failure_never_publishes_or_replaces_user_output() {
     assert_eq!(std::fs::read(&s.destination).unwrap(), b"original");
     assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 1);
 }
+
+#[test]
+fn h264_export_uses_a_capable_ffmpeg_or_names_every_candidate() {
+    let t = Temp::new();
+    let s = spec(
+        &t.0,
+        Codec::H264 {
+            bitrate_bps: 4_000_000,
+        },
+        Container::Mp4,
+    );
+    if let Err(e) = software::SoftwareSink::new(&s) {
+        let m = e.to_string();
+        assert!(m.contains("H.264") && m.contains("libx264"), "{m}");
+        eprintln!("SKIP H.264 delivery: {m}");
+        return;
+    }
+    write(s.clone());
+    let out = Command::new(tools().ffprobe)
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=codec_name", "-of", "csv=p=0"])
+        .arg(&s.destination)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "h264");
+}
