@@ -1610,6 +1610,41 @@ impl LinuxDomHost {
         );
         ticket
     }
+    /// Test probe: an async function body run in the page's realm (the
+    /// realm's own CSP applies to what it loads), its result as a string.
+    #[doc(hidden)]
+    pub fn probe_page_script(&self, body: &str) -> CaptureTicket<String> {
+        let (sender, ticket) = crate::capture::ticket();
+        self.shared.web.call_async_javascript_function(
+            body,
+            None,
+            None,
+            None,
+            None::<&gio::Cancellable>,
+            move |result| {
+                let _ = sender.try_send(
+                    result
+                        .map(|value| value.to_str().to_string())
+                        .map_err(|_| Error::InvalidRequest),
+                );
+            },
+        );
+        ticket
+    }
+    /// Test probe: this page's channel base (`pmcompat://host/<token>/`).
+    #[doc(hidden)]
+    pub fn probe_channel_base(&self) -> String {
+        self.shared.channel.borrow().base()
+    }
+    /// Test probe: end this page's web process as a crash would.
+    #[doc(hidden)]
+    pub fn probe_end_web_process(&self) {
+        self.shared.web.terminate_web_process();
+    }
+    /// Whether the page's web process ended; the app makes a new host.
+    pub fn process_ended(&self) -> bool {
+        self.shared.crashed.get()
+    }
     /// A real WebKit snapshot of this document.
     pub fn capture_png(&self, generation: Generation) -> Result<CaptureTicket<Vec<u8>>> {
         if generation != self.generation() {

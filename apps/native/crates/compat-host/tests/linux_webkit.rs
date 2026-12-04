@@ -1,6 +1,9 @@
 //! The Linux host against real WebKitGTK: the production applier loads, a
 //! remote-DOM batch paints real pixels, captures read them back, synthesized
-//! clicks reach the realm and Store pages keep an opaque origin.
+//! clicks reach the realm and Store pages keep an opaque origin. Also: the
+//! pmcompat channel answers only its own page, captures follow resizes and
+//! backing scale, key releases pair with presses, and an ended web process
+//! is reported once. Run with `PM_WEBKIT_SANDBOX=0` and `GDK_SCALE=2` too.
 #[cfg(target_os = "linux")]
 mod imp {
     use pm_compat_host::*;
@@ -288,6 +291,130 @@ mod imp {
         drop(host);
     }
 
+    fn script(host: &LinuxDomHost, body: &str) -> String {
+        take("page script", host.probe_page_script(body))
+    }
+
+    fn fetch(host: &LinuxDomHost, url: &str, method: &str) -> String {
+        script(
+            host,
+            &format!(
+                "try{{const r=await fetch({url:?},{{method:{method:?}}});return 'status '+r.status}}catch(e){{return 'refused'}}"
+            ),
+        )
+    }
+
+    /// The channel's boundaries, captures across a resize, paired key
+    /// releases and a web process that ends.
+    pub fn hardening(bundle: &str) {
+        let (mut host, inbox) = page(Trust::Trusted, bundle);
+        let (other, _other_inbox) = page(Trust::Trusted, bundle);
+        let own = host.probe_channel_base();
+        let theirs = other.probe_channel_base();
+        assert_ne!(own, theirs, "each page has its own capability");
+        let call = |base: &str| format!("{base}call?q=%7B%7D");
+        assert_eq!(fetch(&host, &call(&own), "GET"), "status 200");
+        assert_eq!(fetch(&host, &call(&theirs), "GET"), "refused");
+        assert_eq!(fetch(&host, &call(&own), "POST"), "refused");
+        assert_eq!(
+            fetch(&host, &format!("{own}nowhere?q=1"), "GET"),
+            "refused",
+            "only the channel's routes answer"
+        );
+        assert_eq!(
+            fetch(&host, "pmcompat://host/not-a-token/call?q=%7B%7D", "GET"),
+            "refused"
+        );
+        assert_eq!(
+            script(
+                &host,
+                "try{localStorage.setItem('k','v');return 'stored'}catch(e){return 'none'}"
+            ),
+            "none",
+            "pages keep no origin storage"
+        );
+        println!("linux_webkit: pmcompat answers only its own page's GETs");
+
+        host.present(Rect::new(0., 0., 480., 240.)).unwrap();
+        let (w, h, _) = decode(&take("resized capture", host.capture_png(1).unwrap()));
+        assert_eq!(
+            (w, h),
+            (480, 240),
+            "a capture after a resize has the new size"
+        );
+        let layer = until("resized frame", || {
+            host.layers().into_iter().find(|l| l.size == [480., 240.])
+        });
+        assert_eq!(layer.origin, [0., 0.]);
+        // A backing-scale change marks geometry dirty; the app presents again.
+        host.set_backing_scale(2.);
+        host.present(Rect::new(0., 0., 480., 240.)).unwrap();
+        let (w, h, _) = decode(&take("scaled capture", host.capture_png(1).unwrap()));
+        assert_eq!((w, h), (960, 480), "captures follow the backing scale");
+        let (w, h, _) = decode(&take(
+            "scaled rect",
+            host.capture_rect_png(Rect::new(10., 10., 50., 20.))
+                .unwrap(),
+        ));
+        assert_eq!((w, h), (100, 40));
+        host.set_backing_scale(1.);
+        host.present(Rect::new(0., 0., 480., 240.)).unwrap();
+        println!("linux_webkit: captures and frames follow resizes and backing scale");
+
+        let mods = Modifiers::default();
+        let key = |down| PageInput::Key {
+            down,
+            key: "q".into(),
+            text: Some("q".into()),
+            modifiers: mods,
+        };
+        assert!(
+            !host.dispatch_input(&key(false)),
+            "a release the page never saw pressed stays with the app"
+        );
+        host.release_input();
+        assert!(!host.holds_keyboard());
+        println!("linux_webkit: key releases go only where their press went");
+
+        host.probe_end_web_process();
+        until("process end", || {
+            inbox
+                .events
+                .borrow()
+                .iter()
+                .any(|e| matches!(e, HostEvent::ProcessTerminated))
+                .then_some(())
+        });
+        for _ in 0..20 {
+            pump();
+        }
+        let ended = inbox
+            .events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, HostEvent::ProcessTerminated))
+            .count();
+        assert_eq!(ended, 1, "a web process end is reported once");
+        assert!(host.process_ended() && !host.is_ready());
+        assert!(
+            host.layers().is_empty(),
+            "an ended page shows no stale frame"
+        );
+        assert!(host.capture_png(1).is_err());
+        assert!(!host.dispatch_input(&PageInput::Down {
+            x: 10.,
+            y: 10.,
+            button: 1,
+            clicks: 1,
+            modifiers: mods,
+        }));
+        assert!(
+            !other.process_ended() && other.is_ready(),
+            "another page's process is untouched"
+        );
+        println!("linux_webkit: an ended web process is reported once and its page goes dark");
+    }
+
     pub fn store(bundle: &str) {
         let (host, _inbox) = page(
             Trust::Store {
@@ -297,6 +424,21 @@ mod imp {
             bundle,
         );
         assert!(host.trust().is_store());
+        assert_eq!(script(&host, "return String(self.origin)"), "null");
+        assert_eq!(
+            fetch(&host, "https://example.com/", "GET"),
+            "refused",
+            "a Store page without network permission reaches no network"
+        );
+        assert_eq!(
+            fetch(
+                &host,
+                &format!("{}call?q=%7B%7D", host.probe_channel_base()),
+                "GET"
+            ),
+            "status 200",
+            "a Store page reaches its own channel from its opaque origin"
+        );
         println!("linux_webkit: a Store page loads with an opaque origin");
     }
 }
@@ -307,7 +449,9 @@ fn main() {
     if let Some(path) = std::env::var_os("PM_COMPAT_PAGE_JS")
         && (std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some())
     {
-        imp::store(&std::fs::read_to_string(path).unwrap());
+        let bundle = std::fs::read_to_string(path).unwrap();
+        imp::hardening(&bundle);
+        imp::store(&bundle);
     }
     println!("linux_webkit: ok");
 }
