@@ -40,9 +40,9 @@ fn unpq(e: f32) -> f32 {
     let p = pow(max(e, 0.0), 32.0 / 2523.0);
     return 10000.0 * pow(max(p - 3424.0 / 4096.0, 0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p), 16384.0 / 2610.0);
 }
-fn eetf(n: f32, source: f32, target: f32) -> f32 {
+fn eetf(n: f32, source: f32, display_peak: f32) -> f32 {
     let pw = pq(source);
-    let m = pq(target) / pw;
+    let m = pq(display_peak) / pw;
     let e = clamp(pq(n) / pw, 0.0, 1.0);
     let k = 1.5 * m - 0.5;
     if m >= 1.0 || e < k {
