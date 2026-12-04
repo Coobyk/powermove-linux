@@ -136,11 +136,13 @@ def timeline_content_left(mcp):
 
 
 def timeline_purple(mcp):
-    """Whether purple is painted anywhere on the timeline's clips."""
+    """Whether purple is painted over the timeline's clips. A few purple-ish
+    anti-aliased text pixels occur in chrome; painted clips cover hundreds."""
     content = mcp.tool("capture_panel", {"panelId": "timeline"})
     width, rows = png_rows(base64.b64decode(content[1]["data"]))
-    return any(near(tuple(row[x * 4:x * 4 + 3]), PURPLE, 30)
-               for row in rows for x in range(width))
+    count = sum(1 for row in rows for x in range(width)
+                if near(tuple(row[x * 4:x * 4 + 3]), PURPLE, 30))
+    return count > 100
 
 
 def layer_numbers(mcp):
