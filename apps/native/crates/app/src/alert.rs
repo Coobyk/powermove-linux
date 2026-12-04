@@ -460,10 +460,10 @@ mod linux_impl {
 
     pub fn can_attach_background_sheet(_: &NSWindow) -> bool { true }
     pub fn note(message: &str, informative: &str) {
-        let text = format!("{}\n\n{}", message, informative);
-        if crate::platform::command_available("zenity") {
-            let _ = std::process::Command::new("zenity").args(["--info", "--title", message, "--text", &text]).spawn();
-        } else { eprintln!("{text}"); }
+        let window = NSWindow::new("notice");
+        let _ = Alert::new(message, informative, vec![Button::new("OK", ()).default()])
+            .notice()
+            .sheet(&window);
     }
     /// Linux alerts are asynchronous dialogs, never window-attached sheets.
     pub fn dismiss_notice(_: &NSWindow) -> bool {
