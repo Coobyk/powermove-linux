@@ -808,6 +808,11 @@ impl DiskFrames {
                             "retired_entries": entries, "retired_bytes": bytes,
                         }));
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // A helper retiring the same cache concurrently can
+                        // remove an entry underneath this scan. The entry is
+                        // already gone, which is the outcome this pass wanted.
+                    }
                     Err(error) => {
                         eprintln!("Rendered frames of earlier versions were not removed: {error}")
                     }
