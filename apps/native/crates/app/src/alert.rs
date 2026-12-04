@@ -357,6 +357,8 @@ pub use macos_impl::*;
 #[cfg(not(target_os = "macos"))]
 mod linux_impl {
     use crate::platform::NSWindow;
+    use crate::surfaces::sheet_layout::native::Sheet;
+    use std::collections::BTreeMap;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Key { None, Escape, CommandD }
@@ -388,31 +390,74 @@ mod linux_impl {
         #[cfg(test)] pub fn labels(&self) -> Vec<&str> { self.buttons.iter().map(|b| b.label.as_ref()).collect() }
     }
     impl<A: Clone + Send + 'static> Alert<A> {
-        pub fn sheet(&self, _: &NSWindow) -> async_channel::Receiver<Option<A>> { self.ask() }
-        pub fn background_sheet(self, _: &NSWindow, _: &gpui::App) -> async_channel::Receiver<Option<A>> { self.ask() }
-        /// Linux's transitional dialog bridge has no native accessory-view hook.
-        /// The caller's platform-specific customizer is compiled out at its call sites.
-        pub fn sheet_with(&self, _: &NSWindow, _: impl FnOnce(&SheetAlert)) -> async_channel::Receiver<Option<A>> { self.ask() }
-        fn ask(&self) -> async_channel::Receiver<Option<A>> {
+        pub fn sheet(&self, window: &NSWindow) -> async_channel::Receiver<Option<A>> { self.present(window) }
+        pub fn background_sheet(self, window: &NSWindow, _: &gpui::App) -> async_channel::Receiver<Option<A>> { self.present(window) }
+        /// Linux's GPUI alert has no native accessory-view hook. The caller's
+        /// platform-specific customizer is compiled out at its call sites.
+        pub fn sheet_with(&self, window: &NSWindow, _: impl FnOnce(&SheetAlert)) -> async_channel::Receiver<Option<A>> { self.present(window) }
+        fn present(&self, window: &NSWindow) -> async_channel::Receiver<Option<A>> {
+            let buttons = keyed(&self.buttons);
+            let tokens = pm_shell::tokens();
+            let mut sheet = Sheet::new(&self.message, &tokens, false, ());
+            sheet.line(&self.message, tokens.typography.body.into(), tokens.colors.text);
+            if !self.informative.is_empty() {
+                sheet.line(&self.informative, tokens.typography.body.into(), tokens.colors.secondary);
+            }
+            let mut actions = Vec::new();
+            let mut ids = Vec::new();
+            for (index, button) in buttons.iter().enumerate() {
+                let id = format!("alert-{index}");
+                sheet.button(&id, &button.label, true, button.default, button.key == Key::Escape);
+                if button.destructive {
+                    sheet.destructive(&id);
+                }
+                ids.push(id);
+                actions.push(button.action.clone());
+            }
+            // NSAlert's first button is rightmost. The GPUI footer draws its
+            // ordered buttons left-to-right at the trailing edge, so reverse
+            // the semantic order for the same visual order.
+            let order: Vec<&str> = ids.iter().rev().map(String::as_str).collect();
+            sheet.footer(&order, None);
+
+            let open = crate::sheets::OpenSheet::present((sheet, BTreeMap::new()), window, None);
+            let sheet_actions = open.actions.clone();
             let (tx, rx) = async_channel::bounded(1);
-            let message = self.message.clone();
-            let text = format!("{}\n\n{}", self.message, self.informative);
-            let yes = self.buttons.iter().find(|b| b.default).or_else(|| self.buttons.first()).cloned();
-            let no = self.buttons.iter().find(|b| b.key == Key::Escape).cloned();
             std::thread::spawn(move || {
-                let answer = if crate::platform::command_available("zenity") {
-                    let mut c = std::process::Command::new("zenity");
-                    c.arg("--question").arg("--title").arg(message).arg("--text").arg(text).arg("--width=480");
-                    if let Some(b) = &yes { c.arg("--ok-label").arg(b.label.as_ref()); }
-                    if let Some(b) = &no { c.arg("--cancel-label").arg(b.label.as_ref()); }
-                    c.output().ok().map(|o| o.status.success())
-                } else { None };
-                let answer = match answer { Some(true) => yes.map(|b| b.action), _ => None };
+                let answer = sheet_actions.recv_blocking().ok().and_then(|id| {
+                    (id != "cancel")
+                        .then(|| id.strip_prefix("alert-").and_then(|n| n.parse::<usize>().ok()))
+                        .flatten()
+                        .and_then(|index| actions.get(index).cloned())
+                });
+                open.close();
                 let _ = tx.try_send(answer);
             });
             rx
         }
     }
+    /// The buttons with their keys as every alert answers them (HIG): Return
+    /// presses the default (the first when none is marked), and Escape the
+    /// choice that changes nothing.
+    fn keyed<A: Clone>(buttons: &[Button<A>]) -> Vec<Button<A>> {
+        let mut out = buttons.to_vec();
+        if !out.iter().any(|b| b.default)
+            && let Some(first) = out.first_mut()
+        {
+            first.default = true;
+        }
+        if !out.iter().any(|b| b.key == Key::Escape) {
+            let lone = out.len() == 1;
+            if let Some(b) = out
+                .iter_mut()
+                .find(|b| b.key == Key::None && (lone || b.label == "Cancel"))
+            {
+                b.key = Key::Escape;
+            }
+        }
+        out
+    }
+
     pub fn can_attach_background_sheet(_: &NSWindow) -> bool { true }
     pub fn note(message: &str, informative: &str) {
         let text = format!("{}\n\n{}", message, informative);

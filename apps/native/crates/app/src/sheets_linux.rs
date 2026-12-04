@@ -46,6 +46,7 @@ thread_local! {
 struct Open {
     sheet: WindowHandle<SheetView>,
     owner: Option<AnyWindowHandle>,
+    tx: async_channel::Sender<String>,
     _keys: Option<Subscription>,
 }
 
@@ -92,7 +93,15 @@ pub fn install(cx: &mut App) {
         let live = cx.windows();
         let orphans: Vec<_> = WINDOWS.with(|w| {
             let mut windows = w.borrow_mut();
-            windows.retain(|_, open| live.contains(&open.sheet.into()));
+            windows.retain(|_, open| {
+                let keep = live.contains(&open.sheet.into());
+                if !keep {
+                    // Closing a sheet's own window dismisses it, exactly as
+                    // closing an AppKit sheet answers cancellation.
+                    let _ = open.tx.try_send("cancel".into());
+                }
+                keep
+            });
             windows
                 .iter()
                 .filter(|(_, open)| open.owner.is_some_and(|o| !live.contains(&o)))
@@ -405,7 +414,7 @@ fn open(key: u64, sheet: Sheet, first: Option<String>, tx: async_channel::Sender
                 })
             });
             WINDOWS.with(|w| {
-                w.borrow_mut().insert(key, Open { sheet: handle, owner: parent, _keys: keys });
+                w.borrow_mut().insert(key, Open { sheet: handle, owner: parent, tx: cancel.clone(), _keys: keys });
             });
             // A sheet is key the moment it is up: its first click presses.
             let _ = handle.update(cx, |_, window, _| window.activate());
