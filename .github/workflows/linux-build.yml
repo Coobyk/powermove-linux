@@ -40,7 +40,7 @@ jobs:
         run: |
           cargo check --locked \
             -p pm-design \
-            -p pm-migrate \
+            -p pm-native-migrate \
             -p pm-promedia \
             -p pm-ext-history \
             -p pm-remote-dom \
