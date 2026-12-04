@@ -226,3 +226,50 @@ macOS does when Vision fails.
 - `GPUI_X11_SCALE_FACTOR` overrides the X11 scale factor.
 - The FFmpeg build enables VAAPI when `libva-dev` is installed; `ffmpeg -hwaccels`
   lists it. The engine's decoder does not use VAAPI yet; decode is in software.
+
+## Desktop integration
+
+These are the Linux counterparts of what macOS gets from LaunchServices, the
+Keychain, NSSound and UNUserNotificationCenter.
+
+- **`powermove://` links** (Google sign-in returns as
+  `powermove://auth?state=…&token=…`). The packaged `powermove.desktop` runs
+  `powermove-native %U` and lists `x-scheme-handler/powermove` in `MimeType`.
+  Any other package (Flatpak, deb, AppImage integration) needs the same two
+  lines in its desktop entry. If no handler is registered, a release build or
+  AppImage registers itself at launch, before onboarding, so sign-in can
+  return. Debug builds do this only with `PM_NATIVE_REGISTER_SCHEME=1`. It writes a hidden
+  `~/.local/share/applications/com.trypowermove.Powermove-url-handler.desktop`
+  and runs `xdg-mime default`. The entry starts `$APPIMAGE`, the AppDir's
+  `AppRun`, or the executable, and passes `PM_NATIVE_PROFILE` when the app runs
+  on an override profile. The app never replaces a handler that belongs to an
+  installed package. Flatpak and Snap builds leave registration to their
+  manifest.
+- **Single instance per profile.** When a launch carries links (`powermove:` or
+  `file://` arguments), it first connects to
+  `$XDG_RUNTIME_DIR/powermove/<profile hash>.sock`. If that socket is
+  owner-only and a same-UID peer is listening, the launch hands over its links
+  and the desktop's activation token (`XDG_ACTIVATION_TOKEN` or
+  `DESKTOP_STARTUP_ID`), then exits. The running instance opens the links
+  through `entry::receive` and raises a window. A launch with no links still
+  starts a separate instance, as before. When nothing is listening, the launch
+  becomes the listener and opens its own links.
+- **Secrets.** The account session and provider keys use the Secret Service
+  through `oo7` (GNOME Keyring, KWallet, KeePassXC, or the secret portal when
+  sandboxed). Items are keyed by `application`, `profile`, `service` and
+  `account`. An item left by an earlier build in the profile's owner-only
+  `cloud/secrets/` file moves into the keyring on first read, and the file is
+  deleted. If no keyring answers, the file remains the store and the Error Log
+  notes it once. Set `PM_NATIVE_SECRET_STORE=file` to use only the file, for
+  example on headless hosts.
+- **Notifications** use the freedesktop notification service over D-Bus
+  (`notify-rust`) and play the bundled `little-victory-deep.wav`. Clicking a
+  notification (its default action) raises the thread's window with the Agent
+  open. A notice is shown only when no Powermove window has focus or the Agent
+  is hidden, which is macOS's frontmost rule.
+- **First run.** Linux has no native Metal stage yet. Onboarding opens Welcome
+  with its intro film, and the onboarding chime plays through the default
+  output device (pm-audio/cpal). The chime is silent when the desktop's
+  `enable-animations` setting is off, Linux's closest equivalent to macOS's
+  Reduce Motion. Help › Replay Intro (`--replay-onboarding 1`) opens the same
+  intro, with a Done button that closes it.

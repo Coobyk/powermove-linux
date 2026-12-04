@@ -2221,7 +2221,10 @@ impl Driver {
                         frame.animate || flow.plan.launch == Launch::Migrate,
                     )
                 };
+                // Linux has no native stage yet: Welcome plays the intro film
+                // and the chime itself (below).
                 let staged = staged
+                    && cfg!(target_os = "macos")
                     && crate::first_run_stage::open(
                         frame.clone(),
                         on_action.clone(),
@@ -2720,9 +2723,31 @@ static CHIME_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// The original scene's sound, once, with the animation. Reduce Motion is silent.
 /// Plays on a background thread so CoreAudio initialization never stalls the
 /// intro's animation frames on the main UI thread.
-fn play_chime() {
+pub(crate) fn play_chime() {
     #[cfg(not(target_os = "macos"))]
-    return;
+    {
+        use std::sync::atomic::Ordering;
+        static CHIME: std::sync::OnceLock<Option<std::sync::Arc<crate::sound_linux::Pcm>>> =
+            std::sync::OnceLock::new();
+        let id = CHIME_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = std::thread::Builder::new()
+            .name("onboarding-chime".into())
+            .spawn(move || {
+                if crate::sound_linux::animations_disabled() {
+                    return;
+                }
+                let Some(pcm) = CHIME
+                    .get_or_init(|| {
+                        crate::sound_linux::decode(include_bytes!("../assets/onboarding-chime.wav"))
+                            .map(std::sync::Arc::new)
+                    })
+                    .clone()
+                else {
+                    return;
+                };
+                crate::sound_linux::play(pcm, move || CHIME_GEN.load(Ordering::SeqCst) == id);
+            });
+    }
     #[cfg(target_os = "macos")]
     {
         use objc2::{AnyThread, MainThreadMarker};

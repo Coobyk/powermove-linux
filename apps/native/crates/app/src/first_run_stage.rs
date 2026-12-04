@@ -306,5 +306,43 @@ pub fn open<F>(
     Err(anyhow::anyhow!("first-run stage is only available on macOS"))
 }
 
+/// The intro again on Linux: Welcome's intro film and the chime in a window
+/// whose Done closes it. Nothing is set up again.
 #[cfg(not(target_os = "macos"))]
-pub fn replay(_cx: &mut gpui::App) {}
+pub fn replay(cx: &mut gpui::App) {
+    use pm_shell::welcome::{Button, Frame};
+    use std::{cell::RefCell, rc::Rc};
+    let handle = Rc::new(RefCell::new(None::<gpui::WindowHandle<pm_shell::welcome_view::WelcomeView>>));
+    let close = handle.clone();
+    let on_action: pm_shell::welcome_view::OnAction = Rc::new(move |id, cx| {
+        if id == "done"
+            && let Some(window) = *close.borrow()
+        {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+    let frame = Frame {
+        surface: "S107-replay".into(),
+        animate: true,
+        preview: Some("welcome".into()),
+        title: "Welcome to Powermove".into(),
+        centred: true,
+        buttons: vec![Button::new("done", "Done")],
+        default: Some("done".into()),
+        ..Frame::default()
+    };
+    match pm_shell::welcome_view::open_welcome_window(
+        pm_shell::tokens(),
+        frame,
+        on_action,
+        "Welcome to Powermove",
+        false,
+        cx,
+    ) {
+        Ok(window) => {
+            *handle.borrow_mut() = Some(window);
+            crate::first_run::play_chime();
+        }
+        Err(e) => eprintln!("Could not replay the intro: {e:#}"),
+    }
+}

@@ -161,7 +161,7 @@ class LinuxBundle(unittest.TestCase):
         subprocess.run([tool, "install", *args], check=True, capture_output=True, env=env)
         entry = (data / "applications" / f"{APP_ID}.desktop").read_text()
         launcher = str(self.appdir / "AppRun")
-        self.assertIn(f'Exec="{launcher}" %f\n', entry)
+        self.assertIn(f'Exec="{launcher}" %U\n', entry)
         self.assertIn(f"TryExec={launcher}\n", entry)
         self.assertTrue((data / "mime/packages" / f"{APP_ID}.xml").is_file())
         self.assertTrue((data / "icons/hicolor/128x128/apps" / f"{APP_ID}.png").is_file())

@@ -42,6 +42,51 @@ struct Entries {
 impl Global for Entries {}
 
 /// URLs from LaunchServices. Files queue until the library is attached.
+/// Linux: the links this launch came with, then each hand-off from a later
+/// launch (`single_instance_linux`), which also brings a window forward as
+/// macOS activates the app for a link.
+#[cfg(not(target_os = "macos"))]
+pub fn receive_from_desktop(
+    links: Vec<String>,
+    listener: Option<std::os::unix::net::UnixListener>,
+    cx: &mut App,
+) {
+    // Release builds and AppImages register a per-user handler at launch so
+    // sign-in links work during onboarding; installed desktop files win.
+    let shipped = std::env::var_os("APPIMAGE").is_some() || !cfg!(debug_assertions);
+    let dev = std::env::var_os("PM_NATIVE_REGISTER_SCHEME").is_some_and(|v| v == "1");
+    let _ = EntryQueue::register(shipped, dev, &mut Hook { cx });
+    if !links.is_empty() {
+        receive(links, cx);
+    }
+    let Some(listener) = listener else { return };
+    let (tx, rx) = async_channel::unbounded::<crate::single_instance_linux::Handoff>();
+    crate::single_instance_linux::serve(listener, move |handoff| {
+        let _ = tx.try_send(handoff);
+    });
+    cx.spawn(async move |cx| {
+        while let Ok(handoff) = rx.recv().await {
+            cx.update(|cx| {
+                receive(handoff.links, cx);
+                let window = cx
+                    .active_window()
+                    .or_else(|| cx.windows().into_iter().next());
+                if let Some(window) = window {
+                    let _ = window.update(cx, |_, window, _| {
+                        if !handoff
+                            .token
+                            .as_deref()
+                            .is_some_and(|t| window.activate_with_token(t))
+                        {
+                            window.activate();
+                        }
+                    });
+                }
+            });
+        }
+    })
+    .detach();
+}
 pub fn receive(urls: Vec<String>, cx: &mut App) {
     for raw in urls {
         #[cfg(debug_assertions)]
@@ -635,7 +680,10 @@ impl EntryHook for Hook<'_> {
     /// Only the shipped bundle claims `powermove://`, as v1.2.0's packaged app
     /// does. Development and beta bundles never touch LaunchServices defaults.
     fn register_associations(&mut self, _extension: &str, scheme: &str) -> pm_services::Result<()> {
+        #[cfg(target_os = "macos")]
         self.cx.register_url_scheme(scheme).detach();
+        #[cfg(not(target_os = "macos"))]
+        crate::single_instance_linux::register_scheme(scheme);
         Ok(())
     }
 }

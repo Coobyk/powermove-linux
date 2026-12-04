@@ -146,6 +146,11 @@ features = ["fault-injection"]
 gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default-features = false, features = ["frame-capture", "headless-support", "wayland", "x11"] }
 gpui_parley = { package = "gpui_ce_parley", path = "../../vendor/gpui-ce/crates/gpui_ce_parley", features = ["system-fonts"] }
 gpui_wgpu = { package = "gpui_ce_wgpu", path = "../../vendor/gpui-ce/crates/gpui_wgpu" }
+# The desktop keyring (Secret Service) for account sessions and provider keys,
+# and freedesktop notifications with click actions: both already in GPUI's tree.
+oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
+notify-rust = "4"
+futures-lite = "2"
 
 # Vision's face and upper-body requests off macOS.
 [target.'cfg(not(target_os = "macos"))'.dependencies]

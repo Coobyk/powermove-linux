@@ -64,7 +64,7 @@ case "$action" in
     # Exec and TryExec name this bundle by absolute path; the rest is the
     # shipped entry. A quoted Exec argument keeps a path with spaces whole.
     sed -e "s|^TryExec=.*|TryExec=$launcher|" \
-        -e "s|^Exec=.*|Exec=\"$launcher\" %f|" \
+        -e "s|^Exec=.*|Exec=\"$launcher\" %U|" \
         "$appdir/usr/share/applications/$id.desktop" > "$desktop.tmp"
     mv "$desktop.tmp" "$desktop"
     cp "$appdir/usr/share/mime/packages/$id.xml" "$mime"
