@@ -255,13 +255,15 @@ mod linux_impl {
                         if let Some(layer) = v.viewer_layer.clone() {
                             let generation = layer.generation();
                             if generation != v.viewer_layer_generation
-                                && let Some(presented) = layer.latest_frame()
+                                && let Some(presented) = layer.take_frame()
                             {
                                 v.viewer_layer_generation = presented.generation;
+                                let (width, height) = (presented.width, presented.height);
+                                // The slot's bytes move into the raster: no copy.
                                 v.host.borrow().set_viewer_raster(
-                                    presented.width,
-                                    presented.height,
-                                    (*presented.bgra8).clone(),
+                                    width,
+                                    height,
+                                    presented.into_bytes(),
                                 );
                                 if let Some(shell) = v.shell.as_ref().and_then(|s| s.upgrade()) {
                                     shell.update(cx, |_, cx| cx.notify());

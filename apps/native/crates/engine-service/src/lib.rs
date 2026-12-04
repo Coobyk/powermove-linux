@@ -72,7 +72,7 @@ pub use policy::{Crop, Moment, Output, Quality, Stamp};
 #[cfg(target_os = "macos")]
 pub use render::metal_device;
 #[cfg(not(target_os = "macos"))]
-pub use render::PresentedFrame;
+pub use render::{PresentStats, PresentedFrame};
 pub use render::{FrameSpec, NativeDevice, NativeLayer, Scene, native_device};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -8905,6 +8905,34 @@ mod worker_tests {
         v.retire();
     }
 
+    /// Frames the layer has accounted for, shown or not.
+    #[cfg(not(target_os = "macos"))]
+    fn linux_landed(s: &PresentStats) -> u64 {
+        s.published + s.undamaged + s.dropped_backpressure + s.failed
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn linux_wait_landed(layer: &NativeLayer, at_least: u64) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while linux_landed(&layer.stats()) < at_least || layer.stats().in_flight != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "linux presentation did not land: {:?}",
+                layer.stats()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn linux_non_black(frame: &PresentedFrame) -> usize {
+        frame
+            .bgra8
+            .chunks_exact(4)
+            .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+            .count()
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn linux_native_layer_publishes_non_black_generated_frame() {
@@ -8919,26 +8947,194 @@ mod worker_tests {
         wait_for(&v, "first presented frame on linux native layer", |s| {
             s.frame.as_ref().is_some_and(|f| f.gpu_ok)
         });
-        let _ = rx.recv_timeout(Duration::from_secs(5));
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("the layer wakes its consumer when a frame lands");
         let presented = layer
             .latest_frame()
             .expect("NativeLayer must publish a PresentedFrame on Linux");
         assert!(presented.generation >= 1);
-        assert!(presented.width > 0 && presented.height > 0);
+        assert_eq!((presented.width, presented.height), (160, 90));
         assert_eq!(
             presented.bgra8.len(),
             (presented.width as usize) * (presented.height as usize) * 4
         );
-        let non_black_pixels = presented
-            .bgra8
-            .chunks_exact(4)
-            .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
-            .count();
+        let non_black_pixels = linux_non_black(&presented);
         assert!(
             non_black_pixels > 0,
             "expected non-black generated frame on Linux NativeLayer, got all-black {}x{}",
             presented.width,
             presented.height
+        );
+        assert!(
+            presented.bgra8.chunks_exact(4).any(|px| px[3] == 255),
+            "the picture has opaque pixels"
+        );
+        linux_wait_landed(&layer, 1);
+        let stats = layer.stats();
+        assert!(stats.published >= 1, "{stats:?}");
+        assert_eq!(stats.failed, 0, "{stats:?}");
+        assert!(stats.copied_bytes >= 160 * 90 * 4, "{stats:?}");
+        // The consumer takes the bytes themselves, not a copy of them.
+        let at = presented.bgra8.as_ptr();
+        drop(presented);
+        let taken = layer.take_frame().unwrap();
+        assert!(layer.latest_frame().is_none());
+        assert_eq!(taken.into_bytes().as_ptr(), at);
+        v.retire();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_native_layer_follows_resizes() {
+        let gpu = pm_gpu::Gpu::new("linux-native-layer-resize").expect("Vulkan GPU should initialize");
+        let service = EngineService::start(gpu).expect("EngineService should start on Linux Vulkan");
+        let layer = NativeLayer::default();
+        let v = shapes_viewer(&service, Some(layer.clone()));
+        linux_wait_landed(&layer, 1);
+        // 322 wide: rows of 1288 bytes are padded to 1536 in the staging
+        // buffer and must come out tightly packed.
+        for (width, height) in [(322u32, 181u32), (96, 54), (640, 360), (322, 181)] {
+            v.configure(Output {
+                width,
+                height,
+                display: 1,
+                headroom: 1.,
+                crop: None,
+            })
+            .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let frame = loop {
+                if let Some(frame) = layer.latest_frame()
+                    && (frame.width, frame.height) == (width, height)
+                {
+                    break frame;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no {width}x{height} frame: {:?}",
+                    layer.stats()
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(frame.bgra8.len(), width as usize * height as usize * 4);
+            assert!(linux_non_black(&frame) > 0, "{width}x{height} is black");
+            // The picture fills the frame: a row misread through the padding
+            // would shear it, leaving the last rows short of content.
+            let last = &frame.bgra8[(height as usize - 1) * width as usize * 4..];
+            assert!(last.chunks_exact(4).all(|px| px[3] == 255), "last row opaque");
+        }
+        linux_wait_landed(&layer, 5);
+        let stats = layer.stats();
+        assert_eq!(stats.failed, 0, "{stats:?}");
+        assert_eq!(stats.in_flight, 0, "{stats:?}");
+        assert!(stats.buffers_allocated >= 3, "each size allocates: {stats:?}");
+        v.retire();
+    }
+
+    /// Scrubs a 1280x720 viewer through distinct frames and reports what the
+    /// presentation cost. `PM_PRESENT_PERF_FRAMES` sets the frame count.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_native_layer_playback_presentation_performance() {
+        let frames: u64 = std::env::var("PM_PRESENT_PERF_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(90);
+        let gpu = pm_gpu::Gpu::new("linux-native-layer-perf").expect("Vulkan GPU should initialize");
+        let adapter = gpu.info.clone();
+        let service = EngineService::start(gpu).expect("EngineService should start on Linux Vulkan");
+        let layer = NativeLayer::default();
+        let wakes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = wakes.clone();
+        layer.set_on_frame(Some(Arc::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })));
+        let v = shapes_viewer(&service, Some(layer.clone()));
+        let (width, height) = (1280u32, 720u32);
+        v.configure(Output {
+            width,
+            height,
+            display: 1,
+            headroom: 1.,
+            crop: None,
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while layer
+            .latest_frame()
+            .is_none_or(|f| (f.width, f.height) != (width, height))
+        {
+            assert!(std::time::Instant::now() < deadline, "{:?}", layer.stats());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        linux_wait_landed(&layer, 1);
+        let before = layer.stats();
+        let started = std::time::Instant::now();
+        let mut consumed = 0u64;
+        let mut consume_us = 0u128;
+        for i in 0..frames {
+            // Whole frames of the 30 fps composition, each unlike the last.
+            let target = Ticks::new(
+                (1 + (i % 60) as i64) * pm_protocol::common::TICKS_PER_SECOND / 30,
+            )
+            .unwrap();
+            v.scrub(target).unwrap();
+            wait_for(&v, "scrubbed frame", |s| {
+                s.frame.as_ref().is_some_and(|f| f.gpu_ok && f.time == target)
+            });
+            // The consumer side of the handoff, as the app's tick does it.
+            let t = std::time::Instant::now();
+            if let Some(frame) = layer.take_frame() {
+                let bytes = frame.into_bytes();
+                assert_eq!(bytes.len(), (width * height * 4) as usize);
+                consumed += 1;
+            }
+            consume_us += t.elapsed().as_micros();
+        }
+        linux_wait_landed(&layer, linux_landed(&before) + frames);
+        let elapsed = started.elapsed();
+        let after = layer.stats();
+        let published = after.published - before.published;
+        let landed = linux_landed(&after) - linux_landed(&before);
+        let copies = published.max(1);
+        let copy_avg = (after.total_copy_us - before.total_copy_us) / copies;
+        let latency_avg =
+            (after.total_latency_us - before.total_latency_us) / published.max(1);
+        println!(
+            "linux-present-perf adapter={:?} size={width}x{height} frames={frames} elapsed_ms={} fps={:.1} published={published} undamaged={} dropped={} superseded={} consumed={consumed} copy_us_avg={copy_avg} copy_us_max={} latency_us_avg={latency_avg} latency_us_max={} consume_us_avg={} buffers={} bytes_per_frame={}",
+            adapter.name,
+            elapsed.as_millis(),
+            frames as f64 / elapsed.as_secs_f64(),
+            after.undamaged - before.undamaged,
+            after.dropped_backpressure - before.dropped_backpressure,
+            after.superseded - before.superseded,
+            after.max_copy_us,
+            after.max_latency_us,
+            consume_us / u128::from(frames.max(1)),
+            after.buffers_allocated,
+            (after.copied_bytes - before.copied_bytes) / copies,
+        );
+        assert!(landed >= frames, "every frame is accounted for: {after:?}");
+        assert_eq!(after.failed, 0, "{after:?}");
+        assert_eq!(after.in_flight, 0, "{after:?}");
+        assert!(published > 0, "{after:?}");
+        assert!(wakes.load(std::sync::atomic::Ordering::Relaxed) >= published);
+        // One tightly packed copy per frame, nothing more.
+        assert_eq!(
+            (after.copied_bytes - before.copied_bytes) / copies,
+            u64::from(width * height * 4)
+        );
+        // The ring is bounded: steady playback reuses its buffers.
+        assert!(
+            after.buffers_allocated <= before.buffers_allocated + NativeLayer::MAX_IN_FLIGHT,
+            "{after:?}"
+        );
+        // The CPU side of a 720p frame is one 3.7 MB copy and hash; even a
+        // loaded software-rendering CI host does that well inside a frame.
+        assert!(copy_avg < 8_000, "copy took {copy_avg}us on average");
+        assert!(
+            consume_us / u128::from(frames.max(1)) < 1_000,
+            "taking a frame must not copy it"
         );
         v.retire();
     }
