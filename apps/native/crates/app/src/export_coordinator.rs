@@ -816,6 +816,8 @@ impl Controller {
                             if began.elapsed() > std::time::Duration::from_secs(30) {
                                 v.message = line;
                                 crate::platform::request_attention();
+                                #[cfg(not(target_os = "macos"))]
+                                crate::entry::request_attention(cx);
                             } else if !finished.notes.is_empty() {
                                 v.message = line;
                             } else {

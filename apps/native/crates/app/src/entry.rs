@@ -480,6 +480,44 @@ pub fn editor(window: u64, cx: &App) -> Option<Entity<Controller>> {
         .and_then(|(e, _)| e.upgrade())
 }
 
+/// Linux: an editor window comes forward, only while Powermove is active (a
+/// background app is never brought in front of the one in use). macOS does
+/// this through `gpui_macos::child_window::raise_if_active`.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn raise_if_active(window: u64, cx: &mut App) {
+    let handle = cx.try_global::<Entries>().and_then(|e| {
+        e.editors
+            .iter()
+            .find(|(_, w)| w.window_id().as_u64() == window)
+            .map(|(_, w)| *w)
+    });
+    let Some(handle) = handle.filter(|_| cx.active_window().is_some()) else {
+        return;
+    };
+    // Deferred: the caller may be inside this window's own update.
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, window, _| window.activate());
+    });
+}
+
+/// Linux: the editor windows ask for attention (the taskbar's urgency hint)
+/// when Powermove isn't the active app, as the Dock icon bounces on a Mac.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn request_attention(cx: &mut App) {
+    if cx.active_window().is_some() {
+        return;
+    }
+    let windows: Vec<_> = cx
+        .try_global::<Entries>()
+        .map(|e| e.editors.iter().map(|(_, w)| *w).collect())
+        .unwrap_or_default();
+    cx.defer(move |cx| {
+        for window in windows {
+            let _ = window.update(cx, |_, window, _| window.request_attention());
+        }
+    });
+}
+
 /// Every editor window's controller that is still open.
 pub fn editors(cx: &App) -> Vec<Entity<Controller>> {
     cx.try_global::<Entries>()
@@ -555,12 +593,17 @@ impl EntryHook for Hook<'_> {
             .filter_map(|(editor, window)| Some((editor.upgrade()?, *window)))
             .collect();
         // Already open: that window comes forward (only if the app is active).
-        if let Some((editor, _)) = live
+        if let Some((editor, _window)) = live
             .iter()
             .find(|(e, _)| e.read(cx).session.as_ref().is_some_and(|s| s.project == id))
         {
             #[cfg(target_os = "macos")]
             gpui_macos::child_window::raise_if_active(&editor.read(cx).host.borrow().window);
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = editor;
+                raise_if_active(_window.window_id().as_u64(), cx);
+            }
             return Ok(());
         }
         let active = cx.active_window();

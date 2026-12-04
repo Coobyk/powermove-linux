@@ -1524,8 +1524,9 @@ fn words_a_manifest_lists_each_invalid_field() {
         assert!(issues.contains(&format!("\"{field}\"")), "{issues}");
     }
 }
-#[cfg(target_os = "macos")]
 
+// Draws through the AppKit capture harness.
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
 fn capture_words_extension_library() {

@@ -7010,6 +7010,7 @@ dependencies = [
  "gpui_ce_apple",
  "gpui_ce_macos",
  "gpui_ce_parley",
+ "gpui_ce_wgpu",
  "image",
  "libc",
  "metal",

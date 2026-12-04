@@ -270,6 +270,8 @@ fn group_lock_and_stack_order_run_on_the_selection(cx: &mut TestAppContext) {
     undo(&mut s, cx);
     assert!(!layer(&s, "l2").locked);
 }
+// Its project comes from the gizmo tests, which drive AppKit text input.
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn arrow_keys_nudge_position_and_undo_restores(cx: &mut TestAppContext) {
     let mut s = stage_project(cx, crate::gizmo_tests::project());
@@ -888,6 +890,8 @@ fn nudging_with_no_args_is_refused_instead_of_guessing(cx: &mut TestAppContext) 
     let done = s.surface.clone();
     settle(cx, move |cx| done.read_with(cx, |t, _| t.idle()));
 }
+// Its project comes from the gizmo tests, which drive AppKit text input.
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn copied_keys_paste_at_the_playhead_and_undo_removes_them(cx: &mut TestAppContext) {
     let mut s = stage_project(cx, crate::gizmo_tests::project());

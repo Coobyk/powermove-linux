@@ -662,11 +662,16 @@ fn agent_apps_get_powermove_added_and_removed_in_their_own_settings_only() {
     let profile = tempfile::tempdir().unwrap();
     let applications = home.path().join("Applications");
     std::fs::create_dir_all(home.path().join(".cursor")).unwrap();
-    std::fs::create_dir_all(home.path().join("Library/Application Support/Claude")).unwrap();
+    // Claude keeps its settings under Application Support, or XDG's
+    // configuration folder on Linux.
+    let claude = home.path().join(if cfg!(target_os = "linux") {
+        ".config/Claude"
+    } else {
+        "Library/Application Support/Claude"
+    });
+    std::fs::create_dir_all(&claude).unwrap();
     // A hand-made server in Claude's settings must survive.
-    let claude = home
-        .path()
-        .join("Library/Application Support/Claude/claude_desktop_config.json");
+    let claude = claude.join("claude_desktop_config.json");
     std::fs::write(
         &claude,
         r#"{"mcpServers":{"mine":{"command":"/usr/bin/true"}}}"#,
