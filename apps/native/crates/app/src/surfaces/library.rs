@@ -70,6 +70,7 @@ pub mod appkit {
             sheet.note(error, error, tokens.colors.danger);
         }
         sheet.swatch("background", "Background", Arc::new(NSControl::default()));
+        sheet.set_enabled("background", !form.submitting);
         sheet
             .values
             .lock()
