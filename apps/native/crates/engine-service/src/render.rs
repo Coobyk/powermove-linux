@@ -659,6 +659,22 @@ struct LinuxLayerState {
     stats: std::sync::Mutex<PresentStats>,
 }
 
+// SAFETY: every field is `Send + Sync` on its own (mutexes, an atomic, and
+// wgpu's native handles, which are thread-safe reference-counted ids). The
+// explicit impls keep holders of a `NativeLayer` from proving that through
+// wgpu-core's whole type graph, which overflows the default recursion limit.
+#[cfg(not(target_os = "macos"))]
+unsafe impl Send for LinuxLayerState {}
+#[cfg(not(target_os = "macos"))]
+unsafe impl Sync for LinuxLayerState {}
+
+#[cfg(not(target_os = "macos"))]
+const _: () = {
+    const fn thread_safe<T: Send + Sync>() {}
+    thread_safe::<std::sync::Mutex<Vec<(wgpu::Device, u64, wgpu::Buffer)>>>();
+    thread_safe::<std::sync::Mutex<Option<LinuxShown>>>();
+};
+
 #[cfg(not(target_os = "macos"))]
 impl std::fmt::Debug for LinuxLayerState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
