@@ -269,16 +269,6 @@ fn fallback_tools(given: &SoftwareTools) -> Vec<SoftwareTools> {
     out
 }
 
-/// Whether `tools`' mov muxer takes `-movie_timescale`, which every QuickTime
-/// delivery passes; FFmpeg 4 does not.
-fn writes_movie_timescale(tools: &SoftwareTools) -> bool {
-    Command::new(&tools.ffmpeg)
-        .args(["-hide_banner", "-nostdin", "-h", "muxer=mov"])
-        .stdin(Stdio::null())
-        .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("movie_timescale"))
-}
-
 /// Picks the FFmpeg pair and encoder for `codec`, or says before any work
 /// starts what is missing. H.264 and HEVC prefer a hardware encoder that
 /// encodes here (NVENC, then VAAPI) over libx264/libx265, which the LGPL
@@ -310,12 +300,6 @@ fn choose_encoder(
         };
         let has = |name: &str| listed.iter().any(|l| l == name);
         let at = t.ffmpeg.display().to_string();
-        if t.ffmpeg != tools.ffmpeg && !writes_movie_timescale(&t) {
-            why.push(format!(
-                "{at}: too old to use (its mov muxer has no -movie_timescale; FFmpeg 5 or later is needed)"
-            ));
-            continue;
-        }
         if let Some((nvenc, vaapi)) = hardware {
             let mut candidates = vec![];
             if !has(nvenc) {
