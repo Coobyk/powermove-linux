@@ -120,6 +120,24 @@ pub struct ImportedFrame {
 }
 
 impl ImportedFrame {
+    /// A frame whose plane textures are already populated, rather than one
+    /// lazily uploaded by the portable decoder import path.
+    pub fn from_textures(
+        textures: Vec<wgpu::Texture>,
+        format: Arc<PixelFormat>,
+        aliased: bool,
+        desc: Option<DecodedFrameDesc>,
+    ) -> Self {
+        Self {
+            textures,
+            format,
+            aliased,
+            desc,
+            #[cfg(not(target_os = "macos"))]
+            _upload_token: None,
+        }
+    }
+
     /// Raw YUV planes that can be normalized when sampled by the source
     /// pass. Other layouts still need the dedicated normalization pass.
     pub fn progressive_yuv_codes(&self, range: pm_protocol::color::Range) -> Option<[f32; 5]> {

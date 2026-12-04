@@ -1174,12 +1174,12 @@ fn packed_still_fusion_matches_separate_normalization_byte_for_byte() {
             label: "synthetic packed source".into(),
             rgba_premultiplied: false,
         });
-        let imported = pm_gpu::decode_in::ImportedFrame {
-            textures: vec![raw.texture.clone()],
-            format: pixel_format.clone(),
-            aliased: false,
-            desc: None,
-        };
+        let imported = pm_gpu::decode_in::ImportedFrame::from_textures(
+            vec![raw.texture.clone()],
+            pixel_format.clone(),
+            false,
+            None,
+        );
         for working in [WorkingEncoding::Standard, WorkingEncoding::LinearLight] {
             for precision in [Precision::Unorm8, Precision::Float16, Precision::Float32] {
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -1670,9 +1670,10 @@ fn fused_progressive_yuv_matches_two_pass_conversion() {
                 t
             })
             .collect();
-        let input = ImportedFrame {
+        let input = ImportedFrame::from_textures(
             textures,
-            format: Arc::new(PixelFormat {
+            Arc::new(PixelFormat {
+
                 layout,
                 bits,
                 alignment,
@@ -1686,9 +1687,10 @@ fn fused_progressive_yuv_matches_two_pass_conversion() {
                 label: "parity input".into(),
                 rgba_premultiplied: false,
             }),
-            aliased: false,
-            desc: None,
-        };
+            false,
+            None,
+        );
+
         for range in [Range::Limited, Range::Full] {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             let normalized = importer
