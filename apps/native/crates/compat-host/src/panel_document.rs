@@ -31,6 +31,7 @@ impl PanelDocument {
 
     /// The realm's fallback root placement is replaced by the native slot
     /// before paint. Its hide/show notifications do not change the bitmap.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub(crate) fn changes_paint(&self, batch: &Batch) -> bool {
         self.session.as_ref() != Some(&batch.session)
             || batch.ops.iter().any(|op| match op {
@@ -159,6 +160,7 @@ impl PanelDocument {
     }
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn fallback_style(style: &str) -> bool {
     if style == "display:none" {
         return true;

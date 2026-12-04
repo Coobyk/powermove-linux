@@ -160,7 +160,7 @@ pub trait DomPanelHost {
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Clone, Debug)]
 pub(crate) struct Panel {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub spec: PanelSpec,
     pub slot: Option<PanelSlot>,
 }
@@ -200,7 +200,7 @@ impl Panels {
         self.items.insert(
             spec.id,
             Panel {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 spec,
                 slot: None,
             },

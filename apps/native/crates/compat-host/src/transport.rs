@@ -31,7 +31,7 @@ impl Channel {
             queue: VecDeque::new(),
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn base(&self) -> String {
         format!("pmcompat://host/{}/", self.token)
     }
