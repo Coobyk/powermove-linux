@@ -332,20 +332,72 @@ fn window_title(document: &str) -> String {
         document.into()
     }
 }
+/// The windows a launch reopens from `s` and the one in front, as on macOS:
+/// the bounded launch plan (every window unless `PM_NATIVE_RESTORE=one`),
+/// with the saved key window in front when it is reopened, else the first.
+fn restore_choice(s: &session::Session, tabs: bool, all: bool) -> (Vec<session::WindowState>, Option<u64>) {
+    let plan = s.launch_plan(tabs, all);
+    let front = s
+        .key
+        .filter(|k| plan.iter().any(|w| w.id == *k))
+        .or_else(|| plan.first().map(|w| w.id));
+    (plan, front)
+}
+/// Every window and tab comes back on relaunch with its project, as on
+/// macOS. `PM_NATIVE_RESTORE=one` brings back the front window alone.
+fn keeps_windows() -> bool {
+    std::env::var("PM_NATIVE_RESTORE").as_deref() != Ok("one")
+}
+/// Reopens the saved windows, with the one that was in front opened last
+/// so it lies over the others. With no session, one new window.
 fn restore_session(cx: &mut App) {
-    let path = view::session_path();
-    let restored = path.as_deref().and_then(|p| session::Session::load(p).ok());
-    if let Some(s) = restored {
-        if s.windows.is_empty() {
-            open_editor(cx)
-        } else {
-            for w in s.windows {
-                open_editor_window(cx, true, Some(w), None)
+    let path = view::session_path().filter(|p| p.exists());
+    let (plan, front) = path
+        .as_ref()
+        .and_then(|p| match session::Session::load(p) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("Window session could not be restored: {e}");
+                None
             }
-        }
-    } else {
-        open_editor(cx)
+        })
+        .map(|s| restore_choice(&s, crate::tabs_mode(), keeps_windows()))
+        .unwrap_or_default();
+    // The file holds what this launch reopens and nothing older (PM-392),
+    // queued before any window writes its own state.
+    if let Some(path) = &path
+        && !plan.is_empty()
+    {
+        session::write(
+            path,
+            session::Change::Replace(session::Session {
+                version: 1,
+                windows: plan.clone(),
+                key: front,
+                complete: true,
+            }),
+        );
     }
+    if plan.is_empty() {
+        open_editor_window(cx, true, None, None);
+        return;
+    }
+    if plan.len() > 1 {
+        native::set_front_restoring(front);
+        native::set_restore_arranging(true);
+    }
+    for state in session::front_first(plan, front) {
+        let id = state.id;
+        let leader = state.tab_group;
+        open_editor_window(cx, true, Some(state), None);
+        if let Some(leader) = leader {
+            native::join_restored_tab(leader, id);
+        }
+    }
+    if let Some(id) = front {
+        native::bring_session_window(id);
+    }
+    native::set_restore_arranging(false);
 }
 struct Settings {
     motion: crate::motion::Motion<u64>,
@@ -463,8 +515,78 @@ pub(crate) fn open_settings(cx: &mut App) {
 
 #[cfg(test)]
 mod window_state_tests {
-    use super::{bounds_of, frame_of, initial_bounds, window_title};
+    use super::{bounds_of, frame_of, initial_bounds, restore_choice, window_title};
+    use crate::session::{MAX_RESTORED, NO_PROJECT, Session, WindowState};
     use gpui::{px, WindowBounds};
+
+    fn w(id: u64, project: &str) -> WindowState {
+        WindowState {
+            id,
+            frame: [10., 10., 800., 600.],
+            project: project.into(),
+            workspace: "edit".into(),
+            tab_group: None,
+            tab_index: 0,
+            pages: vec![],
+            fullscreen: false,
+            name: None,
+        }
+    }
+
+    #[test]
+    fn a_relaunch_reopens_every_window_with_the_key_one_in_front() {
+        let s = Session {
+            version: 1,
+            windows: vec![w(1, "a"), w(2, "b"), w(3, "c")],
+            key: Some(2),
+            complete: true,
+        };
+        let (plan, front) = restore_choice(&s, false, true);
+        assert_eq!(plan.iter().map(|w| w.id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(front, Some(2));
+        let order: Vec<u64> = crate::session::front_first(plan, front)
+            .iter()
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(order.last(), Some(&2), "the front window opens last, over the others");
+    }
+
+    #[test]
+    fn restore_one_brings_back_only_the_key_window() {
+        let s = Session {
+            version: 1,
+            windows: vec![w(1, "a"), w(2, "b"), w(3, "c")],
+            key: Some(3),
+            complete: true,
+        };
+        let (plan, front) = restore_choice(&s, false, false);
+        assert_eq!(plan.iter().map(|w| w.id).collect::<Vec<_>>(), [3]);
+        assert_eq!(front, Some(3));
+    }
+
+    #[test]
+    fn a_huge_session_is_bounded_and_drops_home_windows() {
+        let mut windows: Vec<WindowState> = (1..=40).map(|id| w(id, NO_PROJECT)).collect();
+        windows.extend((41..=80).map(|id| w(id, &format!("p{id}"))));
+        let s = Session { version: 1, windows, key: Some(5), complete: true };
+        let (plan, front) = restore_choice(&s, false, true);
+        assert!(plan.len() <= MAX_RESTORED);
+        assert!(plan.iter().all(|w| w.project != NO_PROJECT));
+        // The key window was a Home window that did not come back.
+        assert_eq!(front, plan.first().map(|w| w.id));
+    }
+
+    #[test]
+    fn an_earlier_builds_session_reopens_its_key_window_only() {
+        let s = Session {
+            version: 1,
+            windows: vec![w(1, "a"), w(2, "b")],
+            key: Some(1),
+            complete: false,
+        };
+        let (plan, _) = restore_choice(&s, false, true);
+        assert_eq!(plan.iter().map(|w| w.id).collect::<Vec<_>>(), [1]);
+    }
 
     const SCREEN: [f64; 4] = [0., 0., 1920., 1080.];
 
