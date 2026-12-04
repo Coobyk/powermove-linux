@@ -56,9 +56,10 @@ supported by this script.
 - Linux also needs a C/C++ toolchain (`clang`/`clang++` or `cc`/`c++`), `ar`, `ranlib`,
   `sha256sum`, `readelf`, and `ldd`. `nasm` is required on x86_64. If libva development
   files are installed, VAAPI is enabled automatically; the build does not fail when they
-  are absent. NVENC (`h264_nvenc`, `hevc_nvenc`) is always enabled on Linux from the
-  pinned MIT `nv-codec-headers`; FFmpeg loads the NVIDIA driver's `libcuda` and
-  `libnvidia-encode` at run time, so the build links nothing from NVIDIA and stays LGPL.
+  are absent. NVENC (`h264_nvenc`, `hevc_nvenc`) and the NVDEC decode hwaccels are always
+  enabled on Linux from the pinned MIT `nv-codec-headers`; FFmpeg loads the NVIDIA
+  driver's `libcuda`, `libnvidia-encode` and `libnvcuvid` at run time, so the build links
+  nothing from NVIDIA and stays LGPL.
 - Meson is not taken from the system: the pinned meson source in `sources.lock` runs from
   the work directory.
 

@@ -175,6 +175,88 @@ impl PlanarLayout {
 
 struct Opaque {
     pool: FramePool,
+    /// The hardware surface format to accept from the decoder, or
+    /// `AV_PIX_FMT_NONE` for software decoding.
+    hw_format: ff::AVPixelFormat,
+}
+
+/// Hardware decoding on Linux through FFmpeg's hwaccels (VAAPI, NVDEC).
+/// Off unless `PM_MEDIA_HWDEC` asks for it (`auto`, `vaapi` or `cuda`):
+/// software decoding is the reference every platform shares, and a GPU
+/// decode is copied back to system memory, so it pays only for heavy
+/// streams. A stream or machine the GPU cannot decode falls back to the
+/// software decoder in the same session (FFmpeg asks `get_format` again
+/// without the hardware format).
+#[cfg(target_os = "linux")]
+mod hw {
+    use super::ff;
+    use std::collections::HashMap;
+    use std::ptr;
+    use std::sync::{Mutex, OnceLock};
+
+    fn requested() -> &'static [ff::AVHWDeviceType] {
+        static ASKED: OnceLock<Vec<ff::AVHWDeviceType>> = OnceLock::new();
+        ASKED.get_or_init(|| {
+            match std::env::var("PM_MEDIA_HWDEC")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "auto" | "1" => vec![ff::AV_HWDEVICE_TYPE_CUDA, ff::AV_HWDEVICE_TYPE_VAAPI],
+                "cuda" | "nvdec" => vec![ff::AV_HWDEVICE_TYPE_CUDA],
+                "vaapi" => vec![ff::AV_HWDEVICE_TYPE_VAAPI],
+                _ => vec![],
+            }
+        })
+    }
+
+    /// One device per type for the process, or the fact that it cannot be
+    /// opened here. Stored as an address: the reference is never freed.
+    fn device(kind: ff::AVHWDeviceType) -> Option<*mut ff::AVBufferRef> {
+        static DEVICES: OnceLock<Mutex<HashMap<u32, usize>>> = OnceLock::new();
+        let mut devices = DEVICES.get_or_init(Default::default).lock().unwrap();
+        let at = *devices.entry(kind).or_insert_with(|| unsafe {
+            let mut dev: *mut ff::AVBufferRef = ptr::null_mut();
+            let r = ff::av_hwdevice_ctx_create(&mut dev, kind, ptr::null(), ptr::null_mut(), 0);
+            if r < 0 { 0 } else { dev as usize }
+        });
+        (at != 0).then_some(at as *mut ff::AVBufferRef)
+    }
+
+    /// Gives `ctx` a hardware device `codec` decodes on, and returns the
+    /// surface format its frames then arrive in and the device type's name.
+    pub unsafe fn attach(
+        ctx: *mut ff::AVCodecContext,
+        codec: *const ff::AVCodec,
+    ) -> (ff::AVPixelFormat, Option<String>) {
+        unsafe {
+            for &kind in requested() {
+                let mut i = 0;
+                loop {
+                    let config = ff::avcodec_get_hw_config(codec, i);
+                    if config.is_null() {
+                        break;
+                    }
+                    i += 1;
+                    if (*config).device_type != kind
+                        || (*config).methods as u32 & ff::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX
+                            == 0
+                    {
+                        continue;
+                    }
+                    let Some(dev) = device(kind) else { break };
+                    let held = ff::av_buffer_ref(dev);
+                    if held.is_null() {
+                        break;
+                    }
+                    (*ctx).hw_device_ctx = held;
+                    let name = super::cstr(ff::av_hwdevice_get_type_name(kind));
+                    return ((*config).pix_fmt, name);
+                }
+            }
+            (ff::AV_PIX_FMT_NONE, None)
+        }
+    }
 }
 
 unsafe extern "C" fn get_buffer2(
@@ -234,12 +316,34 @@ unsafe extern "C" fn release(opaque: *mut c_void, _data: *mut u8) {
     unsafe { drop(Box::from_raw(opaque as *mut SlotRef)) }
 }
 
-/// Picks the first software format the decoder offers.
+/// Picks the hardware surface format this decoder was given a device for,
+/// when the decoder offers it; otherwise the first software format.
 unsafe extern "C" fn get_format(
-    _ctx: *mut ff::AVCodecContext,
+    ctx: *mut ff::AVCodecContext,
     fmt: *const ff::AVPixelFormat,
 ) -> ff::AVPixelFormat {
     unsafe {
+        let mut wanted = (*((*ctx).opaque as *const Opaque)).hw_format;
+        // A stream with alpha (HEVC's alpha layer) decodes in software: the
+        // hardware decoders produce its base layer only.
+        let mut p = fmt;
+        while wanted != ff::AV_PIX_FMT_NONE && *p != ff::AV_PIX_FMT_NONE {
+            let d = ff::av_pix_fmt_desc_get(*p);
+            if !d.is_null()
+                && (*d).flags as u32 & ff::AV_PIX_FMT_FLAG_HWACCEL == 0
+                && (*d).flags as u32 & ff::AV_PIX_FMT_FLAG_ALPHA != 0
+            {
+                wanted = ff::AV_PIX_FMT_NONE;
+            }
+            p = p.add(1);
+        }
+        let mut p = fmt;
+        while wanted != ff::AV_PIX_FMT_NONE && *p != ff::AV_PIX_FMT_NONE {
+            if *p == wanted {
+                return wanted;
+            }
+            p = p.add(1);
+        }
         let mut p = fmt;
         while *p != ff::AV_PIX_FMT_NONE {
             let d = ff::av_pix_fmt_desc_get(*p);
@@ -291,6 +395,10 @@ pub struct FfDecoder {
     pub copies: usize,
     /// Frames FFmpeg flagged corrupt (dropped, never returned).
     pub corrupt: usize,
+    /// Frames a hardware decoder produced (copied back from the GPU).
+    pub hardware_frames: usize,
+    hw_format: ff::AVPixelFormat,
+    hw_device: Option<String>,
     /// Interlacing of the last decoded frame.
     pub last_fields: FieldFlags,
 }
@@ -363,7 +471,14 @@ impl FfDecoder {
             {
                 (*ctx).thread_type = ff::FF_THREAD_SLICE as i32;
             }
-            let op = Box::into_raw(Box::new(Opaque { pool: pool.clone() }));
+            #[cfg(target_os = "linux")]
+            let (hw_format, hw_device) = hw::attach(ctx, codec);
+            #[cfg(not(target_os = "linux"))]
+            let (hw_format, hw_device) = (ff::AV_PIX_FMT_NONE, None::<String>);
+            let op = Box::into_raw(Box::new(Opaque {
+                pool: pool.clone(),
+                hw_format,
+            }));
             (*ctx).opaque = op as *mut c_void;
             (*ctx).get_format = Some(get_format);
             (*ctx).get_buffer2 = Some(get_buffer2);
@@ -389,6 +504,9 @@ impl FfDecoder {
                 draining: false,
                 copies: 0,
                 corrupt: 0,
+                hardware_frames: 0,
+                hw_format,
+                hw_device,
                 last_fields: FieldFlags::default(),
             })
         }
@@ -396,6 +514,19 @@ impl FfDecoder {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The hardware device type this decoder was given (`cuda`, `vaapi`),
+    /// whether or not the stream then decoded on it: see
+    /// [`FfDecoder::hardware`].
+    pub fn hardware_device(&self) -> Option<&str> {
+        self.hw_device.as_deref()
+    }
+
+    /// Whether frames have come from the hardware decoder. A decoder given a
+    /// device that fell back to software for its stream says `false`.
+    pub fn hardware(&self) -> bool {
+        self.hardware_frames > 0
     }
 
     /// The decoder writes its output into pool frames itself.
@@ -462,6 +593,26 @@ impl FfDecoder {
                     continue;
                 }
                 check(r, "receive frame")?;
+                if self.hw_format != ff::AV_PIX_FMT_NONE && (*self.frame).format == self.hw_format {
+                    // A GPU surface: copy it to system memory once.
+                    let mut sw = ff::av_frame_alloc();
+                    if sw.is_null() {
+                        return Err(MediaError::OutOfMemory(0));
+                    }
+                    let mut r = ff::av_hwframe_transfer_data(sw, self.frame, 0);
+                    if r >= 0 {
+                        r = ff::av_frame_copy_props(sw, self.frame);
+                    }
+                    if r < 0 {
+                        ff::av_frame_free(&mut sw);
+                        ff::av_frame_unref(self.frame);
+                        check(r, "download hardware frame")?;
+                    }
+                    ff::av_frame_unref(self.frame);
+                    ff::av_frame_move_ref(self.frame, sw);
+                    ff::av_frame_free(&mut sw);
+                    self.hardware_frames += 1;
+                }
                 let flags = (*self.frame).flags as u32;
                 if flags & ff::AV_FRAME_FLAG_CORRUPT != 0 || (*self.frame).decode_error_flags != 0 {
                     if std::env::var_os("PM_MEDIA_TRACE").is_some() {

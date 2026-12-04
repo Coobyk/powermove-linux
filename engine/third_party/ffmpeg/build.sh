@@ -417,7 +417,7 @@ else
   # already builds position-independent code.
   CONFIGURE_FLAGS+=(
     --target-os=linux
-    --enable-ffnvcodec --enable-nvenc
+    --enable-ffnvcodec --enable-nvenc --enable-nvdec
     "$LINUX_EXE_RPATH"
     "$LINUX_SO_RPATH"
     # SVT-AV1's CMake build hands nasm absolute source paths, which become local
