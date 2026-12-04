@@ -20,6 +20,7 @@ mod agent_glow;
 mod agent_clients;
 mod alert;
 mod appearance;
+mod backdrop;
 mod builtins;
 mod tabs;
 #[cfg(test)]
@@ -75,9 +76,17 @@ mod preview;
 mod agent_commands;
 mod agent_speech;
 mod captions_generate;
+mod captions_seen;
+mod verified;
+mod intent;
+mod faces;
+#[cfg(not(target_os = "macos"))]
+mod text_reader_linux;
 mod insets;
+mod overlays;
 mod captions_panel;
 mod cut_review;
+mod see_changes;
 mod transcript_panel;
 #[cfg(test)]
 mod gizmo_tests;
@@ -534,6 +543,7 @@ fn main() -> Result<()> {
         anyhow::ensure!(checked.launch != pm_first_launch::Launch::Migrate, "Eval never migrates a profile");
         // Headless hosts transcribe with the profile's speech models, as the app does.
         transcription::install(&profile);
+        cloud::headless_account(profile.clone());
         pm_agents::skills::install(&profile);
         return mcp_services::headless(profile, exports, launch, None, true);
     }

@@ -48,3 +48,7 @@ sha2 = "0.10"
 pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+
+[[test]]
+name = "captions_export"
+harness = false

@@ -769,6 +769,40 @@ pub fn open_document(path: &Path) -> bool {
     command_exists("xdg-open") && spawn_detached("xdg-open", &[path.to_string_lossy().into_owned()])
 }
 
+/// Safely opens a local file or folder linked from agent prose. Regular
+/// documents and media open in their registered viewer, plain directories in
+/// the file manager; executables, scripts and bundles are only revealed,
+/// never run. Disk and process work: run off the main thread.
+pub fn open_local_link(raw: &str) -> Result<(), &'static str> {
+    if pm_compat_runner::store_install::lane_launch() {
+        eprintln!("Powermove (lane build) would open local link: {raw}");
+        if let Some(log) = std::env::var_os("PM_FAKE_URL_LOG") {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+            {
+                let _ = writeln!(file, "{raw}");
+            }
+        }
+        return Ok(());
+    }
+    const MOVED: &str = "That file couldn’t be found. It may have moved.";
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let candidate = super::resolve_local_link_path(raw, home.as_deref()).ok_or(MOVED)?;
+    let resolved = std::fs::canonicalize(&candidate).map_err(|_| MOVED)?;
+    let metadata = std::fs::symlink_metadata(&resolved).map_err(|_| MOVED)?;
+    if super::is_bundle_or_executable(&resolved, &metadata) {
+        reveal(&resolved);
+        return Ok(());
+    }
+    if !open_document(&resolved) {
+        reveal(&resolved);
+    }
+    Ok(())
+}
+
 fn file_uri(path: &Path) -> Option<String> {
     url::Url::from_file_path(path).ok().map(|u| u.into())
 }

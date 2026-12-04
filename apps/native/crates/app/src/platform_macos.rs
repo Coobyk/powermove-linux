@@ -4,6 +4,8 @@ use objc2_app_kit::*;
 use objc2_foundation::{NSData, NSString};
 use std::path::PathBuf;
 
+use super::{is_bundle_or_executable, resolve_local_link_path};
+
 // `UTType` is looked up by name for open panels; load its framework.
 #[link(name = "UniformTypeIdentifiers", kind = "framework")]
 unsafe extern "C" {}
@@ -258,8 +260,11 @@ pub fn open_url(url: &str) -> bool {
         }
         return true;
     }
+    let normalized = url::Url::parse(url)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| url.to_owned());
     objc2::rc::autoreleasepool(|_| {
-        objc2_foundation::NSURL::URLWithString(&NSString::from_str(url))
+        objc2_foundation::NSURL::URLWithString(&NSString::from_str(&normalized))
             .is_some_and(|url| objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url))
     })
 }
@@ -910,6 +915,50 @@ pub fn reveal(path: &std::path::Path) {
         }
     })
 }
+
+/// Safely opens a local file or folder linked from agent prose.
+/// Safe regular documents/media open in their registered viewer (never as an app),
+/// plain directories open in Finder, and executables/bundles/unknown types are
+/// revealed in Finder without executing. Disk/LaunchServices work: run off main thread.
+pub fn open_local_link(raw: &str) -> Result<(), &'static str> {
+    if pm_compat_runner::store_install::lane_launch() {
+        eprintln!("Powermove (lane build) would open local link: {raw}");
+        if let Some(log) = std::env::var_os("PM_FAKE_URL_LOG") {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+            {
+                let _ = writeln!(file, "{raw}");
+            }
+        }
+        return Ok(());
+    }
+    const MOVED: &str = "That file couldn’t be found. It may have moved.";
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let candidate = resolve_local_link_path(raw, home.as_deref()).ok_or(MOVED)?;
+    let resolved = std::fs::canonicalize(&candidate).map_err(|_| MOVED)?;
+    let metadata = std::fs::symlink_metadata(&resolved).map_err(|_| MOVED)?;
+    if is_bundle_or_executable(&resolved, &metadata) {
+        reveal(&resolved);
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        objc2::rc::autoreleasepool(|_| {
+            if let Some(url) = objc2_foundation::NSURL::from_file_path(&resolved) {
+                if !objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url) {
+                    reveal(&resolved);
+                }
+            }
+        });
+        return Ok(());
+    }
+    if !open_document(&resolved) {
+        reveal(&resolved);
+    }
+    Ok(())
+}
 pub fn history_labels(undo: Option<&str>, redo: Option<&str>) {
     pm_shell::history_titles(undo, redo);
 }
@@ -1431,6 +1480,49 @@ mod open_url_tests {
         assert!(super::opens_urls(false, false));
         // This test binary is a development build: nothing opens.
         assert!(super::open_url("https://example.com/never-opened"));
+    }
+
+    #[test]
+    fn local_link_resolution_handles_file_urls_tilde_and_line_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Do anything.txt");
+        std::fs::write(&file, "hello").unwrap();
+
+        let with_line = format!("{}:42:7", file.display());
+        assert_eq!(
+            super::resolve_local_link_path(&with_line, Some(dir.path())),
+            Some(file.clone())
+        );
+
+        let with_hash = format!("{}#L10-L20", file.display());
+        assert_eq!(
+            super::resolve_local_link_path(&with_hash, Some(dir.path())),
+            Some(file.clone())
+        );
+
+        let file_url = url::Url::from_file_path(&file).unwrap().to_string();
+        assert_eq!(
+            super::resolve_local_link_path(&format!("{file_url}#L5"), Some(dir.path())),
+            Some(file.clone())
+        );
+
+        assert_eq!(
+            super::resolve_local_link_path("~/Do anything.txt", Some(dir.path())),
+            Some(file.clone())
+        );
+
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        assert!(!super::is_bundle_or_executable(&file, &meta));
+
+        let script = dir.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let script_meta = std::fs::symlink_metadata(&script).unwrap();
+        assert!(super::is_bundle_or_executable(&script, &script_meta));
+
+        let app_dir = dir.path().join("Fake.app");
+        std::fs::create_dir(&app_dir).unwrap();
+        let app_meta = std::fs::symlink_metadata(&app_dir).unwrap();
+        assert!(super::is_bundle_or_executable(&app_dir, &app_meta));
     }
 }
 

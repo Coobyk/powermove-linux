@@ -21,6 +21,10 @@ const MIB: usize = 1024 * 1024;
 const GRACE: usize = 8 * MIB;
 /// The most of an oversized returned value kept for the host to page.
 pub const OVERFLOW_MAX: usize = 8 * MIB;
+/// What a script returns with its logs by default: about 16k tokens, what
+/// agent harnesses take in one tool result (w255: at 16 KB agents spent
+/// scripts paging around it). A bigger value is kept whole for paging.
+pub const OUTPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ScriptLimits {
@@ -38,7 +42,7 @@ impl Default for ScriptLimits {
         Self {
             wall: Duration::from_secs(120),
             heap_bytes: 128 * MIB,
-            output_bytes: 16 * 1024,
+            output_bytes: OUTPUT_BYTES,
             max_calls: 2000,
             max_source_bytes: 64 * 1024,
             external_bytes: 64 * MIB,
@@ -333,6 +337,8 @@ pub fn call_op_and_label(tool: &str, args: &Value) -> (String, String) {
             let sub = args["op"].as_str().unwrap_or("state");
             (format!("script.state.{sub}"), format!("Session state ({sub})"))
         }
+        "script.card" => ("script.card".into(), "Draw a join card".into()),
+        "script.progress" => ("script.progress".into(), "Report progress".into()),
         "script.result" => {
             let sub = args["op"].as_str().unwrap_or("last");
             (format!("script.result.{sub}"), format!("Last result ({sub})"))
