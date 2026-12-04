@@ -452,20 +452,6 @@ fn alpha_export_requires_prores_even_for_the_double() {
     assert_eq!(code, 2, "{result}");
 }
 #[test]
-#[cfg(not(target_os = "macos"))]
-fn native_render_and_export_fail_explicitly_on_linux() {
-    let f = Fixture::new();
-    assert_eq!(f.run("render-frames", &[]).0, 3);
-    assert_eq!(
-        f.run(
-            "export",
-            &["--output", f.path("native.mp4").to_str().unwrap()]
-        )
-        .0,
-        3
-    );
-}
-#[test]
 fn stdio_arguments_work_through_the_actual_binary() {
     let f = Fixture::new();
     let output = f.path("stdin.pmv");
@@ -609,8 +595,7 @@ fn anonymous_and_named_composition_identities_reach_the_engine_unchanged() {
     assert_eq!(p.composition_id().unwrap(), "authored-comp-id");
 }
 #[test]
-#[cfg(target_os = "macos")]
-fn macos_metal_frame_capture_uses_the_real_service() {
+fn native_frame_capture_uses_the_real_service() {
     let f = Fixture::new();
     let (code, result) = f.run("render-frames", &["--args", r#"{"times":[0],"width":160}"#]);
     assert_eq!(code, 0, "{result}");
@@ -618,8 +603,7 @@ fn macos_metal_frame_capture_uses_the_real_service() {
     assert!(body(&result).get("testDouble").is_none());
 }
 #[test]
-#[cfg(target_os = "macos")]
-fn macos_text_capture_pumps_the_native_font_broker() {
+fn native_text_capture_pumps_the_native_font_broker() {
     let f = Fixture::new();
     let text = f.path("text.pmv");
     Project::open(&f.source,true).unwrap().apply(&json!({"commands":[{"type":"add_layer","id":"synthetic-text","layerType":"text","name":"Synthetic text"}]}),&text).unwrap();
@@ -636,8 +620,7 @@ fn macos_text_capture_pumps_the_native_font_broker() {
     );
 }
 #[test]
-#[cfg(target_os = "macos")]
-fn macos_video_export_finishes_the_same_binary_child() {
+fn native_video_export_finishes_the_same_binary_child() {
     let f = Fixture::new();
     let mut doc = synthetic();
     doc["dur"] = json!(0.1);
