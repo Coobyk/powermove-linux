@@ -4,6 +4,8 @@ use gpui::{prelude::*, *};
 use pm_design::{Scheme, Tokens};
 use std::{path::PathBuf, process::Command as ProcessCommand, rc::Rc};
 
+pub(crate) mod accessibility;
+
 pub fn run() -> anyhow::Result<()> {
     launch(false, None, None, None, None)
 }
@@ -216,6 +218,31 @@ fn open_editor_window(
             editor.update(cx, |v, cx| {
                 cx.observe_window_appearance(window, |v, w, cx| v.follow_appearance(w, cx))
                     .detach();
+                // The desktop sends no notification this host can observe for
+                // contrast and motion settings, so they are re-read in the
+                // background; a change restyles the window (macOS: the
+                // workspace's display-options notification).
+                let window_handle = window.window_handle();
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(3))
+                            .await;
+                        let changed = cx
+                            .background_executor()
+                            .spawn(async { accessibility::refresh() })
+                            .await;
+                        if this.upgrade().is_none() {
+                            break;
+                        }
+                        if changed {
+                            let _ = window_handle.update(cx, |_, window, cx| {
+                                let _ = this.update(cx, |v, cx| v.follow_appearance(window, cx));
+                            });
+                        }
+                    }
+                })
+                .detach();
                 cx.observe_window_bounds(window, |v, w, cx| {
                     if let Some(h) = &v.host {
                         sync_window_state(&h.borrow(), w);

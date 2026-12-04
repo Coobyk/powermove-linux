@@ -1162,7 +1162,7 @@ pub fn native_color(rgb: u32) -> u32 {
     rgb
 }
 pub fn settings() -> Accessibility {
-    Accessibility::default()
+    crate::linux::accessibility::settings()
 }
 pub fn zoom_limit(dimensions: [f64; 2], backing: f64) -> f64 {
     8192. / dimensions[0].max(dimensions[1]).max(1.) / backing.max(1.)
