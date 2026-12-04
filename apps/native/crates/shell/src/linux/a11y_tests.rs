@@ -191,3 +191,129 @@ fn input_methods_compose_in_place(cx: &mut TestAppContext) {
         })
     });
 }
+
+fn runs_of<'a>(tree: &'a TreeUpdate, parent: &Node) -> Vec<(NodeId, &'a Node)> {
+    parent
+        .children()
+        .iter()
+        .filter_map(|id| tree.nodes.iter().find(|(n, _)| n == id).map(|(n, node)| (*n, node)))
+        .filter(|(_, node)| node.role() == Role::TextRun)
+        .collect()
+}
+
+#[gpui::test]
+fn text_fields_publish_runs_caret_and_take_selection(cx: &mut TestAppContext) {
+    use gpui::accesskit::{TextPosition, TextSelection};
+    let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+    let window = cx.add_window(|window, cx| {
+        let t = tokens.clone();
+        let name = cx.new(|cx| TextField::new(TextKind::Primary, "Project name", "Café trip", t.clone(), window, cx));
+        let password = cx.new(|cx| {
+            let mut f = TextField::new(TextKind::Primary, "Password", "hunter2", t.clone(), window, cx);
+            f.set_secure(true);
+            f
+        });
+        let off = json!(false);
+        let switch = cx.new(|cx| NativeControl::new(spec(Kind::Switch, "Snap", "", &off, vec![]), &t, window, cx));
+        let half = json!(0.5);
+        let slider = cx.new(|cx| NativeControl::new(spec(Kind::Slider, "Volume", "", &half, vec![]), &t, window, cx));
+        let first = json!(0);
+        let segments = cx.new(|cx| {
+            NativeControl::new(spec(Kind::Segmented, "Scale", "", &first, vec![json!({"label": "Fit"})]), &t, window, cx)
+        });
+        Form { name, password, switch, slider, segments }
+    });
+    let any: AnyWindowHandle = window.into();
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(any, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.a11y_tree().cloned().expect("a tree")
+        })
+        .unwrap()
+    };
+    cx.update_window(any, |_, window, _| window.simulate_a11y_activation()).unwrap();
+    let tree = draw(cx);
+    let (name_id, name) = node(&tree, "Project name");
+    let runs = runs_of(&tree, name);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].1.value(), Some("Café trip"));
+    assert_eq!(runs[0].1.character_lengths(), [1, 1, 1, 2, 1, 1, 1, 1, 1]);
+    assert_eq!(runs[0].1.word_starts(), [0, 5]);
+    let caret = |tree: &TreeUpdate| node(tree, "Project name").1.text_selection().copied().expect("a selection");
+    assert_eq!(caret(&tree).focus.character_index, 9, "the caret rests at the end");
+    let (_, password) = node(&tree, "Password");
+    assert_eq!(runs_of(&tree, password)[0].1.value(), Some("•••••••"), "a secure field's runs are masked");
+
+    // The screen reader moves the caret, then selects everything and types.
+    let run = runs[0].0;
+    let at = |i| TextPosition { node: run, character_index: i };
+    cx.update_window(any, |_, window, cx| {
+        let selection = TextSelection { anchor: at(4), focus: at(4) };
+        window.perform_a11y_action(name_id, Action::SetTextSelection, Some(ActionData::SetTextSelection(selection)), cx)
+    })
+    .unwrap();
+    let tree = draw(cx);
+    assert_eq!(caret(&tree).focus.character_index, 4);
+    cx.update_window(any, |_, window, cx| {
+        window.perform_a11y_action(name_id, Action::ReplaceSelectedText, Some(ActionData::Value(" day".into())), cx)
+    })
+    .unwrap();
+    let tree = draw(cx);
+    assert_eq!(node(&tree, "Project name").1.value(), Some("Café day trip"));
+    assert_eq!(caret(&tree).focus.character_index, 8);
+    let run = runs_of(&tree, node(&tree, "Project name").1)[0].0;
+    let at = |i| TextPosition { node: run, character_index: i };
+    cx.update_window(any, |_, window, cx| {
+        let selection = TextSelection { anchor: at(0), focus: at(13) };
+        window.perform_a11y_action(name_id, Action::SetTextSelection, Some(ActionData::SetTextSelection(selection)), cx)
+    })
+    .unwrap();
+    let tree = draw(cx);
+    let selection = caret(&tree);
+    assert_eq!((selection.anchor.character_index, selection.focus.character_index), (0, 13));
+}
+
+#[test]
+fn multiline_text_splits_into_line_runs() {
+    let runs = crate::text::text_runs_for_tests("one\ntwo\n");
+    assert_eq!(runs, ["one\n", "two\n", ""]);
+    assert_eq!(crate::text::text_runs_for_tests(""), [""]);
+}
+
+#[gpui::test]
+fn announcements_are_polite_live_leaves_of_the_root(cx: &mut TestAppContext) {
+    let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+    let (_field, cx) = cx.add_window_view(|window, cx| TextField::new(TextKind::Primary, "Title", "", tokens, window, cx));
+    let tree = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.a11y_tree().cloned().expect("a tree")
+        })
+    };
+    cx.update(|window, _| window.simulate_a11y_activation());
+    gpui::a11y_announce("Moved “Trip” to the Trash");
+    let first = tree(cx);
+    let (id, spoken) = node(&first, "Moved “Trip” to the Trash");
+    assert_eq!(spoken.live(), Some(gpui::accesskit::Live::Polite));
+    let root = first.nodes.iter().find(|(n, _)| *n == first.tree.as_ref().unwrap().root).unwrap();
+    assert!(root.1.children().contains(&id));
+    gpui::a11y_announce("Moved “Trip” to the Trash");
+    let again = tree(cx);
+    assert_ne!(node(&again, "Moved “Trip” to the Trash").0, id, "a repeat is a new node, so it is spoken again");
+}
+
+#[gpui::test]
+fn input_method_candidates_follow_the_caret(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+    let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+    let (field, cx) = cx.add_window_view(|window, cx| TextField::new(TextKind::Primary, "Title", "Caf", tokens, window, cx));
+    cx.update(|window, cx| {
+        field.update(cx, |f, cx| {
+            let element = gpui::Bounds::new(gpui::point(gpui::px(100.), gpui::px(50.)), gpui::size(gpui::px(300.), gpui::px(28.)));
+            let start = f.bounds_for_range(0..0, element, window, cx).unwrap();
+            let after = f.bounds_for_range(3..3, element, window, cx).unwrap();
+            assert!(start.origin.x >= element.origin.x && start.origin.x < after.origin.x, "{start:?} {after:?}");
+            assert!(element.contains(&after.origin) && after.bottom() <= element.bottom());
+        })
+    });
+}

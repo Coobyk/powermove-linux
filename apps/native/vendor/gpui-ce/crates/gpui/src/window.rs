@@ -77,7 +77,7 @@ pub(crate) mod a11y;
 mod prompts;
 
 use a11y::A11y;
-pub use a11y::A11ySubtreeBuilder;
+pub use a11y::{A11ySubtreeBuilder, a11y_announce};
 pub use prompts::*;
 
 fn quantize_glyph_origin(origin: Point<ScaledPixels>) -> (Point<ScaledPixels>, Point<u8>) {
@@ -1709,6 +1709,7 @@ impl Window {
             let (action_sender, action_receiver) =
                 async_channel::unbounded::<accesskit::ActionRequest>();
 
+            a11y::install_announce_refresh(cx);
             platform_window.a11y_init(crate::A11yCallbacks {
                 activation: {
                     let active_flag = a11y_active_flag.clone();
@@ -3856,6 +3857,8 @@ impl Window {
         let should_send_a11y_update = a11y_active_start_of_frame && a11y_active_end_of_frame;
 
         if a11y_active_start_of_frame {
+            let speaks = self.is_window_active() || cx.windows().len() == 1;
+            self.a11y.push_announcement(speaks);
             // Harvest frame metadata for the debug dump while the live window
             // and frame are still in scope.
             let frame_info = crate::window::a11y::debug::FrameDebugInfo {

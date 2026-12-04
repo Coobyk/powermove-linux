@@ -115,6 +115,77 @@ use std::sync::{
 /// The fixed AccessKit node ID used for the root of every window's a11y tree.
 pub(crate) const ROOT_NODE_ID: NodeId = NodeId(0);
 
+// Powermove P-A11Y-ANNOUNCE: announcements that are not tied to an element (an
+// action's outcome, a deleted project), for platforms whose only way to speak is
+// the tree (Linux AT-SPI). The active window carries the latest one as a
+// polite live-region leaf under its root; AccessKit emits `Announcement` when
+// that node appears. Each announcement is a new node, so a repeat is spoken.
+struct Announcement {
+    generation: u64,
+    message: String,
+    at: std::time::Instant,
+}
+
+/// How long an announcement's node stays in the tree.
+const ANNOUNCEMENT_LIFETIME: std::time::Duration = std::time::Duration::from_secs(8);
+
+thread_local! {
+    static ANNOUNCEMENT: std::cell::RefCell<Option<Announcement>> = const { std::cell::RefCell::new(None) };
+    static ANNOUNCE_REFRESH: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Ask assistive technology to speak `message` politely, as a live region of
+/// the active window (see the Powermove P-A11Y-ANNOUNCE note). Call on the
+/// main thread; windows redraw so the next frame carries it.
+pub fn a11y_announce(message: impl Into<String>) {
+    let message = message.into();
+    if message.trim().is_empty() {
+        return;
+    }
+    ANNOUNCEMENT.with_borrow_mut(|slot| {
+        let generation = slot.as_ref().map_or(1, |a| a.generation + 1);
+        *slot = Some(Announcement {
+            generation,
+            message,
+            at: std::time::Instant::now(),
+        });
+    });
+    ANNOUNCE_REFRESH.with_borrow(|refresh| {
+        if let Some(refresh) = refresh {
+            refresh()
+        }
+    });
+}
+
+/// The pending announcement's node id and text, while it is fresh.
+pub(crate) fn current_announcement() -> Option<(NodeId, String)> {
+    ANNOUNCEMENT.with_borrow(|slot| {
+        let a = slot.as_ref()?;
+        (a.at.elapsed() < ANNOUNCEMENT_LIFETIME).then(|| {
+            let mut hasher = std::hash::DefaultHasher::default();
+            ("pm-a11y-announcement", a.generation).hash(&mut hasher);
+            (NodeId(hasher.finish() | 1 << 63), a.message.clone())
+        })
+    })
+}
+
+pub(crate) fn install_announce_refresh(cx: &App) {
+    if ANNOUNCE_REFRESH.with_borrow(|r| r.is_some()) {
+        return;
+    }
+    let (executor, async_cx) = (cx.foreground_executor().clone(), cx.to_async());
+    ANNOUNCE_REFRESH.with_borrow_mut(|r| {
+        *r = Some(Box::new(move || {
+            let async_cx = async_cx.clone();
+            executor
+                .spawn(async move {
+                    async_cx.update(|cx| cx.refresh_windows());
+                })
+                .detach();
+        }))
+    });
+}
+
 /// A listener for an accessibility action on a specific node.
 pub(crate) type A11yActionListener =
     Box<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static>;
@@ -465,6 +536,21 @@ impl A11y {
         );
         self.adapter_synced.store(to_adapter, Ordering::SeqCst);
         update
+    }
+
+    /// Powermove P-A11Y-ANNOUNCE: add the pending announcement as a polite
+    /// live leaf under the root, when this window is the one that speaks.
+    pub(crate) fn push_announcement(&mut self, speaks: bool) {
+        if !self.active_this_frame || !speaks || self.nodes.ids_stack.len() != 1 {
+            return;
+        }
+        if let Some((id, message)) = current_announcement() {
+            let mut node = accesskit::Node::new(accesskit::Role::Label);
+            node.set_label(message);
+            node.set_live(accesskit::Live::Polite);
+            node.set_live_atomic();
+            self.nodes.push_leaf(id, node);
+        }
     }
 
     pub(crate) fn debug_tree_json(&self) -> Option<String> {

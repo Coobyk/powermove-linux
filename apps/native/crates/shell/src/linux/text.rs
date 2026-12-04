@@ -64,6 +64,9 @@ pub struct TextField {
     mark: Option<(usize, u32)>,
     /// A multi-line field is at least this many lines tall (0: one field).
     min_lines: usize,
+    /// The AccessKit ids of the text runs last published, so a screen
+    /// reader's text positions map back to offsets.
+    run_ids: Rc<std::cell::RefCell<Vec<gpui::accesskit::NodeId>>>,
 }
 impl EventEmitter<TextEvent> for TextField {}
 pub fn available(_window: &Window) -> bool {
@@ -110,6 +113,7 @@ impl TextField {
             invalid: None,
             mark: None,
             min_lines: 0,
+            run_ids: Rc::default(),
         }
     }
     pub fn code_editor(&mut self, family: &str) {
@@ -416,6 +420,77 @@ impl TextField {
     }
 }
 
+/// One AccessKit text run: a line of the field's text (its line break
+/// included), with per-character UTF-8 lengths and word starts.
+#[derive(Clone, Debug, PartialEq)]
+struct AccessRun {
+    text: String,
+    character_lengths: Vec<u8>,
+    word_starts: Vec<u8>,
+}
+
+fn text_runs(text: &str) -> Vec<AccessRun> {
+    let mut runs: Vec<AccessRun> = text
+        .split_inclusive('\n')
+        .map(|line| {
+            let mut word_starts = vec![];
+            let mut previous_word = false;
+            for (i, c) in line.chars().enumerate() {
+                let word = c.is_alphanumeric() || c == '_';
+                if word && !previous_word && i <= u8::MAX as usize {
+                    word_starts.push(i as u8);
+                }
+                previous_word = word;
+            }
+            AccessRun {
+                text: line.to_owned(),
+                character_lengths: line.chars().map(|c| c.len_utf8() as u8).collect(),
+                word_starts,
+            }
+        })
+        .collect();
+    if runs.is_empty() || text.ends_with('\n') {
+        runs.push(AccessRun { text: String::new(), character_lengths: vec![], word_starts: vec![] });
+    }
+    runs
+}
+
+#[cfg(test)]
+pub(crate) fn text_runs_for_tests(text: &str) -> Vec<String> {
+    text_runs(text).into_iter().map(|run| run.text).collect()
+}
+
+/// Where the `char_index`th character of the whole text sits among `runs`:
+/// past a run's last character belongs to the next run, except at the end.
+fn text_position(
+    runs: &[AccessRun],
+    ids: &[gpui::accesskit::NodeId],
+    char_index: usize,
+) -> Option<gpui::accesskit::TextPosition> {
+    let mut start = 0;
+    for (i, (run, id)) in runs.iter().zip(ids).enumerate() {
+        let len = run.character_lengths.len();
+        if char_index < start + len || i + 1 == runs.len() {
+            return Some(gpui::accesskit::TextPosition {
+                node: *id,
+                character_index: (char_index - start).min(len),
+            });
+        }
+        start += len;
+    }
+    None
+}
+
+/// The character index of byte offset `byte` in `text`.
+fn utf8_char_index(text: &str, byte: usize) -> usize {
+    text[..byte].chars().count()
+}
+
+/// The byte offset of the `index`th character of `text`, clamped to its end.
+fn utf8_byte_of_char(text: &str, index: usize) -> usize {
+    text.char_indices().nth(index).map_or(text.len(), |(byte, _)| byte)
+}
+
 fn accessible_role(kind: TextKind, secure: bool) -> Role {
     match kind {
         _ if secure => Role::PasswordInput,
@@ -443,6 +518,42 @@ fn byte_of(value: &str, utf16: usize) -> usize {
 }
 
 impl TextField {
+    /// A screen reader's caret move or selection (AT-SPI `SetCaretOffset` /
+    /// `SetSelection`). The field holds a caret or a whole-text selection, so
+    /// a range covering all the text selects all; any other lands the caret
+    /// at the selection's focus.
+    fn select_from_assistive(
+        &mut self,
+        anchor: gpui::accesskit::TextPosition,
+        focus: gpui::accesskit::TextPosition,
+        cx: &mut Context<Self>,
+    ) {
+        let runs = text_runs(&self.value);
+        let ids = self.run_ids.borrow().clone();
+        let offset = |position: gpui::accesskit::TextPosition| {
+            let run = ids.iter().position(|id| *id == position.node)?;
+            let before: usize = runs[..run.min(runs.len())]
+                .iter()
+                .map(|r| r.character_lengths.len())
+                .sum();
+            Some(before + position.character_index)
+        };
+        let (Some(anchor), Some(focus)) = (offset(anchor), offset(focus)) else {
+            return;
+        };
+        let total = self.value.chars().count();
+        if !self.editing {
+            self.begin_editing(cx);
+        }
+        self.marked = None;
+        self.all = total > 0 && anchor.min(focus) == 0 && anchor.max(focus) >= total;
+        self.cursor = utf8_byte_of_char(&self.value, focus);
+        cx.emit(TextEvent::Selection {
+            start: utf8_byte_of_char(&self.value, anchor.min(focus)),
+            end: utf8_byte_of_char(&self.value, anchor.max(focus)),
+        });
+        cx.notify()
+    }
     fn selection(&self) -> Range<usize> {
         if self.all {
             0..self.value.len()
@@ -539,13 +650,39 @@ impl EntityInputHandler for TextField {
     }
     fn bounds_for_range(
         &mut self,
-        _: Range<usize>,
+        range: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        // The candidate window sits under the field.
-        Some(element_bounds)
+        // The composition's start, measured in the field's font, so the input
+        // method's candidate window follows the caret as on macOS.
+        let start = byte_of(&self.value, range.start).min(self.value.len());
+        let before = &self.value[..start];
+        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let line = &before[line_start..];
+        let shown = if self.secure { "•".repeat(line.chars().count()) } else { line.to_owned() };
+        let t = &self.tokens;
+        let font_size = px(t.typography.body);
+        let run = TextRun {
+            len: shown.len(),
+            font: font(pm_design::TEXT_FONT),
+            color: Hsla::default(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+            letter_spacing: None,
+        };
+        let width = window.text_system().layout_line(&shown, font_size, &[run]).width;
+        let line_height = font_size * 1.3;
+        let pad = px(if self.bare { 0. } else { t.metrics.gap });
+        let x = (element_bounds.origin.x + pad + width).min(element_bounds.right());
+        let y = if self.kind == TextKind::Composer {
+            element_bounds.origin.y + px(7.) + line_height * before.matches('\n').count() as f32
+        } else {
+            element_bounds.center().y - line_height / 2.
+        };
+        Some(Bounds::new(point(x, y), size(px(1.), line_height)))
     }
     fn character_index_for_point(
         &mut self,
@@ -863,6 +1000,12 @@ impl Render for TextField {
             self.value.clone().into()
         };
         let (entity, input_focus) = (cx.entity(), self.focus.clone());
+        let runs = text_runs(&spoken);
+        let run_ids = self.run_ids.clone();
+        let caret = {
+            let at = utf8_char_index(&self.value, self.cursor.min(self.value.len()));
+            if self.all { (0, spoken.chars().count()) } else { (at, at) }
+        };
         let mut d = div()
             .id("linux-text")
             .role(self.accessible_role())
@@ -870,6 +1013,48 @@ impl Render for TextField {
             .aria_value(spoken)
             .aria_disabled(!self.enabled)
             .aria_placeholder(self.placeholder.clone())
+            .a11y_synthetic_children(move |builder| {
+                // The text as AccessKit runs, so AT-SPI clients get the Text
+                // interface (characters, words, caret and selection).
+                let ids: Vec<_> = (0..runs.len()).map(|i| builder.synthetic_node_id(i)).collect();
+                for (run, id) in runs.iter().zip(&ids) {
+                    let mut node = gpui::accesskit::Node::new(Role::TextRun);
+                    node.set_value(run.text.clone());
+                    node.set_character_lengths(run.character_lengths.clone());
+                    node.set_word_starts(run.word_starts.clone());
+                    builder.push_child(*id, node);
+                }
+                *run_ids.borrow_mut() = ids.clone();
+                if let (Some(anchor), Some(focus)) =
+                    (text_position(&runs, &ids, caret.0), text_position(&runs, &ids, caret.1))
+                {
+                    builder
+                        .parent_node()
+                        .set_text_selection(gpui::accesskit::TextSelection { anchor, focus });
+                }
+            })
+            .on_a11y_action(gpui::accesskit::Action::SetTextSelection, {
+                let entity = entity.clone();
+                move |data, _, cx| {
+                    if let Some(gpui::accesskit::ActionData::SetTextSelection(selection)) = data {
+                        let (anchor, focus) = (selection.anchor, selection.focus);
+                        entity.update(cx, |this, cx| this.select_from_assistive(anchor, focus, cx));
+                    }
+                }
+            })
+            .on_a11y_action(gpui::accesskit::Action::ReplaceSelectedText, {
+                let entity = entity.clone();
+                move |data, _, cx| {
+                    if let Some(gpui::accesskit::ActionData::Value(text)) = data {
+                        let text = text.to_string();
+                        entity.update(cx, |this, cx| {
+                            this.replace(None, &text);
+                            this.marked = None;
+                            this.edited(cx);
+                        });
+                    }
+                }
+            })
             .on_a11y_action(gpui::accesskit::Action::SetValue, {
                 let entity = entity.clone();
                 move |data, _, cx| {

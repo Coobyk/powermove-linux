@@ -1656,6 +1656,15 @@ impl SurfaceView {
             })
         });
         let messages = status_announcements(&mut self.statuses, current);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            if !messages.is_empty() {
+                gpui::a11y_announce(messages.join(". "));
+            }
+            return;
+        }
+        #[cfg(target_os = "macos")]
         if messages.is_empty() || !self.appkit {
             return;
         }
@@ -1676,8 +1685,6 @@ impl SurfaceView {
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = messages;
     }
     /// A control whose row is built for the first time (`v4_cull`).
     fn mount_deferred(
