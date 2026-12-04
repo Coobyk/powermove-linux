@@ -265,7 +265,10 @@ impl TextField {
         self.secure = secure
     }
     fn multiline(&self) -> bool {
-        matches!(self.kind, TextKind::Multiline | TextKind::Composer | TextKind::Canvas)
+        matches!(
+            self.kind,
+            TextKind::Multiline | TextKind::Composer | TextKind::Canvas
+        )
     }
     fn edited(&mut self, cx: &mut Context<Self>) {
         cx.emit(TextEvent::Changed(self.value.clone()));
@@ -285,7 +288,16 @@ impl TextField {
             TextKind::Composer => m.shift,
             _ => false,
         };
-        let outcome = edit(&mut self.value, &mut self.cursor, &mut self.all, k.key.as_str(), command, m.shift, k.key_char.as_deref(), enter_inserts);
+        let outcome = edit(
+            &mut self.value,
+            &mut self.cursor,
+            &mut self.all,
+            k.key.as_str(),
+            command,
+            m.shift,
+            k.key_char.as_deref(),
+            enter_inserts,
+        );
         match outcome {
             Edit::Changed => self.edited(cx),
             Edit::Moved => cx.notify(),
@@ -301,7 +313,11 @@ impl TextField {
             Edit::Paste => {
                 if self.paste.as_ref().is_some_and(|paste| paste()) {
                 } else if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    let text = if self.multiline() { text } else { text.replace(['\n', '\r'], " ") };
+                    let text = if self.multiline() {
+                        text
+                    } else {
+                        text.replace(['\n', '\r'], " ")
+                    };
                     insert(&mut self.value, &mut self.cursor, &mut self.all, &text);
                     self.edited(cx);
                 }
@@ -500,11 +516,17 @@ fn insert(value: &mut String, cursor: &mut usize, all: &mut bool, text: &str) {
 }
 
 fn previous(value: &str, cursor: usize) -> usize {
-    value[..cursor].char_indices().next_back().map_or(0, |(i, _)| i)
+    value[..cursor]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(i, _)| i)
 }
 
 fn next(value: &str, cursor: usize) -> usize {
-    value[cursor..].chars().next().map_or(cursor, |c| cursor + c.len_utf8())
+    value[cursor..]
+        .chars()
+        .next()
+        .map_or(cursor, |c| cursor + c.len_utf8())
 }
 
 /// Where Ctrl+Left lands: the start of the word before the caret.
@@ -604,20 +626,23 @@ fn edit(
         ("tab", _) => Edit::Key(if shift { "backtab" } else { "tab" }),
         ("up", _) => Edit::Key(if shift { "shiftUp" } else { "up" }),
         ("down", _) => Edit::Key(if shift { "shiftDown" } else { "down" }),
-        (_, false) => match key_char.filter(|c| !c.is_empty() && !c.chars().any(char::is_control)) {
-            Some(text) => {
-                insert(value, cursor, all, text);
-                Edit::Changed
+        (_, false) => {
+            match key_char.filter(|c| !c.is_empty() && !c.chars().any(char::is_control)) {
+                Some(text) => {
+                    insert(value, cursor, all, text);
+                    Edit::Changed
+                }
+                None => Edit::Ignored,
             }
-            None => Edit::Ignored,
-        },
+        }
         _ => Edit::Ignored,
     }
 }
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.focus_out.is_none() {
-            self.focus_out = Some(cx.on_focus_out(&self.focus, window, |this, _, _, cx| this.blur(cx)));
+            self.focus_out =
+                Some(cx.on_focus_out(&self.focus, window, |this, _, _, cx| this.blur(cx)));
         }
         if self.focus_in.is_none() {
             // Focus that arrives without a click (Tab, a screen reader's
@@ -652,14 +677,15 @@ impl Render for TextField {
         } else {
             mask(&self.value)
         };
-        let (before, after): (SharedString, SharedString) = if self.editing && !self.value.is_empty() {
-            let at = self.cursor.min(self.value.len());
-            (mask(&self.value[..at]), mask(&self.value[at..]))
-        } else if self.editing {
-            (SharedString::default(), shown.clone())
-        } else {
-            (shown.clone(), SharedString::default())
-        };
+        let (before, after): (SharedString, SharedString) =
+            if self.editing && !self.value.is_empty() {
+                let at = self.cursor.min(self.value.len());
+                (mask(&self.value[..at]), mask(&self.value[at..]))
+            } else if self.editing {
+                (SharedString::default(), shown.clone())
+            } else {
+                (shown.clone(), SharedString::default())
+            };
         let text = div()
             .flex()
             .items_center()
@@ -765,6 +791,8 @@ impl Render for TextField {
             }),
         )
         .on_key_down(cx.listener(Self::key_down))
+        // While it edits, its keys are typing: the shell's key path reads this.
+        .when(self.editing, |d| d.key_context(crate::linux::FIELD_CONTEXT))
     }
 }
 
@@ -776,7 +804,16 @@ mod tests {
         let (mut value, mut all) = (value.to_owned(), false);
         let mut cursor = value.len();
         for (key, command, char) in keys {
-            edit(&mut value, &mut cursor, &mut all, key, *command, false, *char, false);
+            edit(
+                &mut value,
+                &mut cursor,
+                &mut all,
+                key,
+                *command,
+                false,
+                *char,
+                false,
+            );
         }
         (value, cursor)
     }
@@ -785,10 +822,23 @@ mod tests {
     fn typing_moves_the_caret_and_edits_at_it() {
         let (value, cursor) = type_keys(
             "1920",
-            &[("left", false, None), ("left", false, None), ("backspace", false, None), ("5", false, Some("5"))],
+            &[
+                ("left", false, None),
+                ("left", false, None),
+                ("backspace", false, None),
+                ("5", false, Some("5")),
+            ],
         );
         assert_eq!((value.as_str(), cursor), ("1520", 2));
-        let (value, _) = type_keys("héllo", &[("home", false, None), ("delete", false, None), ("right", false, None), ("delete", false, None)]);
+        let (value, _) = type_keys(
+            "héllo",
+            &[
+                ("home", false, None),
+                ("delete", false, None),
+                ("right", false, None),
+                ("delete", false, None),
+            ],
+        );
         assert_eq!(value, "élo");
     }
 
@@ -831,8 +881,44 @@ mod tests {
         let (value, cursor) = type_keys("Untitled", &[("a", true, None), ("T", false, Some("T"))]);
         assert_eq!((value.as_str(), cursor), ("T", 1));
         let (mut value, mut cursor, mut all) = (String::from("x"), 1, false);
-        assert_eq!(edit(&mut value, &mut cursor, &mut all, "enter", false, false, None, false), Edit::Submit);
-        assert_eq!(edit(&mut value, &mut cursor, &mut all, "f1", false, false, None, false), Edit::Ignored);
-        assert_eq!(edit(&mut value, &mut cursor, &mut all, "tab", false, true, None, false), Edit::Key("backtab"));
+        assert_eq!(
+            edit(
+                &mut value,
+                &mut cursor,
+                &mut all,
+                "enter",
+                false,
+                false,
+                None,
+                false
+            ),
+            Edit::Submit
+        );
+        assert_eq!(
+            edit(
+                &mut value,
+                &mut cursor,
+                &mut all,
+                "f1",
+                false,
+                false,
+                None,
+                false
+            ),
+            Edit::Ignored
+        );
+        assert_eq!(
+            edit(
+                &mut value,
+                &mut cursor,
+                &mut all,
+                "tab",
+                false,
+                true,
+                None,
+                false
+            ),
+            Edit::Key("backtab")
+        );
     }
 }

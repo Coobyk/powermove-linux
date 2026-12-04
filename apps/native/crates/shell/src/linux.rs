@@ -2,7 +2,135 @@
 use crate::{integration, native, session, theme, view};
 use gpui::{prelude::*, *};
 use pm_design::{Scheme, Tokens};
-use std::{path::PathBuf, process::Command as ProcessCommand, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    process::Command as ProcessCommand,
+    rc::{Rc, Weak},
+};
+
+pub(crate) mod keys;
+pub(crate) mod menu_overlay;
+
+/// The key context a text field holds while it edits: its keys are typing.
+pub(crate) const FIELD_CONTEXT: &str = "PmTextField";
+
+struct OpenWindow {
+    handle: AnyWindowHandle,
+    host: Weak<RefCell<native::Host>>,
+}
+thread_local! {
+    /// Editor windows, the one used last at the end.
+    static WINDOWS: RefCell<Vec<OpenWindow>> = const { RefCell::new(Vec::new()) };
+    /// A key the resolver let go is being delivered: it is not read again.
+    static REPLAYING: Cell<bool> = const { Cell::new(false) };
+    static QUIT_HOOK: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+}
+fn register_window(handle: AnyWindowHandle, host: &Rc<RefCell<native::Host>>) {
+    WINDOWS.with(|w| {
+        w.borrow_mut().push(OpenWindow {
+            handle,
+            host: Rc::downgrade(host),
+        })
+    });
+}
+fn window_became_front(handle: AnyWindowHandle) {
+    WINDOWS.with(|w| {
+        let mut w = w.borrow_mut();
+        if let Some(i) = w.iter().position(|e| e.handle == handle) {
+            let entry = w.remove(i);
+            w.push(entry);
+        }
+    });
+}
+/// The hosts of the open editor windows, the one used last at the end.
+pub(crate) fn hosts() -> Vec<Rc<RefCell<native::Host>>> {
+    WINDOWS.with(|w| {
+        let mut w = w.borrow_mut();
+        w.retain(|e| e.host.strong_count() > 0);
+        w.iter().filter_map(|e| e.host.upgrade()).collect()
+    })
+}
+fn host_of(handle: AnyWindowHandle) -> Option<Rc<RefCell<native::Host>>> {
+    WINDOWS.with(|w| {
+        w.borrow()
+            .iter()
+            .find(|e| e.handle == handle)
+            .and_then(|e| e.host.upgrade())
+    })
+}
+/// From now on Quit (its key, the main menu's row, the last window closing)
+/// calls `hook`, the app's quit coordinator.
+pub(crate) fn set_quit_hook(hook: impl Fn() + 'static) {
+    QUIT_HOOK.with(|h| *h.borrow_mut() = Some(Rc::new(hook)));
+}
+/// Quits as the Quit item does: through the app's coordinator once it is up.
+pub(crate) fn quit(cx: &mut App) {
+    match QUIT_HOOK.with(|h| h.borrow().clone()) {
+        Some(hook) => hook(),
+        None => cx.quit(),
+    }
+}
+/// Every key press in an editor window goes through the shell's ordered
+/// resolver before GPUI dispatches it, as the AppKit key monitor does.
+fn intercept_keys(cx: &mut App) {
+    cx.intercept_keystrokes(|event, window, cx| {
+        if REPLAYING.with(|r| r.get()) {
+            return;
+        }
+        let Some(host) = host_of(window.window_handle()) else {
+            return;
+        };
+        crate::input::noted();
+        let field = event
+            .context_stack
+            .iter()
+            .any(|c| c.contains(FIELD_CONTEXT));
+        let key = KeyDownEvent {
+            keystroke: event.keystroke.clone(),
+            is_held: event.is_held,
+            prefer_character_input: false,
+        };
+        // An open menu reads the keyboard first.
+        let menu = host
+            .try_borrow_mut()
+            .is_ok_and(|mut h| h.menu_key(&key.keystroke));
+        if menu {
+            window.refresh();
+            cx.stop_propagation();
+            return;
+        }
+        let Ok(mut h) = host.try_borrow_mut() else {
+            return;
+        };
+        // F10 opens the main menu, the desktop's key for a menu bar.
+        let m = key.keystroke.modifiers;
+        if key.keystroke.key == "f10" && !(m.control || m.platform || m.alt || m.shift) {
+            h.open_main_menu();
+            cx.stop_propagation();
+            return;
+        }
+        if h.key_down(&key, field) {
+            cx.stop_propagation();
+        }
+    })
+    .detach();
+}
+/// Delivers the keys the resolver let go, in order, to the focused view.
+fn deliver_replays(host: &Rc<RefCell<native::Host>>, window: &mut Window, cx: &mut App) {
+    // Bounded: a key handed over can queue no more than it was.
+    for _ in 0..4096 {
+        let Some((token, event)) = host.try_borrow().ok().and_then(|h| h.take_replay()) else {
+            return;
+        };
+        REPLAYING.with(|r| r.set(true));
+        window.dispatch_event(PlatformInput::KeyDown(event), cx);
+        REPLAYING.with(|r| r.set(false));
+        if let Ok(mut h) = host.try_borrow_mut() {
+            h.replayed(token);
+        }
+    }
+}
 
 pub(crate) mod accessibility;
 #[cfg(test)]
@@ -67,6 +195,17 @@ fn launch(
             cx.set_global(integration::AppIntegration(factory));
         }
         native::install_menus();
+        intercept_keys(cx);
+        if !smoke {
+            // Linux has no Dock to keep an app without windows: the last
+            // editor window closing quits, through the quit coordinator.
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    quit(cx);
+                }
+            })
+            .detach();
+        }
         if smoke {
             open_editor_window(cx, false, None, None);
         } else if let Some(gate) = gate {
@@ -93,8 +232,10 @@ fn launch(
     });
     Ok(())
 }
+/// Whether the left mouse button is down: a drag whose release went
+/// elsewhere ends when it is not.
 pub fn left_button_held() -> bool {
-    false
+    gpui::left_mouse_button_held()
 }
 pub fn tokens() -> Tokens {
     let scheme = match system_dark_mode() {
@@ -185,6 +326,7 @@ fn open_editor_window(
             } else {
                 0
             };
+            register_window(window.window_handle(), &host);
             if visible {
                 let h = host.borrow();
                 h.set_window_id(window_id);
@@ -254,7 +396,14 @@ fn open_editor_window(
                 .detach();
                 cx.observe_window_activation(window, |v, w, cx| {
                     if let Some(h) = &v.host {
-                        h.borrow().window.set_key(w.is_window_active());
+                        let h = h.borrow();
+                        h.window.set_key(w.is_window_active());
+                        if w.is_window_active() {
+                            window_became_front(w.window_handle());
+                        } else {
+                            h.release_held_keys();
+                            h.close_menu();
+                        }
                     }
                     v.schedule_session(cx);
                     if !w.is_window_active() {
@@ -290,10 +439,52 @@ fn open_editor_window(
             }
             let weak = editor.downgrade();
             let handle = window.window_handle();
+            // Keys go to the editor until something else takes the keyboard.
+            if focus {
+                let editor_focus = editor.read(cx).shell_focus();
+                window.focus(&editor_focus, cx);
+            }
+            let loop_host = editor.read(cx).host.clone();
             cx.spawn(async move |cx| {
                 while let Ok(cmd) = rx.recv().await {
                     let r = handle.update(cx, |_, window, cx| {
-                        weak.update(cx, |v, cx| v.command(cmd, window, cx))
+                        let shell = match cmd.name.as_str() {
+                            native::REPLAY_KEYS => true,
+                            native::WINDOW_OPS => {
+                                let ops = loop_host
+                                    .as_ref()
+                                    .map(|h| h.borrow().take_window_ops())
+                                    .unwrap_or_default();
+                                for op in ops {
+                                    match op {
+                                        native::WindowOp::Activate => window.activate(),
+                                        native::WindowOp::Close => window.perform_close(cx),
+                                        native::WindowOp::Refresh => window.refresh(),
+                                        native::WindowOp::Minimize => window.minimize_window(),
+                                        native::WindowOp::Zoom => window.zoom_window(),
+                                        native::WindowOp::FullScreen => window.toggle_fullscreen(),
+                                    }
+                                }
+                                true
+                            }
+                            "quit" => {
+                                if let (Some(token), Some(h)) = (cmd.token, &loop_host) {
+                                    h.borrow_mut().resolve(token, true);
+                                }
+                                quit(cx);
+                                true
+                            }
+                            _ => false,
+                        };
+                        let r = if shell {
+                            Ok(())
+                        } else {
+                            weak.update(cx, |v, cx| v.command(cmd, window, cx))
+                        };
+                        if let Some(h) = &loop_host {
+                            deliver_replays(h, window, cx);
+                        }
+                        r
                     });
                     if r.is_err() {
                         break;
@@ -339,9 +530,7 @@ fn initial_bounds(
                 WindowBounds::Windowed(bounds_of(frame))
             }
         }
-        None => WindowBounds::Windowed(bounds_of(session::constrain_to_screens(
-            default, screens,
-        ))),
+        None => WindowBounds::Windowed(bounds_of(session::constrain_to_screens(default, screens))),
     }
 }
 /// Mirrors the platform window's frame and full-screen state into the host,
@@ -493,7 +682,7 @@ pub(crate) fn open_settings(cx: &mut App) {
 #[cfg(test)]
 mod window_state_tests {
     use super::{bounds_of, frame_of, initial_bounds, window_title};
-    use gpui::{px, WindowBounds};
+    use gpui::{WindowBounds, px};
 
     const SCREEN: [f64; 4] = [0., 0., 1920., 1080.];
 

@@ -1132,7 +1132,17 @@ pub(super) fn keystroke_from_xkb(
         _ => {
             let name = xkb::keysym_get_name(key_sym).to_lowercase();
             if key_sym.is_keypad_key() {
-                name.replace("kp_", "")
+                // The keypad names its own digits and operators, as on
+                // macOS, so bindings can tell it from the number row.
+                match name.replace("kp_", "").as_str() {
+                    digit if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() => {
+                        format!("numpad{digit}")
+                    }
+                    "decimal" | "separator" => "numpad.".to_owned(),
+                    "add" => "numpad+".to_owned(),
+                    "subtract" => "numpad-".to_owned(),
+                    other => other.to_owned(),
+                }
             } else if let Some(key) = key_utf8.chars().next()
                 && key_utf8.len() == 1
                 && key.is_ascii()

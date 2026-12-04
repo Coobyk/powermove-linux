@@ -1193,8 +1193,25 @@ impl X11WindowStatePtr {
         }
     }
 
+    /// The dialog over this window that takes its keys, if one is open.
+    fn blocking_child(&self) -> Option<X11WindowStatePtr> {
+        let state = self.state.borrow();
+        let client = state.client.get_client()?;
+        let children: Vec<_> = state.children.iter().copied().collect();
+        drop(state);
+        children.into_iter().find_map(|child| client.get_window(child))
+    }
+
     pub fn handle_input(&self, input: PlatformInput) {
         if self.is_blocked() {
+            // Keys typed before the window manager focuses a new dialog
+            // still arrive here: they belong to the dialog, as keys typed
+            // while a sheet opens do on macOS.
+            if matches!(input, PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_))
+                && let Some(child) = self.blocking_child()
+            {
+                child.handle_input(input);
+            }
             return;
         }
         let callback = self.callbacks.borrow_mut().input.take();

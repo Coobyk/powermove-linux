@@ -3305,10 +3305,26 @@ impl Render for Editor {
             .size_full()
             .child(scene)
             .children(self.drag_overlay(w, cx))
+            .children(self.linux_menu(w))
     }
 }
 
 impl Editor {
+    /// The open menu (context menu, main menu, picker, palette), drawn in
+    /// the window: Linux has no AppKit menu to hand it to.
+    #[cfg(target_os = "linux")]
+    fn linux_menu(&self, w: &Window) -> Option<AnyElement> {
+        crate::linux::menu_overlay::render(self.host.as_ref()?, w)
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn linux_menu(&self, _: &Window) -> Option<AnyElement> {
+        None
+    }
+    /// The editor's own focus: where keys go when no control has them.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn shell_focus(&self) -> FocusHandle {
+        self.focus.clone()
+    }
     fn render_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // Development builds: a frame as slow as asked, to check that input
         // keeps its order behind it (PM-465).
@@ -6074,7 +6090,7 @@ mod keyboard_tests {
                         gpui_parley::SystemFonts::Load,
                     )),
                     Arc::new(()),
-                        test_headless_renderer,
+                    test_headless_renderer,
                 );
                 let w = cx
                     .open_window(size(px(1440.), px(900.)), |_, cx| {
@@ -8936,7 +8952,7 @@ mod tests {
                         gpui_parley::SystemFonts::Load,
                     )),
                     std::sync::Arc::new(()),
-                        test_headless_renderer,
+                    test_headless_renderer,
                 );
                 let w = cx
                     .open_window(gpui::size(px(1440.), px(900.)), |_, cx| {
