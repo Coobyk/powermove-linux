@@ -90,6 +90,7 @@ impl Session {
             .surface
             .update(&mut self.stage.vcx, |t, cx| t.published(cx));
         self.stage.idle(cx);
+        self.stage.settle_outline(cx);
     }
 }
 
