@@ -823,3 +823,108 @@ fn h264_export_uses_a_capable_ffmpeg_or_names_every_candidate() {
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "h264");
 }
+
+/// The encoders an export of `codec` would use here, or `None` (said aloud)
+/// when no FFmpeg on this machine has one: unlike `codecs_available`, the
+/// hardware encoders and the system FFmpeg fallback count.
+fn deliverable(s: &ExportSpec) -> bool {
+    match software::SoftwareSink::new(s) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("SKIP software delivery: {e}");
+            false
+        }
+    }
+}
+
+#[test]
+fn h264_and_aac_stay_in_sync_through_whichever_encoder_serves() {
+    for (sample_rate, channels) in [(44100, 1), (48000, 2)] {
+        let t = Temp::new();
+        let mut s = spec(
+            &t.0,
+            Codec::H264 {
+                bitrate_bps: 4_000_000,
+            },
+            Container::Mp4,
+        );
+        s.audio = Some(AudioSpec {
+            sample_rate,
+            channels,
+            codec: AudioCodec::Aac,
+        });
+        if !deliverable(&s) {
+            return;
+        }
+        let n = (s.frames as f64 * s.rate.den() as f64 / s.rate.num() as f64
+            * f64::from(sample_rate))
+        .round() as u64;
+        let frames = s.frames;
+        let d = write(s);
+        assert_eq!(d.report.frames, frames);
+        assert!(d.report.audio.unwrap().samples.abs_diff(n) <= 1);
+        assert!(d.report.hardware_encoder.is_some());
+        assert!(
+            d.report
+                .notes
+                .iter()
+                .any(|n| n.starts_with("video encoder: ")),
+            "{:?}",
+            d.report.notes
+        );
+    }
+}
+
+#[test]
+fn hdr_exports_state_the_mastering_display_and_measured_light() {
+    let metadata = HdrMetadata {
+        primaries: [[13250, 34500], [7500, 3000], [34000, 16000]],
+        white: [15635, 16450],
+        max_luminance: 10_000_000,
+        min_luminance: 0,
+        max_cll: 0,
+        max_fall: 0,
+    };
+    for container in [Container::Mp4, Container::Mov] {
+        let t = Temp::new();
+        let mut s = spec(
+            &t.0,
+            Codec::Hevc {
+                bitrate_bps: 16_000_000,
+                ten_bit: true,
+            },
+            container,
+        );
+        s.tags = ColorTags::Rec2100Pq {
+            white_nits: 203,
+            metadata: Some(metadata),
+        };
+        s.working = WorkingEncoding::Linear;
+        s.audio = Some(AudioSpec {
+            sample_rate: 48000,
+            channels: 2,
+            codec: AudioCodec::Aac,
+        });
+        if !deliverable(&s) {
+            return;
+        }
+        let d = write(s);
+        // The file decodes after the movie box grew ahead of its media.
+        let out = ffmpeg()
+            .args(["-v", "error", "-i"])
+            .arg(&d.path)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        let movie = mp4box::Movie::read(&d.path).unwrap();
+        let visual = movie.track(b"vide").unwrap().visual.as_ref().unwrap();
+        assert_eq!(visual.mdcv, Some(metadata.mdcv()));
+        let light = d.report.content_light.expect("measured light");
+        assert!(light.peak > 0 && light.average <= light.peak);
+        let mut clli = [0u8; 4];
+        clli[..2].copy_from_slice(&light.peak.to_be_bytes());
+        clli[2..].copy_from_slice(&light.average.to_be_bytes());
+        assert_eq!(visual.clli, Some(clli));
+    }
+}
