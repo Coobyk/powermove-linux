@@ -68,10 +68,16 @@ pub fn receive_from_desktop(
         while let Ok(handoff) = rx.recv().await {
             cx.update(|cx| {
                 receive(handoff.links, cx);
-                let window = cx.active_window().or_else(|| cx.windows().into_iter().next());
+                let window = cx
+                    .active_window()
+                    .or_else(|| cx.windows().into_iter().next());
                 if let Some(window) = window {
                     let _ = window.update(cx, |_, window, _| {
-                        if !handoff.token.as_deref().is_some_and(|t| window.activate_with_token(t)) {
+                        if !handoff
+                            .token
+                            .as_deref()
+                            .is_some_and(|t| window.activate_with_token(t))
+                        {
                             window.activate();
                         }
                     });
