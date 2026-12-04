@@ -642,6 +642,23 @@ pub struct PresentStats {
     pub last_latency_us: u64,
     pub max_latency_us: u64,
     pub total_latency_us: u64,
+    /// Of `published`, frames handed over in shared video memory (no
+    /// readback, no CPU copy).
+    pub shared_published: u64,
+    /// Exportable frame buffers allocated, and the video memory the layer
+    /// holds in them now.
+    pub shared_buffers_allocated: u64,
+    pub shared_resident_bytes: u64,
+    /// Readback-ring video memory allocated so far (staging buffers).
+    pub readback_allocated_bytes: u64,
+    /// Bytes the engine's GPU copied from the display target into a
+    /// readback or shared buffer.
+    pub gpu_copied_bytes: u64,
+    /// Bytes the compositor reported copying on its GPU out of shared
+    /// buffers (see [`NativeLayer::note_consumer_copy`]).
+    pub consumer_gpu_copied_bytes: u64,
+    /// Times the shared path was given up for the readback path.
+    pub shared_fallbacks: u64,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -657,6 +674,8 @@ struct LinuxLayerState {
     /// that changed nothing) is not copied or published again.
     shown: std::sync::Mutex<Option<LinuxShown>>,
     stats: std::sync::Mutex<PresentStats>,
+    #[cfg(target_os = "linux")]
+    share: std::sync::Mutex<ShareState>,
 }
 
 // SAFETY: every field is `Send + Sync` on its own (mutexes, an atomic, and
@@ -713,6 +732,8 @@ impl Default for NativeLayer {
             free: std::sync::Mutex::new(Vec::new()),
             shown: std::sync::Mutex::new(None),
             stats: std::sync::Mutex::new(PresentStats::default()),
+            #[cfg(target_os = "linux")]
+            share: std::sync::Mutex::new(ShareState::default()),
         }))
     }
 }
@@ -767,7 +788,11 @@ impl NativeLayer {
             free.pop().map(|(_, _, buffer)| buffer)
         };
         let buffer = reused.unwrap_or_else(|| {
-            self.0.stats.lock().unwrap().buffers_allocated += 1;
+            {
+                let mut stats = self.0.stats.lock().unwrap();
+                stats.buffers_allocated += 1;
+                stats.readback_allocated_bytes += size;
+            }
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("viewer display readback"),
                 size,
@@ -1002,6 +1027,349 @@ impl LinuxPresent {
     }
 }
 
+/// What a submitted presentation does once its commands are queued.
+#[cfg(not(target_os = "macos"))]
+pub(crate) enum LinuxPresentTarget {
+    /// Map the staging buffer and copy it out on the CPU.
+    Readback(LinuxPresent),
+    /// Hand the shared buffer to the compositor when the GPU finishes.
+    #[cfg(target_os = "linux")]
+    Shared(SharedWrite),
+}
+
+#[cfg(not(target_os = "macos"))]
+impl LinuxPresentTarget {
+    fn submitted(self, queue: &wgpu::Queue) {
+        match self {
+            Self::Readback(present) => present.map(),
+            #[cfg(target_os = "linux")]
+            Self::Shared(write) => {
+                let submitted = std::time::Instant::now();
+                queue.on_submitted_work_done(move || write.land(submitted));
+            }
+        }
+    }
+}
+
+/// Whether a frame goes to the compositor in shared video memory.
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresentPath {
+    /// No compositor has offered to import yet.
+    Readback,
+    /// Frames are exported as video memory the compositor imports.
+    Shared,
+    /// The shared path was ruled out (the reason); frames are read back.
+    Fallback(String),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct ShareState {
+    /// The compositor's device, once it offers to import frames.
+    consumer: Option<crate::linux_share::DeviceIdentity>,
+    disabled: Option<String>,
+    /// The engine device the slots were made on, and whether it matched.
+    device: Option<(wgpu::Device, bool)>,
+    slots: Vec<Arc<SharedSlot>>,
+    latest: Option<SharedFrame>,
+}
+
+#[cfg(target_os = "linux")]
+struct SharedSlot {
+    id: u64,
+    size: u64,
+    padded_row: usize,
+    buffer: crate::linux_share::SharedBuffer,
+    busy: std::sync::atomic::AtomicBool,
+}
+
+/// Marks a slot busy while the engine writes it or the compositor holds it.
+#[cfg(target_os = "linux")]
+struct SlotLease(Arc<SharedSlot>);
+
+#[cfg(target_os = "linux")]
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        self.0
+            .busy
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct SharedWrite {
+    layer: NativeLayer,
+    slot: Arc<SharedSlot>,
+    lease: SlotLease,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl SharedWrite {
+    fn land(self, submitted: std::time::Instant) {
+        let layer = self.layer.clone();
+        {
+            let mut stats = layer.0.stats.lock().unwrap();
+            stats.in_flight = stats.in_flight.saturating_sub(1);
+        }
+        let mut share = layer.0.share.lock().unwrap();
+        if share.disabled.is_some() {
+            return;
+        }
+        let generation = layer
+            .0
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let superseded = share
+            .latest
+            .replace(SharedFrame {
+                width: self.width,
+                height: self.height,
+                row_bytes: self.slot.padded_row as u32,
+                generation,
+                slot: self.slot,
+                _lease: self.lease,
+            })
+            .is_some();
+        drop(share);
+        let latency_us = submitted.elapsed().as_micros() as u64;
+        {
+            let mut stats = layer.0.stats.lock().unwrap();
+            stats.published += 1;
+            stats.shared_published += 1;
+            stats.superseded += u64::from(superseded);
+            stats.last_latency_us = latency_us;
+            stats.max_latency_us = stats.max_latency_us.max(latency_us);
+            stats.total_latency_us += latency_us;
+            if stats.shared_published % 120 == 0 && present_trace_enabled() {
+                eprintln!(
+                    "pm-engine-service: linux present shared {}x{} published={} dropped={} superseded={} cpu_copied={} gpu_copied={} consumer_gpu_copied={} shared_resident={} latency_us(avg/max)={}/{}",
+                    self.width,
+                    self.height,
+                    stats.published,
+                    stats.dropped_backpressure,
+                    stats.superseded,
+                    stats.copied_bytes,
+                    stats.gpu_copied_bytes,
+                    stats.consumer_gpu_copied_bytes,
+                    stats.shared_resident_bytes,
+                    stats.total_latency_us / stats.published.max(1),
+                    stats.max_latency_us,
+                );
+            }
+        }
+        let cb = layer.0.on_frame.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
+/// A frame in video memory the compositor imports. Its buffer is not
+/// written again until this (and everything the compositor's GPU does with
+/// it) is dropped: release it from the compositor queue's completion.
+#[cfg(target_os = "linux")]
+pub struct SharedFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes per row in the buffer (BGRA8 premultiplied, rows padded to
+    /// wgpu's copy alignment).
+    pub row_bytes: u32,
+    pub generation: u64,
+    slot: Arc<SharedSlot>,
+    _lease: SlotLease,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for SharedFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedFrame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("row_bytes", &self.row_bytes)
+            .field("generation", &self.generation)
+            .field("buffer_id", &self.slot.id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl SharedFrame {
+    /// Identifies the buffer across frames: import each id once.
+    pub fn buffer_id(&self) -> u64 {
+        self.slot.id
+    }
+
+    pub fn size(&self) -> u64 {
+        self.slot.size
+    }
+
+    /// The exported allocation's size, for the importing allocation.
+    pub fn allocation_size(&self) -> u64 {
+        self.slot.buffer.allocation_size
+    }
+
+    /// A new opaque fd for the buffer's memory.
+    pub fn export_fd(&self) -> Result<std::os::fd::OwnedFd, String> {
+        self.slot.buffer.export_fd()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) enum SharedTarget {
+    Off,
+    Busy,
+    Slot(SharedWrite),
+}
+
+#[cfg(target_os = "linux")]
+fn share_env_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var_os("PM_PRESENT_SHARE").is_some_and(|v| v == "0"))
+}
+
+#[cfg(target_os = "linux")]
+impl NativeLayer {
+    /// Shared buffers at once: the readbacks' bound, plus the frame the
+    /// compositor holds.
+    pub const MAX_SHARED_SLOTS: usize = Self::MAX_IN_FLIGHT as usize + 1;
+
+    /// The compositor offers to import frames on the device `identity`
+    /// names; `None` means it cannot import, which keeps the readback path.
+    pub fn offer_shared(&self, identity: Option<crate::linux_share::DeviceIdentity>) {
+        match identity {
+            Some(identity) if !share_env_disabled() => {
+                let mut share = self.0.share.lock().unwrap();
+                if share.disabled.is_none() && share.consumer != Some(identity) {
+                    share.consumer = Some(identity);
+                    share.device = None;
+                }
+            }
+            Some(_) => self.refuse_shared("PM_PRESENT_SHARE=0".into()),
+            None => self.refuse_shared("the compositor cannot import video memory".into()),
+        }
+    }
+
+    /// Gives the shared path up for good (an import failed): later frames
+    /// are read back.
+    pub fn refuse_shared(&self, reason: String) {
+        let mut share = self.0.share.lock().unwrap();
+        if share.disabled.is_some() {
+            return;
+        }
+        eprintln!("pm-engine-service: linux present falls back to readback: {reason}");
+        share.disabled = Some(reason);
+        share.latest = None;
+        share.slots.clear();
+        drop(share);
+        let mut stats = self.0.stats.lock().unwrap();
+        stats.shared_fallbacks += 1;
+        stats.shared_resident_bytes = 0;
+    }
+
+    pub fn present_path(&self) -> PresentPath {
+        let share = self.0.share.lock().unwrap();
+        match (&share.disabled, share.consumer) {
+            (Some(reason), _) => PresentPath::Fallback(reason.clone()),
+            (None, Some(_)) => PresentPath::Shared,
+            (None, None) => PresentPath::Readback,
+        }
+    }
+
+    /// The newest shared frame, removed from the slot.
+    pub fn take_shared_frame(&self) -> Option<SharedFrame> {
+        self.0.share.lock().unwrap().latest.take()
+    }
+
+    /// The compositor's GPU copied `bytes` out of a shared frame.
+    pub fn note_consumer_copy(&self, bytes: u64) {
+        self.0.stats.lock().unwrap().consumer_gpu_copied_bytes += bytes;
+    }
+
+    pub(crate) fn shared_write(
+        &self,
+        device: &wgpu::Device,
+        size: u64,
+        padded_row: usize,
+        width: u32,
+        height: u32,
+    ) -> SharedTarget {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut share = self.0.share.lock().unwrap();
+        let Some(consumer) = share.consumer.filter(|_| share.disabled.is_none()) else {
+            return SharedTarget::Off;
+        };
+        if share.device.as_ref().is_none_or(|(d, _)| d != device) {
+            let matched = crate::linux_share::device_identity(device) == Some(consumer);
+            share.device = Some((device.clone(), matched));
+            share.slots.clear();
+        }
+        if !share.device.as_ref().is_some_and(|(_, matched)| *matched) {
+            drop(share);
+            self.refuse_shared("the engine and compositor run on different GPUs".into());
+            return SharedTarget::Off;
+        }
+        share
+            .slots
+            .retain(|slot| (slot.size, slot.padded_row) == (size, padded_row));
+        let free = share.slots.iter().find(|slot| {
+            slot.busy
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        });
+        let slot = match free {
+            Some(slot) => slot.clone(),
+            None if share.slots.len() >= Self::MAX_SHARED_SLOTS => {
+                drop(share);
+                self.0.stats.lock().unwrap().dropped_backpressure += 1;
+                return SharedTarget::Busy;
+            }
+            None => match crate::linux_share::SharedBuffer::new(device, size) {
+                Ok(buffer) => {
+                    let slot = Arc::new(SharedSlot {
+                        id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        size,
+                        padded_row,
+                        buffer,
+                        busy: std::sync::atomic::AtomicBool::new(true),
+                    });
+                    share.slots.push(slot.clone());
+                    self.0.stats.lock().unwrap().shared_buffers_allocated += 1;
+                    slot
+                }
+                Err(reason) => {
+                    drop(share);
+                    self.refuse_shared(format!("exporting a frame buffer failed: {reason}"));
+                    return SharedTarget::Off;
+                }
+            },
+        };
+        let resident = share.slots.iter().map(|s| s.buffer.allocation_size).sum();
+        drop(share);
+        {
+            let mut stats = self.0.stats.lock().unwrap();
+            stats.shared_resident_bytes = resident;
+            stats.in_flight += 1;
+            stats.gpu_copied_bytes += u64::from(width) * 4 * u64::from(height);
+        }
+        SharedTarget::Slot(SharedWrite {
+            layer: self.clone(),
+            lease: SlotLease(slot.clone()),
+            slot,
+            width,
+            height,
+        })
+    }
+}
+
 /// The GPU pass that encodes the presentation raster for the display, and
 /// its 8-bit target.
 #[cfg(not(target_os = "macos"))]
@@ -1089,8 +1457,9 @@ impl LinuxDisplay {
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::Texture,
         output: [f32; 4],
-        lease: &LinuxLease,
+        buffer: &wgpu::Buffer,
         padded_row: usize,
+        premultiply: bool,
     ) {
         let (width, height) = (source.width(), source.height());
         if self
@@ -1116,12 +1485,13 @@ impl LinuxDisplay {
         let target = self.target.as_ref().unwrap();
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewer display encode params"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let mut bytes = [0u8; 16];
-        for (i, v) in output.iter().enumerate() {
+        let mut bytes = [0u8; 32];
+        let flags = [f32::from(u8::from(premultiply)), 0., 0., 0.];
+        for (i, v) in output.iter().chain(&flags).enumerate() {
             bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
         queue.write_buffer(&uniform, 0, &bytes);
@@ -1166,7 +1536,7 @@ impl LinuxDisplay {
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
-                buffer: lease.buffer.as_ref().unwrap(),
+                buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_row as u32),
@@ -1422,7 +1792,7 @@ pub struct LinuxCommand {
     pub(crate) queue: wgpu::Queue,
     pub(crate) device: wgpu::Device,
     pub(crate) submission: std::sync::Mutex<Option<wgpu::SubmissionIndex>>,
-    pub(crate) present_target: std::sync::Mutex<Option<LinuxPresent>>,
+    pub(crate) present_target: std::sync::Mutex<Option<LinuxPresentTarget>>,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -3889,31 +4259,58 @@ fn present_platform(
         let padded_row = (output.width as usize * 4)
             .div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize)
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
-        let lease = layer.lease(
-            &engine.gpu.device,
-            padded_row as u64 * u64::from(output.height),
-        )?;
+        let size = padded_row as u64 * u64::from(output.height);
         let mut display = engine
             .display
             .take()
             .unwrap_or_else(|| LinuxDisplay::new(&engine.gpu.device));
+        #[cfg(target_os = "linux")]
+        let shared = match layer.shared_write(&engine.gpu.device, size, padded_row, output.width, output.height) {
+            SharedTarget::Off => None,
+            SharedTarget::Busy => {
+                engine.display = Some(display);
+                return None;
+            }
+            SharedTarget::Slot(write) => Some(write),
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(write) = shared {
+            display.encode(
+                &engine.gpu.device,
+                &engine.gpu.queue,
+                &mut encoder,
+                &destination,
+                params.output,
+                &write.slot.buffer.buffer,
+                padded_row,
+                true,
+            );
+            engine.display = Some(display);
+            return Some(LinuxPresentTarget::Shared(write));
+        }
+        let Some(lease) = layer.lease(&engine.gpu.device, size) else {
+            engine.display = Some(display);
+            return None;
+        };
         display.encode(
             &engine.gpu.device,
             &engine.gpu.queue,
             &mut encoder,
             &destination,
             params.output,
-            &lease,
+            lease.buffer.as_ref().unwrap(),
             padded_row,
+            false,
         );
         engine.display = Some(display);
-        Some(LinuxPresent {
+        layer.0.stats.lock().unwrap().gpu_copied_bytes += u64::from(output.width) * 4 * u64::from(output.height);
+        Some(LinuxPresentTarget::Readback(LinuxPresent {
             lease,
             padded_row,
             width: output.width,
             height: output.height,
             submitted: std::sync::Mutex::new(None),
-        })
+        }))
     });
     let command = LinuxCommand {
         buffer: std::sync::Mutex::new(Some(encoder.finish())),
@@ -4564,7 +4961,7 @@ impl Submission {
         let index = self.command.queue.submit(Some(buffer));
         *self.command.submission.lock().unwrap() = Some(index);
         if let Some(present) = self.command.present_target.lock().unwrap().take() {
-            present.map();
+            present.submitted(&self.command.queue);
         }
         self.trace.lock().unwrap().scheduled = now();
         let t = self.trace.clone();
@@ -8534,8 +8931,9 @@ mod linux_vulkan_tests {
             &mut encoder,
             &source,
             output,
-            &lease,
+            lease.buffer.as_ref().unwrap(),
             padded_row,
+            false,
         );
         gpu.queue.submit([encoder.finish()]);
         LinuxPresent {

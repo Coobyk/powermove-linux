@@ -29,6 +29,9 @@ mod linux;
 #[cfg(target_os = "linux")]
 #[path = "linux/viewer_overlay.rs"]
 pub mod viewer_overlay;
+#[cfg(target_os = "linux")]
+#[path = "linux/viewer_share.rs"]
+pub mod viewer_share;
 #[cfg(target_os = "macos")]
 mod macos;
 /// The tokens that do not change with the appearance (sizes, text steps,

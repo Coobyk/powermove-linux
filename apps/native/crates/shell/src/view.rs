@@ -3830,14 +3830,16 @@ impl Editor {
                             if let Some(r) = canvas_viewer.filter(|_| native) {
                                 #[cfg(not(target_os = "macos"))]
                                 if let Some(host) = &host {
-                                    let (surround, image, dest, retired, overlay) = {
+                                    let (surround, image, dest, retired, overlay, texture) = {
                                         let h = host.borrow();
+                                        let texture = h.viewer_texture(window);
                                         (
                                             h.tokens.viewer_surround(),
                                             h.viewer_raster(),
                                             h.viewer_image_bounds(r),
                                             h.take_retired_viewer_rasters(),
                                             h.viewer_overlay(),
+                                            texture,
                                         )
                                     };
                                     for old in retired {
@@ -3886,7 +3888,22 @@ impl Editor {
                                             },
                                         );
                                     }
-                                    if let Some(image) = image
+                                    if let Some(texture) = texture
+                                        && dest.w > 0.
+                                        && dest.h > 0.
+                                    {
+                                        let dest_bounds = Bounds::new(
+                                            point(px(dest.x), px(dest.y)),
+                                            gpui::size(px(dest.w), px(dest.h)),
+                                        );
+                                        window.with_content_mask(
+                                            Some(ContentMask {
+                                                bounds: slot_bounds,
+                                                ..Default::default()
+                                            }),
+                                            |window| window.paint_texture(dest_bounds, texture),
+                                        );
+                                    } else if let Some(image) = image
                                         && dest.w > 0.
                                         && dest.h > 0.
                                     {

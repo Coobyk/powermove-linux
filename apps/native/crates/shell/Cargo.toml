@@ -33,6 +33,7 @@ gpui_linux = { package = "gpui_ce_linux", path = "../../vendor/gpui-ce/crates/gp
 # Sample from Screen: the desktop portal's colour picker.
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "screenshot"] }
 futures-lite = "2"
+gpui_wgpu = { package = "gpui_ce_wgpu", path = "../../vendor/gpui-ce/crates/gpui_wgpu" }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-core-graphics = "0.3"

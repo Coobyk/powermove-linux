@@ -252,6 +252,36 @@ mod linux_impl {
                                 let _ = viewer.configure(desired);
                             }
                         }
+                        #[cfg(target_os = "linux")]
+                        if let Some(layer) = v.viewer_layer.clone() {
+                            let shared = {
+                                let host = v.host.borrow();
+                                match host.viewer_share_identity() {
+                                    Some(Some((device_uuid, driver_uuid))) => {
+                                        layer.offer_shared(Some(pm_engine_service::DeviceIdentity {
+                                            device_uuid,
+                                            driver_uuid,
+                                        }))
+                                    }
+                                    Some(None) => layer.offer_shared(None),
+                                    None => {}
+                                }
+                                if let Some(reason) = host.take_viewer_share_failure() {
+                                    layer.refuse_shared(reason);
+                                }
+                                layer.note_consumer_copy(host.take_viewer_share_copied());
+                                layer.take_shared_frame().map(|frame| {
+                                    v.viewer_layer_generation = frame.generation;
+                                    host.set_viewer_shared_frame(Box::new(super::SharedViewer(frame)));
+                                })
+                            };
+                            if shared.is_some() {
+                                if let Some(shell) = v.shell.as_ref().and_then(|s| s.upgrade()) {
+                                    shell.update(cx, |_, cx| cx.notify());
+                                }
+                                cx.notify();
+                            }
+                        }
                         if let Some(layer) = v.viewer_layer.clone() {
                             let generation = layer.generation();
                             if generation != v.viewer_layer_generation
@@ -406,3 +436,32 @@ mod linux_impl {
 }
 #[cfg(not(target_os = "macos"))]
 pub use linux_impl::*;
+
+/// An engine frame in exported video memory, handed to the shell's viewer.
+#[cfg(target_os = "linux")]
+struct SharedViewer(pm_engine_service::SharedFrame);
+
+#[cfg(target_os = "linux")]
+impl pm_shell::viewer_share::SharedViewerFrame for SharedViewer {
+    fn width(&self) -> u32 {
+        self.0.width
+    }
+    fn height(&self) -> u32 {
+        self.0.height
+    }
+    fn row_bytes(&self) -> u32 {
+        self.0.row_bytes
+    }
+    fn buffer_id(&self) -> u64 {
+        self.0.buffer_id()
+    }
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+    fn allocation_size(&self) -> u64 {
+        self.0.allocation_size()
+    }
+    fn export_fd(&self) -> Result<std::os::fd::OwnedFd, String> {
+        self.0.export_fd()
+    }
+}
