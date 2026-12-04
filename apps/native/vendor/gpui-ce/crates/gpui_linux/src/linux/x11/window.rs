@@ -278,6 +278,8 @@ pub struct X11WindowState {
     visible: bool,
     hidden: bool,
     active: bool,
+    pub(crate) mapped: bool,
+    pub(crate) activation_pending: bool,
     hovered: bool,
     pub(crate) force_render_after_recovery: bool,
     fullscreen: bool,
@@ -835,6 +837,8 @@ impl X11WindowState {
                 atoms: *atoms,
                 input_handler: None,
                 active: false,
+                mapped: false,
+                activation_pending: false,
                 hovered: false,
                 force_render_after_recovery: false,
                 fullscreen: false,
@@ -1053,6 +1057,28 @@ impl X11Window {
 }
 
 impl X11WindowStatePtr {
+    /// Ask the window manager to activate this window. Pager requests are
+    /// not subject to the focus-stealing prevention some window managers
+    /// apply to application activation requests. GPUI activation is explicit
+    /// (a menu action or a key in the app), so the request is intentional even
+    /// though it uses CURRENT_TIME.
+    pub(crate) fn activate(&self) {
+        let (root, atom) = {
+            let state = self.state.borrow();
+            (state.x_root_window, state.atoms._NET_ACTIVE_WINDOW)
+        };
+        let data = [2, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
+        let message = xproto::ClientMessageEvent::new(32, self.x_window, atom, data);
+        self.xcb
+            .send_event(
+                false,
+                root,
+                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                message,
+            )
+            .log_err();
+        xcb_flush(&self.xcb);
+    }
     pub fn should_close(&self) -> bool {
         let mut cb = self.callbacks.borrow_mut();
         if let Some(mut should_close) = cb.should_close.take() {
@@ -1546,27 +1572,15 @@ impl PlatformWindow for X11Window {
         if token.is_some() {
             return false;
         }
-        // Pager requests are not subject to the focus-stealing prevention
-        // some window managers apply to application activation requests.
-        // GPUI activation is explicit (a menu action or a key in the app),
-        // so the request is intentional even though it uses CURRENT_TIME.
-        let data = [2, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
-        let message = xproto::ClientMessageEvent::new(
-            32,
-            self.0.x_window,
-            self.0.state.borrow().atoms._NET_ACTIVE_WINDOW,
-            data,
-        );
-        self.0
-            .xcb
-            .send_event(
-                false,
-                self.0.state.borrow().x_root_window,
-                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
-                message,
-            )
-            .log_err();
-        xcb_flush(&self.0.xcb);
+        let mut state = self.0.state.borrow_mut();
+        if !state.mapped {
+            // The window manager ignores activation sent before the window is
+            // mapped. Remember explicit activation and send it from MapNotify.
+            state.activation_pending = true;
+            return true;
+        }
+        drop(state);
+        self.0.activate();
         true
     }
 

@@ -807,15 +807,28 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 if let Some(window_ref) = state.windows.get_mut(&event.window) {
                     window_ref.is_mapped = false;
+                    window_ref.window.state.borrow_mut().mapped = false;
                 }
                 state.update_refresh_loop(event.window);
             }
             Event::MapNotify(event) => {
-                let mut state = self.0.borrow_mut();
-                if let Some(window_ref) = state.windows.get_mut(&event.window) {
-                    window_ref.is_mapped = true;
+                let activate = {
+                    let mut state = self.0.borrow_mut();
+                    let activate = if let Some(window_ref) = state.windows.get_mut(&event.window) {
+                        window_ref.is_mapped = true;
+                        let mut window = window_ref.window.state.borrow_mut();
+                        window.mapped = true;
+                        std::mem::take(&mut window.activation_pending)
+                            .then(|| window_ref.window.clone())
+                    } else {
+                        None
+                    };
+                    state.update_refresh_loop(event.window);
+                    activate
+                };
+                if let Some(window) = activate {
+                    window.activate();
                 }
-                state.update_refresh_loop(event.window);
             }
             Event::VisibilityNotify(event) => {
                 let mut state = self.0.borrow_mut();
