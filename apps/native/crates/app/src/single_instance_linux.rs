@@ -193,7 +193,7 @@ pub fn register_scheme(scheme: &str) {
             {
                 return;
             }
-            let Ok(exe) = std::env::current_exe() else {
+            let Some(exe) = launcher() else {
                 return;
             };
             let Some(dir) = applications_dir() else {
@@ -222,6 +222,19 @@ pub fn register_scheme(scheme: &str) {
                     .status();
             }
         });
+}
+
+/// What the desktop should start: the AppImage, the AppDir's `AppRun`
+/// (which sets the library path), or this executable.
+fn launcher() -> Option<PathBuf> {
+    if let Some(image) = std::env::var_os("APPIMAGE").map(PathBuf::from)
+        && image.is_absolute()
+    {
+        return Some(image);
+    }
+    let exe = std::env::current_exe().ok()?;
+    let app_run = exe.parent()?.parent()?.parent()?.join("AppRun");
+    Some(if app_run.is_file() { app_run } else { exe })
 }
 
 fn query_default(mime: &str) -> Option<String> {
