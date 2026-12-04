@@ -1,8 +1,9 @@
 //! A floating pill of quiet actions over a panel (the timeline's change bar
 //! and the card under an opened cut). Linux has no system glass: GPUI draws
-//! the capsule on the floating surface with the menu elevation, a label (and
-//! a quieter second line), and the toolbar's quiet buttons. Text longer than
-//! its room is cut with an ellipsis.
+//! the capsule on the floating surface with the menu elevation (the
+//! translucent floating fill when Reduce Transparency is off), a label (and a
+//! quieter second line), and the toolbar's quiet buttons. Text longer than
+//! its room fades out at its end, as AppKit's glass label does.
 use crate::{kit::Recipes as _, symbol::Weight};
 use gpui::{prelude::*, *};
 use pm_design::{Elevation, Text, Tokens};
@@ -19,6 +20,9 @@ const LEAD: f64 = 14.;
 const SYMBOL_SEGMENT: f64 = 34.;
 /// The narrowest a cut line stands.
 const FADE: f64 = 20.;
+/// The floating fill's alpha over the panel when translucent: nearly solid,
+/// since nothing blurs what shows through.
+const GLASS_ALPHA: u32 = 0xf0;
 /// A two-line card's text block inset, top and bottom.
 const BLOCK_INSET: f64 = 7.;
 
@@ -45,6 +49,8 @@ pub struct GlassBar {
     room: f64,
     /// The text block's width as laid out.
     shown: f64,
+    /// The text is longer than its room: its end fades out.
+    cut: bool,
     size: (f64, f64),
 }
 /// A button was pressed: its index.
@@ -68,6 +74,7 @@ impl GlassBar {
             text: Default::default(),
             room: f64::MAX,
             shown: 0.,
+            cut: false,
             size: (0., 0.),
         };
         let label_role = t.text(Text::Label);
@@ -155,6 +162,7 @@ impl GlassBar {
             .max(control_h + 2. * INSET)
             .max(block + 2. * BLOCK_INSET);
         self.shown = room;
+        self.cut = fitted > room + 0.5;
         self.size = (LEAD + room + LEAD / 2. + controls + INSET, height);
     }
     /// The element's size: the capsule and its margin all round.
@@ -185,10 +193,27 @@ impl Render for GlassBar {
                 .w_full()
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_ellipsis()
                 .child(SharedString::from(text))
         };
+        // Floating glass without a blur: the floating fill a little
+        // see-through (solid under Reduce Transparency).
+        let alpha = if t.translucent() { GLASS_ALPHA } else { 0xff };
+        let fill = rgba((c.floating << 8) | alpha);
+        let fade = self.cut.then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .h_full()
+                .w(px(FADE as f32))
+                .bg(linear_gradient(
+                    90.,
+                    linear_color_stop(rgba(c.floating << 8), 0.),
+                    linear_color_stop(fill, 1.),
+                ))
+        });
         let text = div()
+            .relative()
             .flex()
             .flex_col()
             .flex_none()
@@ -203,7 +228,8 @@ impl Render for GlassBar {
                         .text_size(px(t.typography.minimum))
                         .text_color(rgb(color.unwrap_or(c.secondary))),
                 )
-            });
+            })
+            .children(fade);
         let (ink, pressed) = (c.text, t.translucency.pressed);
         let buttons = self.buttons.iter().enumerate().map(|(index, (button, width))| {
             let name: SharedString = match button {
@@ -253,7 +279,7 @@ impl Render for GlassBar {
                     .pl(px(LEAD as f32))
                     .pr(px(INSET as f32))
                     .gap(px((LEAD / 2.) as f32))
-                    .bg(rgb(c.floating))
+                    .bg(fill)
                     .rounded(px(self.size.1 as f32 / 2.))
                     .elevated(&t, Elevation::Menu)
                     .child(text)

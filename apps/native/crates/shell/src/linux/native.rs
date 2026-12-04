@@ -1167,7 +1167,21 @@ pub fn settings() -> Accessibility {
 pub fn zoom_limit(dimensions: [f64; 2], backing: f64) -> f64 {
     8192. / dimensions[0].max(dimensions[1]).max(1.) / backing.max(1.)
 }
-pub fn window_backdrop(_window: &Window, _tokens: &Tokens) {}
+/// The behind-window blur macOS's translucent windows stand on, where the
+/// compositor offers one (Wayland's KDE blur protocol, which GPUI asks for).
+/// X11 and other compositors keep the opaque ground: see-through without a
+/// blur reads worse than solid.
+pub fn window_backdrop(window: &Window, tokens: &Tokens) {
+    if tokens.translucent() && compositor_blurs() {
+        window.set_background_appearance(gpui::WindowBackgroundAppearance::Blurred);
+    }
+}
+fn compositor_blurs() -> bool {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && std::env::var("XDG_SESSION_TYPE").map_or(true, |s| s == "wayland");
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    wayland && desktop.split(':').any(|d| d.eq_ignore_ascii_case("KDE"))
+}
 pub fn resize_from_top(_window: &Window, _height: f32, _tallest: f32, _cx: &mut App) {}
 pub fn popover_frame(_window: &Window, _tokens: &Tokens) {}
 pub fn editor_frame() -> Option<[f64; 4]> {
