@@ -78,7 +78,13 @@ fn launch(
             ready.set(true);
         }
         if smoke {
-            cx.quit();
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
         }
     });
     Ok(())
