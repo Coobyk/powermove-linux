@@ -368,7 +368,7 @@ pack() {
 }
 pack "$BUNDLE"
 if [ -n "$SYMBOLS" ]; then
-    pack "$BUNDLE-symbols"
+  pack "$BUNDLE-symbols"
   ARTIFACTS+=("$BUNDLE-symbols.tar.gz")
 fi
 if [ "$APPIMAGE_OUT" = 1 ]; then

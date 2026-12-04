@@ -56,10 +56,14 @@ def runpaths(path):
 def resolved(path):
     """{soname: path or None} as the loader resolves it with no LD_LIBRARY_PATH."""
     env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
-    out = subprocess.run(["ldd", str(path)], capture_output=True, text=True, env=env).stdout
+    return parse_ldd(subprocess.run(["ldd", str(path)], capture_output=True, text=True, env=env).stdout)
+
+
+def parse_ldd(out):
     found = {}
     for line in out.splitlines():
-        match = re.match(r"\s*(\S+) => (not found|\S+)", line)
+        # The path may hold spaces; the load address ends the line.
+        match = re.match(r"\s*(\S+) => (not found|.+?)(?: \(0x[0-9a-f]+\))?$", line)
         if match:
             found[match.group(1)] = None if match.group(2) == "not found" else match.group(2)
     return found

@@ -41,6 +41,16 @@ if [ $skip_js = 0 ]; then
   done
 fi
 
+# rusty_v8 publishes no Linux binding or archive for the V8 sandbox, so a
+# Linux feature set that enables it fails in v8's build script with a 404 on
+# a clean target directory (a warm one hides it). Refuse before compiling.
+if (cd "$repo/apps/native" && cargo tree --locked -p pm-native-app -e features,normal,build -i v8 2>/dev/null) | grep -q 'v8_enable_sandbox'; then
+  echo "linux-build.sh: a Linux dependency enables v8/v8_enable_sandbox (pm-runtime-v8 'macos-sandbox')." >&2
+  echo "  Keep that feature under [target.'cfg(target_os = \"macos\")'.dependencies]:" >&2
+  (cd "$repo/apps/native" && cargo tree --locked -p pm-native-app -e features,normal,build -i v8 | grep -B2 -A6 'v8_enable_sandbox' | head -20) >&2
+  exit 1
+fi
+
 echo "==> powermove-native ($profile)"
 (cd "$repo/apps/native" && cargo build --locked "${cargo_profile[@]}" -p pm-native-app --bin powermove-native)
 # Linux V8 comes from upstream prebuilt archives; macos-sandbox is macOS-only.

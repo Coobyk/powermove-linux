@@ -58,6 +58,14 @@ class LinuxBundle(unittest.TestCase):
     def test_bundle_passes_its_audit(self):
         self.assertEqual(self.problems(self.appdir), [])
 
+    def test_ldd_paths_with_spaces(self):
+        libs = audit.parse_ldd(
+            "\tlinux-vdso.so.1 (0x00007ffd)\n"
+            "\tlibavcodec.so.63 => /tmp/pm reloc/usr/lib/libavcodec.so.63 (0x00007f1e)\n"
+            "\tlibgone.so.1 => not found\n"
+            "\t/lib64/ld-linux-x86-64.so.2 (0x00007f1f)\n")
+        self.assertEqual(libs, {"libavcodec.so.63": "/tmp/pm reloc/usr/lib/libavcodec.so.63", "libgone.so.1": None})
+
     def test_layout_and_metadata(self):
         a = self.appdir
         for path in ("AppRun", f"{APP_ID}.desktop", f"{APP_ID}.png", ".DirIcon",

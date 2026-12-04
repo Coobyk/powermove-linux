@@ -58,6 +58,8 @@ without `--features macos-sandbox`: V8 comes from the upstream prebuilt archive
 - GPU: `libvulkan-dev mesa-vulkan-drivers vulkan-tools`
 - audio: `libasound2-dev`
 - bundling: `patchelf`
+- run time: `ffmpeg` (software H.264/HEVC export), `tesseract-ocr tesseract-ocr-eng`
+  (text detection in frames runs the `tesseract` command; without it nothing is found)
 
 Ubuntu 22.04's system FFmpeg (4.4) is too old for `pm-media`; the build uses
 Powermove's pinned LGPL FFmpeg instead. Its first build takes about 10 minutes
@@ -178,11 +180,15 @@ The host supplies (Ubuntu package names):
 - glibc at least as new as the build machine's (`glibc_min` in
   `usr/share/powermove/build-info`). Build on the oldest distribution you support.
 - a Vulkan driver: NVIDIA's proprietary driver, or `mesa-vulkan-drivers`
-- `libxcb1`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libwayland-client0`,
-  `libasound2`, `libfontconfig1`, `libfreetype6`, `libssl3`, `libzstd1`
-- `libva2`, `libva-drm2` when the FFmpeg build had VAAPI enabled
-- file dialogs: `xdg-desktop-portal` with a backend, or `zenity`/`kdialog`
-- secrets: a Secret Service keyring (`gnome-keyring`, KWallet)
+- linked libraries (the packaging audit prints the exact list): `libxcb1`,
+  `libxcb-xkb1`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libasound2`,
+  `libfontconfig1`, `libfreetype6`, `libstdc++6`, `zlib1g`
+- `libwayland-client0` on Wayland (loaded at run time)
+- `libva2`, `libva-drm2`, `libdrm2` when the FFmpeg build had VAAPI enabled
+- file dialogs: `zenity` or `kdialog`
+- `xdg-utils`; `xclip` (X11) or `wl-clipboard` (Wayland); `libnotify-bin` for
+  notifications; `libsecret-tools` and a Secret Service keyring to remember sign-in
+- optional: `tesseract-ocr` and `tesseract-ocr-eng` for text detection in frames
 - optional: NVIDIA's `libnvidia-encode1` for NVENC export, system `ffmpeg` with
   libx264/libx265 for software H.264/HEVC export
 
