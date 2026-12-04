@@ -344,8 +344,16 @@ build_zimg() {
   fi
 }
 
+# NVENC on Linux: headers only. FFmpeg loads libcuda and libnvidia-encode from
+# the NVIDIA driver at run time, so nothing NVIDIA ships is linked.
+build_nvcodec() {
+  [[ "$PLATFORM" == linux ]] || return 0
+  log "install nv-codec-headers"
+  make -C "$(src_of nv-codec-headers)" PREFIX="$PREFIX" LIBDIR=lib install
+}
+
 # Each step in a subshell, so a failed `cd` cannot leak into the next one.
-for step in zlib libvpx opus dav1d svtav1 freetype harfbuzz zimg; do
+for step in zlib libvpx opus dav1d svtav1 freetype harfbuzz zimg nvcodec; do
   ( "build_$step" )
 done
 
@@ -409,6 +417,7 @@ else
   # already builds position-independent code.
   CONFIGURE_FLAGS+=(
     --target-os=linux
+    --enable-ffnvcodec --enable-nvenc
     "$LINUX_EXE_RPATH"
     "$LINUX_SO_RPATH"
     # SVT-AV1's CMake build hands nasm absolute source paths, which become local

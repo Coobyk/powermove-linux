@@ -19,6 +19,7 @@ svt-av1   4.2.0   c7b13c4a84bd3751aa35fcc72be13e6875467e7c2216879251a486e5b1e4e7
 freetype  2.14.3  36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f  freetype-2.14.3      FTL                                LICENSE.TXT,docs/FTL.TXT         https://download.savannah.gnu.org/releases/freetype/freetype-2.14.3.tar.xz
 harfbuzz  14.6.0  d07a007327277708a2a73ae437887cdbaf282937f6d03ca5467723e9099af586  harfbuzz-14.6.0      MIT-Modern-Variant                 COPYING                          https://github.com/harfbuzz/harfbuzz/releases/download/14.6.0/harfbuzz-14.6.0.tar.xz
 zimg      3.0.6   be89390f13a5c9b2388ce0f44a5e89364a20c1c57ce46d382b1fcc3967057577  zimg-release-3.0.6   WTFPL                              COPYING                          https://github.com/sekrit-twc/zimg/archive/refs/tags/release-3.0.6.tar.gz
+nv-codec-headers 13.0.19.0 13da39edb3a40ed9713ae390ca89faa2f1202c9dda869ef306a8d4383e242bee  nv-codec-headers-13.0.19.0  MIT  include/ffnvcodec/nvEncodeAPI.h,include/ffnvcodec/dynlink_loader.h  https://github.com/FFmpeg/nv-codec-headers/releases/download/n13.0.19.0/nv-codec-headers-13.0.19.0.tar.gz
 #
 # Build tool only (runs on the build machine, never shipped):
 meson     1.12.1  ab0a6ca09f8ef70c564c8241fb5a23957886a0b53fb58412b5e07eaf07dba743  meson-1.12.1         Apache-2.0                         COPYING                          https://github.com/mesonbuild/meson/releases/download/1.12.1/meson-1.12.1.tar.gz
