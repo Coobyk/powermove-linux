@@ -1677,9 +1677,9 @@
         const v = (pr?.video ?? [])[0];
         const a = (pr?.audio ?? [])[0];
         let shots = [];
-        // Shots (frames sampled across the file, seconds of decoding) only
-        // when asked for: pm.media.shots, or { shots: true }.
-        if (visual && o.shots === true) {
+        // Shots are part of the compact media read unless a script opts out
+        // with { shots: false }; pm.media.shots remains the explicit read.
+        if (visual && o.shots !== false) {
           try { shots = await shotsOf(m); } catch { shots = []; }
         }
         const width = v?.width ?? 0, height = v?.height ?? 0, rotation = v?.rotation ?? 0;
@@ -3322,6 +3322,12 @@
       // A cut either cuts or says why not: nothing removed is a failure
       // with every range's reason, never a success reading removed: 0 (w258).
       if (!(removed > 0) && !cuts) {
+        // Words can fill the whole asked range once their small padding is
+        // kept. That is a successful no-op with an explicit note, not the
+        // hidden zero-removal failure w258 guarded against.
+        if (!pieces.length && o?.words) {
+          return withHeld({ removed: 0, cuts: 0, clips: [], duration, cutIds: [], snapped: [], held: [], spans: [], edges: [], note: "Only the words asked to keep play in those ranges; nothing outside them is long enough to cut." });
+        }
         const why = [...held.map((h) => `[${h.range[0]}, ${h.range[1]}] held${h.note ? `: ${h.note}` : ""}`), ...skipped.map((k) => `[${Number(k.range[0].toFixed(3))}, ${Number(k.range[1].toFixed(3))}] ${k.why}`)];
         fail(`Nothing was cut. ${why.length ? why.slice(0, 4).join("; ") + (why.length > 4 ? `; and ${why.length - 4} more` : "") : "No clip plays in those ranges."}`);
       }
