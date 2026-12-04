@@ -10,6 +10,7 @@ import {
 import path from "node:path";
 import { prepareReferenceExtension } from "./reference-profile.mjs";
 
+await mkdir("/tmp/pm-extcheck", { recursive: true });
 const root = await mkdtemp("/tmp/pm-extcheck/reference-profile-test-");
 try {
   const input = path.join(root, "input");

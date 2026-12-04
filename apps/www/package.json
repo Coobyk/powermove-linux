@@ -13,7 +13,8 @@
     "preview": "vite preview",
     "precheck": "bun run --cwd ../../packages/player build",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
-    "typecheck": "bun run check"
+    "typecheck": "bun run check",
+    "test": "bun test"
   },
   "dependencies": {
     "@lucide/svelte": "1.45.0",
