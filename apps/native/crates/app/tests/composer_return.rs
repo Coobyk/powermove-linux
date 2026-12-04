@@ -7,17 +7,24 @@
 //! when the app's current event is nil (AppKit drops it once the monitor has
 //! swallowed the key). The composer must read the key it is handling.
 //! A window that is never shown; this binary keeps the main thread.
+#[cfg(target_os = "macos")]
 use gpui_macos::native_text::{NativeTextSlot, TextEvent, TextKind};
+#[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent,
     NSEventModifierFlags as Flags, NSEventType, NSView, NSWindow, NSWindowStyleMask,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
 
+#[cfg(target_os = "macos")]
 const RETURN: u16 = 36;
+#[cfg(target_os = "macos")]
 const KEYPAD_ENTER: u16 = 76;
 
+#[cfg(target_os = "macos")]
 fn key(window: &NSWindow, code: u16, flags: Flags, text: &str, repeat: bool) -> Retained<NSEvent> {
     let text = NSString::from_str(text);
     NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
@@ -38,11 +45,13 @@ fn key(window: &NSWindow, code: u16, flags: Flags, text: &str, repeat: bool) -> 
 /// One key reaching the composer as the shell's replay delivers it: the
 /// editor window's monitor swallowed it, and a run-loop turn later
 /// `sendEvent:` hands it on with the app's current event already gone.
+#[cfg(target_os = "macos")]
 fn press(app: &NSApplication, window: &NSWindow, event: &NSEvent) {
     assert!(app.currentEvent().is_none(), "as at the shell's replay");
     window.sendEvent(event);
 }
 
+#[cfg(target_os = "macos")]
 fn submitted(slot: &NativeTextSlot) -> Vec<String> {
     slot.take_events()
         .into_iter()
@@ -53,11 +62,13 @@ fn submitted(slot: &NativeTextSlot) -> Vec<String> {
         .collect()
 }
 
+#[cfg(target_os = "macos")]
 struct Composer {
     slot: NativeTextSlot,
     field: Retained<NSView>,
 }
 
+#[cfg(target_os = "macos")]
 fn composer(
     window: &NSWindow,
     gpui: &NSView,
@@ -80,6 +91,7 @@ fn composer(
     Composer { slot, field }
 }
 
+#[cfg(target_os = "macos")]
 fn check(name: &str, app: &NSApplication, window: &NSWindow, c: &Composer) {
     let Composer { slot, field } = c;
     let type_text = |text: &str| unsafe {
@@ -198,6 +210,7 @@ fn check(name: &str, app: &NSApplication, window: &NSWindow, c: &Composer) {
     println!("composer_return: {name}: ok");
 }
 
+#[cfg(target_os = "macos")]
 fn main() {
     let mtm = MainThreadMarker::new().expect("the test binary keeps the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -241,3 +254,6 @@ fn main() {
     window.close();
     println!("composer_return: ok");
 }
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}

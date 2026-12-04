@@ -5,7 +5,7 @@
 //! the reviewer (generated test patterns), named by `PM_PROJECT_MEDIA`:
 //! `PM_PROJECT_MEDIA=… PM_PANEL_CAPTURE=… cargo test -p pm-native-app --bin powermove-native capture_project_panel -- --ignored`
 use crate::v4_view::{Natives, SurfaceView};
-use crate::v4_view_tests::{publication, rig_project};
+use crate::v4_view_tests::{assert_project_grid_contiguous, publication, rig_project};
 use gpui::{AppContext, HeadlessAppContext, px, size};
 use pm_builtins::Builtins;
 use pm_design::{Accessibility, Scheme, Tokens};
@@ -387,23 +387,6 @@ fn capture_project_panel() {
             });
         }
     }
-}
-
-pub(crate) fn assert_project_grid_contiguous(model: &[String], first: usize, end: usize, painted: &[String]) {
-    assert!(first <= end && end <= model.len(), "painted range outside model");
-    assert_eq!(painted, &model[first..end], "painted cards must be the contiguous model slice at this scroll offset");
-}
-
-#[test]
-#[should_panic(expected = "painted cards must be the contiguous model slice")]
-fn project_grid_contiguity_rejects_a_skipped_card() {
-    assert_project_grid_contiguous(&["a".into(), "b".into(), "c".into()], 0, 3, &["a".into(), "c".into()]);
-}
-
-#[test]
-#[should_panic(expected = "painted cards must be the contiguous model slice")]
-fn project_grid_contiguity_rejects_a_card_at_the_wrong_position() {
-    assert_project_grid_contiguous(&["a".into(), "b".into(), "c".into()], 1, 3, &["c".into(), "b".into()]);
 }
 
 fn audit_project_grid(
