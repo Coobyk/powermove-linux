@@ -539,7 +539,7 @@ pub fn pasteboard_media() -> Option<PastedMedia> {
     if !files.is_empty() {
         return Some(PastedMedia::Files(files));
     }
-    if let Some((data, kind)) = clipboard_bytes(&["image/png", "image/tiff"]) {
+    if let Some((data, kind)) = clipboard_bytes(&["image/png", "image/jpeg", "image/tiff"]) {
         return Some(PastedMedia::Image {
             data,
             png: kind == "image/png",
@@ -575,7 +575,7 @@ pub(crate) fn agent_pasteboard() -> Option<AgentPaste> {
     if !files.is_empty() {
         return Some(AgentPaste::Files(files));
     }
-    if let Some((data, kind)) = clipboard_bytes(&["image/png", "image/tiff"]) {
+    if let Some((data, kind)) = clipboard_bytes(&["image/png", "image/jpeg", "image/tiff"]) {
         return Some(AgentPaste::Image {
             data,
             png: kind == "image/png",
@@ -585,8 +585,15 @@ pub(crate) fn agent_pasteboard() -> Option<AgentPaste> {
     crate::media::agent_pasted_path(&text).map(|p| AgentPaste::Files(vec![p]))
 }
 
-pub fn tiff_to_png(_tiff: &[u8]) -> Option<Vec<u8>> {
-    None
+/// A copied picture that isn't a PNG (a browser's JPEG; the name is the
+/// Mac pasteboard's TIFF), as a PNG. None when it can't be decoded.
+pub fn tiff_to_png(picture: &[u8]) -> Option<Vec<u8>> {
+    let decoded = image::load_from_memory(picture).ok()?.into_rgba8();
+    let mut png = Vec::new();
+    decoded
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(png)
 }
 
 pub fn has_pasteboard_content() -> bool {
@@ -979,5 +986,21 @@ mod chooser_tests {
             ]
         );
         assert!(super::chooser_paths("\n").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod pasted_picture_tests {
+    #[test]
+    fn a_copied_jpeg_becomes_a_png() {
+        let picture = image::RgbImage::from_pixel(4, 3, image::Rgb([200, 40, 40]));
+        let mut jpeg = Vec::new();
+        picture
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        let png = super::tiff_to_png(&jpeg).unwrap();
+        let back = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert_eq!((back.width(), back.height()), (4, 3));
+        assert!(super::tiff_to_png(b"not a picture").is_none());
     }
 }
