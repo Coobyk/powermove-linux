@@ -1,4 +1,4 @@
-#![cfg_attr(test, recursion_limit = "256")]
+#![cfg_attr(test, recursion_limit = "512")]
 
 // Rust allocations use the system allocator. The bundle launches with
 // `MallocLargeCache=0` (Info.plist LSEnvironment, `packaging/package.py`), so

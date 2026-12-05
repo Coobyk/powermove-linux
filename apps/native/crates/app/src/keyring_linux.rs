@@ -307,4 +307,22 @@ mod tests {
         items.delete("svc", "acct").unwrap();
         assert_eq!(items.read("svc", "acct").unwrap(), None);
     }
+
+    /// Live GNOME Keyring validation: run explicitly with the session bus in
+    /// the environment (`--ignored`). Not part of the suite: CI and headless
+    /// hosts have no keyring.
+    #[test]
+    #[ignore]
+    fn live_secret_service_round_trip() {
+        let dir = profile();
+        let mut service = SecretService::new(dir.path());
+        let bytes = b"live-round-trip";
+        service.write("validation", "live", bytes).expect("write");
+        assert_eq!(
+            service.read("validation", "live").expect("read").as_deref(),
+            Some(&bytes[..])
+        );
+        service.delete("validation", "live").expect("delete");
+        assert_eq!(service.read("validation", "live").expect("read2"), None);
+    }
 }

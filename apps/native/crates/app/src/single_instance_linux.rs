@@ -39,7 +39,10 @@ pub fn socket_path(profile: &Path) -> PathBuf {
     profile.hash(&mut hash);
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .filter(|d| d.is_absolute())
+        // A set-but-missing runtime directory (a session bus or desktop
+        // started outside systemd-logind) can't hold the socket: the
+        // temporary fallback keeps one instance per profile everywhere.
+        .filter(|d| d.is_absolute() && d.is_dir())
         .map(|d| d.join("powermove"))
         .unwrap_or_else(|| {
             std::env::temp_dir().join(format!("powermove-{}", unsafe { libc::getuid() }))
