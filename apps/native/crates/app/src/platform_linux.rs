@@ -1,7 +1,8 @@
 //! Linux implementations of the app platform services. Desktop integration is
-//! deliberately conservative: xdg-open/dbus for documents and folders,
-//! zenity/kdialog for file choosers, and wl-clipboard/xclip when present.
-//! Every chooser is asynchronous, matching the AppKit sheet contract.
+//! deliberately conservative: xdg-open/dbus for documents and folders, the
+//! XDG file-chooser portal first and zenity/kdialog as its fallback, and
+//! wl-clipboard/xclip when present. Every chooser is asynchronous, matching
+//! the AppKit sheet contract.
 
 use std::{
     path::{Path, PathBuf},

@@ -6,12 +6,19 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn available() -> bool {
-    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FOUND.get_or_init(|| {
-        std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path).any(|dir| dir.join("tesseract").is_file())
-        })
-    })
+    static FOUND: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if FOUND.get().is_some() {
+        return true;
+    }
+    // The dependency can be installed while Powermove is open; cache a found
+    // executable, never its earlier absence.
+    let found = std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| dir.join("tesseract").is_file())
+    });
+    if found {
+        let _ = FOUND.set(());
+    }
+    found
 }
 
 /// The lines of text in one RGBA8 frame: each line's text and its box
