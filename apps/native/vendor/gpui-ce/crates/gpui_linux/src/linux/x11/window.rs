@@ -9,7 +9,7 @@ use gpui::{
     Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
     WindowDecorations, WindowKind, WindowParams, popup::PopupNotSupportedError, px,
 };
-use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
+use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 
 use collections::FxHashSet;
 use gpui_util::{ResultExt, maybe};
@@ -20,6 +20,7 @@ use x11rb::{
     errors::ConnectionError,
     properties::{WmHints, WmSizeHints},
     protocol::{
+        randr,
         sync,
         xinput::{self, ConnectionExt as _},
         xproto::{self, ClientMessageEvent, ConnectionExt, TranslateCoordinatesReply},
@@ -166,6 +167,24 @@ struct VisualSet {
     transparent: Option<Visual>,
     root: u32,
     black_pixel: u32,
+}
+
+/// True when no X randr provider exists: the server has no GPU scanout at
+/// all (Xvfb-style virtual servers, nested Xephyr), so every windowed present
+/// is a CPU copy into a memory framebuffer regardless. Vsync is meaningless
+/// there — worse, the driver's FIFO fallback paces frames by spinning on the
+/// clock (~18% of a core measured) — so windows should present immediately.
+/// Real desktops always have at least one provider and keep FIFO.
+fn scanoutless_server(xcb: &XCBConnection, screen_index: usize) -> bool {
+    let root = xcb.setup().roots[screen_index].root;
+    let providers = randr::ConnectionExt::randr_get_providers(xcb, root)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| reply.providers);
+    match providers {
+        Some(providers) => providers.is_empty(),
+        None => false,
+    }
 }
 
 fn find_visuals(xcb: &XCBConnection, screen_index: usize) -> VisualSet {
@@ -765,7 +784,11 @@ impl X11WindowState {
                     // If the window appearance changes, then the renderer will get updated
                     // too
                     transparent: false,
-                    preferred_present_mode: None,
+                    preferred_present_mode: if scanoutless_server(xcb, x_screen_index) {
+                        Some(wgpu::PresentMode::Immediate)
+                    } else {
+                        None
+                    },
                 };
                 WgpuRenderer::new(
                     gpu_context,
