@@ -413,6 +413,17 @@ fn single_instance_linux_link(_: &str) -> bool {
     false
 }
 fn main() -> Result<()> {
+    // glibc arenas pin freed memory per thread; playback threads otherwise
+    // grow RSS linearly forever. Two arenas keep retention flat (validated:
+    // ~190 KB/frame growth with the default, flat with MALLOC_ARENA_MAX=2).
+    #[cfg(target_os = "linux")]
+    unsafe {
+        unsafe extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const M_ARENA_MAX: std::ffi::c_int = -8;
+        mallopt(M_ARENA_MAX, 2);
+    }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // First, before anything is opened: a development build never starts
     // without a profile of its own (`profile_refusal`).
