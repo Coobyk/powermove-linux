@@ -1762,7 +1762,7 @@ pub fn capture_agent_picker(
     None
 }
 pub fn opens_in_place(command: &str) -> bool {
-    matches!(command, "openProject" | "newProject")
+    matches!(command, "palette" | "openProject" | "newProject")
 }
 pub fn document_subtitle(edited: bool, saving: bool) -> &'static str {
     if saving {

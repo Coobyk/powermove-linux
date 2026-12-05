@@ -136,11 +136,16 @@ impl SecretService {
     }
 }
 fn keyring() -> Result<&'static oo7::Keyring, StoreError> {
-    static KEYRING: std::sync::OnceLock<Option<oo7::Keyring>> = std::sync::OnceLock::new();
-    KEYRING
-        .get_or_init(|| futures_lite::future::block_on(oo7::Keyring::new()).ok())
-        .as_ref()
-        .ok_or(StoreError::Unavailable)
+    static KEYRING: std::sync::OnceLock<oo7::Keyring> = std::sync::OnceLock::new();
+    if let Some(keyring) = KEYRING.get() {
+        return Ok(keyring);
+    }
+    // Secret Service is D-Bus activated and can appear after Powermove starts
+    // (a desktop keyring starting with the session, or a person unlocking it
+    // later). Cache a working connection, but never cache its earlier absence.
+    let keyring = futures_lite::future::block_on(oo7::Keyring::new()).map_err(|_| StoreError::Unavailable)?;
+    let _ = KEYRING.set(keyring);
+    KEYRING.get().ok_or(StoreError::Unavailable)
 }
 fn failed(e: oo7::Error) -> StoreError {
     StoreError::Failed(format!("The keyring refused ({e})"))

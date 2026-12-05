@@ -1,6 +1,6 @@
 # W1 — shipped keyboard map
 
-Baseline: `v1.2.0` (`07ed5fa17ee640659cb075f9cad1af2095011d60`). **195 registered binding entries: 194 from keymap-default plus 1 from viewer.** Cmd and Ctrl aliases are separate rows. Native menu equivalents and focus-local keys are separate tables below and are not added to that registry count. Runtime user-extension bindings are unbounded; the registration/override/decline contract is tested in W010 and W040.
+Baseline: `v1.2.0` (`07ed5fa17ee640659cb075f9cad1af2095011d60`). **197 registered binding entries: 196 from keymap-default plus 1 from viewer.** Cmd and Ctrl aliases are separate rows. Native menu equivalents and focus-local keys are separate tables below and are not added to that registry count. Runtime user-extension bindings are unbounded; the registration/override/decline contract is tested in W010 and W040.
 
 Extraction: expand every loop/push in the frozen `keymap.ts`, then include the only other shipped production `api.keybindings.bind` call (`viewer/index.ts:50`). A repository-wide registration search excludes tests and fixture contributions. Command display hints in `shortcuts.ts` are not bindings. No app build or execution is implied.
 
@@ -180,7 +180,7 @@ Chord normalization: modifiers canonicalize as cmd+ctrl+alt+shift+key; aliases i
 | K164 | q | toolShape | [] | 100 | no | no | no | W048 | `v1.2.0:apps/desktop/src/extensions/keymap-default/keymap.ts:L162` |
 | K165 | shift+q | toolShape | [] | 100 | no | no | no | W048 | `v1.2.0:apps/desktop/src/extensions/keymap-default/keymap.ts:L162` |
 | K166 | g | toolPen | [] | 100 | no | no | no | W048 | `v1.2.0:apps/desktop/src/extensions/keymap-default/keymap.ts:L162` |
-| K167 | shift+g | toolPen | [] | 100 | no | no | no | W048 | `v1.2.0:apps/desktop/src/extensions/keymap-default/keymap.ts:L162` |
+| K167 | shift+g | vector.ghosts | [] | 100 | no | no | no | W048 | `v1.2.0:apps/desktop/src/extensions/keymap-default/keymap.ts:L162` |
 | K168 | b | workIn | [] | 100 | no | no | no | W052 | `v1.2.0:apps/desktop/src/extensions/keymap-default/keymap.ts:L163` |
 | K169 | shift+b | workIn | [] | 100 | no | no | no | W052 | `v1.2.0:apps/desktop/src/extensions/keymap-default/keymap.ts:L163` |
 | K170 | n | workOut | [] | 100 | no | no | no | W052 | `v1.2.0:apps/desktop/src/extensions/keymap-default/keymap.ts:L163` |
@@ -209,6 +209,8 @@ Chord normalization: modifiers canonicalize as cmd+ctrl+alt+shift+key; aliases i
 | K193 | ctrl+&#96; | timeline.revealAll | [] | 100 | no | no | no | W060 | `v1.2.0:apps/desktop/src/extensions/keymap-default/keymap.ts:L175` |
 | K194 | escape | blurField | [] | 50 | yes | no | no | W010 | `v1.2.0:apps/desktop/src/extensions/keymap-default/keymap.ts:L183` |
 | K195 | enter | text.editSelected | [] | 0 | no | no | no | W049 | `v1.2.0:apps/desktop/src/extensions/viewer/index.ts:L50` |
+| K196 | &#96; | maximizePanel | [] | 100 | no | no | no | W060 | native continuation of the frozen registry |
+| K197 | m | toggleLayerStrips | [] | 90 | no | no | no | W060 | native continuation of the frozen registry |
 
 ## Native menu equivalents
 
