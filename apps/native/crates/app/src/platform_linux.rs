@@ -1160,3 +1160,15 @@ mod pasted_picture_tests {
         assert!(super::tiff_to_png(b"not a picture").is_none());
     }
 }
+
+#[cfg(test)]
+mod same_window_tests {
+    #[test]
+    fn same_window_compares_window_identity_not_token_allocations() {
+        let a = pm_shell::NativeWindow::new("one").with_xid(42);
+        let b = pm_shell::NativeWindow::new("one").with_xid(42);
+        let c = pm_shell::NativeWindow::new("one").with_xid(43);
+        assert!(crate::platform::same_window(&a, &b));
+        assert!(!crate::platform::same_window(&a, &c));
+    }
+}

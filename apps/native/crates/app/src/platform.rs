@@ -30,6 +30,24 @@ pub type Retained<T> = std::sync::Arc<T>;
 #[cfg(not(target_os = "macos"))]
 pub use pm_shell::NativeWindow as NSWindow;
 
+/// Whether two retained native-window tokens denote the same window. macOS
+/// tokens are object identity; Linux tokens are lightweight lookups and must
+/// compare the carried window identity instead.
+#[cfg(target_os = "macos")]
+pub fn same_window(a: &NSWindow, b: &NSWindow) -> bool {
+    std::ptr::eq(a, b)
+}
+/// Whether two retained native-window tokens denote the same window. macOS
+/// tokens are object identity; Linux tokens are lightweight lookups and must
+/// compare the carried window identity instead.
+#[cfg(not(target_os = "macos"))]
+pub fn same_window(a: &NSWindow, b: &NSWindow) -> bool {
+    match (a.xid(), b.xid()) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.id() == b.id(),
+    }
+}
+
 /// Linux native views are GPUI scene nodes rather than Objective-C objects.
 #[cfg(not(target_os = "macos"))]
 #[derive(Clone, Debug, Default)]
