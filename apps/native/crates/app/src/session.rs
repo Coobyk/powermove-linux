@@ -5954,6 +5954,28 @@ impl Controller {
                 let Some(published) = self.published.clone() else {
                     return false;
                 };
+                // A context menu names the selection it was opened on. Applying
+                // that right-click selection is asynchronous, so a fast click can
+                // otherwise pre-compose the layers selected before the menu.
+                let ids = cmd
+                    .args
+                    .first()
+                    .and_then(serde_json::Value::as_array)
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|ids| !ids.is_empty());
+                let published = match ids {
+                    Some(ids) => {
+                        let mut scoped = (*published).clone();
+                        scoped.selection = pm_kernel::Selection::from_parts(ids, vec![], None);
+                        std::sync::Arc::new(scoped)
+                    }
+                    None => published,
+                };
                 let Some(draft) = crate::layer_commands::precompose_draft(&published) else {
                     return false;
                 };

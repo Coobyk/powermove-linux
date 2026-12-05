@@ -467,6 +467,11 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
             "Delete"
         ]
     );
+    // The row carries the selection it was opened on: right-clicking an
+    // unselected layer must not race the asynchronous selection edit.
+    let rows = menu(&desk, "b", 1.);
+    let precompose = rows.iter().find(|row| row["label"] == "Pre-compose…").unwrap();
+    assert_eq!(precompose["args"], serde_json::json!([["b"]]));
     assert_eq!(
         child_labels(&menu(&desk, "a", 1.), "Move to Group"),
         ["Outside Groups", "g"]
