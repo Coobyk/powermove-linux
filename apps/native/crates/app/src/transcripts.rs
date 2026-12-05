@@ -558,20 +558,11 @@ impl Transcripts {
             std::fs::metadata(path)?;
             return Ok(format!("obj-{}", safe(name)));
         }
+        // The content bytes are part of the cache key. Metadata alone cannot
+        // memoize them: a fast same-length rewrite can keep the same mtime
+        // granularity and inode, and must still earn a new transcript.
         let stamp = stamp(path)?;
-        if let Some(content) = self.state().memo.get(&stamp) {
-            return Ok(content.clone());
-        }
-        let content = fingerprint(path, &stamp)?;
-        // Changed while it was read: not remembered.
-        if self::stamp(path).ok().as_ref() == Some(&stamp) {
-            let mut state = self.state();
-            if state.memo.len() > 50_000 {
-                state.memo.clear();
-            }
-            state.memo.insert(stamp, content.clone());
-        }
-        Ok(content)
+        fingerprint(path, &stamp)
     }
     fn file(&self, key: &str) -> PathBuf {
         self.root.join(format!("{key}.json"))
