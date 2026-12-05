@@ -1124,6 +1124,19 @@ impl TimelineSurface {
         if let Some(tool) = tool {
             self.show_tool(tool, cx);
         }
+        // Like the tool, the Layers/Tracks mode decides what the very next
+        // pointer or key input means. Show that choice in this surface at
+        // once; the queued model command remains the ordered source of truth.
+        let mode = match id {
+            "timeline.mode:layers" => Some(TimelineMode::Layers),
+            "timeline.mode:tracks" => Some(TimelineMode::Tracks),
+            "timeline.toggleMode" => Some(if self.model.mode == TimelineMode::Layers { TimelineMode::Tracks } else { TimelineMode::Layers }),
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            Arc::make_mut(&mut self.model).mode = mode;
+            cx.notify();
+        }
         self.queue.push_back(Job::Command {
             id: id.into(),
             time,
