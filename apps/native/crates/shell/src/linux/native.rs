@@ -727,16 +727,39 @@ pub struct Host {
 
 impl Host {
     pub fn install(
-        _window: &Window,
+        window: &Window,
         tokens: Tokens,
     ) -> (Rc<RefCell<Self>>, async_channel::Receiver<Command>) {
+        use raw_window_handle::HasWindowHandle;
         let (sender, receiver) = async_channel::unbounded();
         let layer = ViewerLayer::new();
         let mut gpui = NativeView::default();
         gpui.set_layer(layer.clone());
+        // The identity token the app layer's `ns_window` derives for this same
+        // GPUI window: sheets and dialogs find their owner by comparing it.
+        // A synthetic id here never matches a real window, so every sheet
+        // owner lookup silently failed.
+        let native = {
+            let raw = HasWindowHandle::window_handle(window).ok().map(|h| h.as_raw());
+            let xid = match raw {
+                Some(raw_window_handle::RawWindowHandle::Xlib(handle)) => Some(handle.window),
+                Some(raw_window_handle::RawWindowHandle::Xcb(handle)) => {
+                    Some(u64::from(handle.window.get()))
+                }
+                _ => None,
+            };
+            let id = raw
+                .map(|r| format!("{r:?}"))
+                .unwrap_or_else(|| format!("editor-{}", layer.id()));
+            let native = NativeWindow::new(id);
+            match xid {
+                Some(xid) => native.with_xid(xid),
+                None => native,
+            }
+        };
         let host = Self {
             viewer_label: RefCell::default(),
-            window: std::sync::Arc::new(NativeWindow::new(format!("editor-{}", layer.id()))),
+            window: std::sync::Arc::new(native),
             gpui,
             viewer_rect: Default::default(),
             viewer_split: Cell::new(1),

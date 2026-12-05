@@ -16,6 +16,7 @@ pm-telemetry = { path = "../telemetry" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+raw-window-handle = "0.6"
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_macos = { package = "gpui_ce_macos", path = "../../vendor/gpui-ce/crates/gpui_macos", features = ["frame-capture"] }
 metal = "0.33"
@@ -25,7 +26,6 @@ objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 objc2-quartz-core = "0.3"
 block2 = "0.6"
-raw-window-handle = "0.6"
 core-graphics = "0.24"
 [target.'cfg(target_os = "linux")'.dependencies]
 pm-compat-host = { path = "../compat-host" }
