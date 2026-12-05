@@ -1737,18 +1737,38 @@ pub fn agent_menu_windows<W>(_window: &W) -> Vec<usize> {
     vec![]
 }
 pub fn project_menu_entries(current: &str, recent: &[(String, String)]) -> Vec<MenuEntry> {
-    let mut entries = vec![MenuEntry::item("Close Project", "closeProject")];
-    entries.extend(recent.iter().take(PROJECT_MENU_RECENT).map(|(id, name)| {
-        MenuEntry::item(
-            if id == current {
-                format!("✓ {name}")
-            } else {
-                name.clone()
-            },
-            format!("openProject:{id}"),
-        )
-    }));
-    entries
+    let mut items = vec![
+        MenuEntry::item("Home", "projects"),
+        MenuEntry::item("Open…", "open"),
+        MenuEntry::item("New Project", "newProject"),
+        MenuEntry::item("New Window", "newWindow"),
+    ];
+    let others: Vec<&(String, String)> = recent
+        .iter()
+        .filter(|(_, name)| name != current)
+        .take(PROJECT_MENU_RECENT)
+        .collect();
+    if !others.is_empty() {
+        items.push(MenuEntry::separator());
+        items.push(MenuEntry {
+            enabled: false,
+            ..MenuEntry::item("Recent", "")
+        });
+        for (id, name) in others {
+            items.push(MenuEntry::item(
+                name.clone(),
+                format!("openRecentProject:{id}"),
+            ));
+        }
+    }
+    items.extend([
+        MenuEntry::separator(),
+        MenuEntry::item("Rename Project…", "renameProject"),
+        MenuEntry::item("Show in Finder", "revealProject"),
+        MenuEntry::separator(),
+        MenuEntry::item("Close Project", "closeProject"),
+    ]);
+    items
 }
 
 #[doc(hidden)]
