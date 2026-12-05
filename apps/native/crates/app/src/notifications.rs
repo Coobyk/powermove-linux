@@ -27,8 +27,14 @@ mod linux {
 
     /// Authorized while a notification service answers on the session bus.
     pub fn status() -> Authorization {
-        static SERVER: OnceLock<bool> = OnceLock::new();
-        if *SERVER.get_or_init(|| notify_rust::get_server_information().is_ok()) {
+        static SERVER: OnceLock<()> = OnceLock::new();
+        if SERVER.get().is_some() {
+            return Authorization::Authorized;
+        }
+        // The service is D-Bus activated and can appear after Powermove starts;
+        // cache a working answer, never its earlier absence.
+        if notify_rust::get_server_information().is_ok() {
+            let _ = SERVER.set(());
             Authorization::Authorized
         } else {
             Authorization::Unavailable
