@@ -1272,36 +1272,52 @@ impl SheetView {
                 let stop = Stop::Radio(id.clone());
                 let (handle, ring) = self.ring(&stop, window);
                 let diameter = self.layout.field as f32 * 0.62;
-                self.labelled(
-                    label,
-                    div().flex().justify_end().child(
+                let label_stop = stop.clone();
+                let control = div()
+                    .id(SharedString::from(format!("radio-{id}")))
+                    .track_focus(&handle)
+                    .role(Role::RadioButton)
+                    .aria_label(SharedString::from(label.clone()))
+                    .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                    .aria_disabled(!enabled)
+                    .size(px(diameter))
+                    .p(px(2.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(ring)
+                    .bg(if on { rgb(t.colors.accent).into() } else { pm_shell::kit::ink(t.colors.text, t.translucency.hover * 2.) })
+                    .when(!enabled, |d| d.opacity(0.45))
+                    .when(on, |d| d.child(div().size(px((diameter - 8.).max(2.))).rounded_full().bg(rgb(0xFFFFFF))))
+                    .when(enabled, |d| {
+                        d.on_click(cx.listener(move |this, _, window, cx| {
+                            this.focus_stop(&stop, window, cx);
+                            this.activate(&stop, cx);
+                        }))
+                    });
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(self.layout.gap as f32))
+                    .min_h(px(self.layout.row as f32))
+                    .child(control)
+                    .child(
                         div()
-                            .id(SharedString::from(format!("radio-{id}")))
-                            .track_focus(&handle)
-                            .role(Role::RadioButton)
-                            .aria_label(SharedString::from(label.clone()))
-                            .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                            .aria_disabled(!enabled)
-                            .size(px(diameter))
-                            .p(px(2.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(ring)
-                            .bg(if on { rgb(t.colors.accent).into() } else { pm_shell::kit::ink(t.colors.text, t.translucency.hover * 2.) })
+                            .id(SharedString::from(format!("radio-label-{id}")))
+                            .flex_1()
+                            .text_color(rgb(t.colors.text))
                             .when(!enabled, |d| d.opacity(0.45))
-                            .when(on, |d| d.child(div().size(px((diameter - 8.).max(2.))).rounded_full().bg(rgb(0xFFFFFF))))
+                            .child(SharedString::from(label.clone()))
                             .when(enabled, |d| {
                                 d.on_click(cx.listener(move |this, _, window, cx| {
-                                    this.focus_stop(&stop, window, cx);
-                                    this.activate(&stop, cx);
+                                    this.focus_stop(&label_stop, window, cx);
+                                    this.activate(&label_stop, cx);
                                 }))
                             }),
-                    ),
-                )
-                .into_any_element()
+                    )
+                    .into_any_element()
             }
             Row::Popup { id, label } => {
                 let popup = self.popup(id, label, window, cx);
