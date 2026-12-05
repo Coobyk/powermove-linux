@@ -2938,10 +2938,24 @@ fn renderer_identity() -> &'static str {
         {
             return format!("pinned {pinned}");
         }
+        // Streaming, not one `fs::read`: the bundle binary is hundreds of
+        // megabytes and one-shotting it was the process's peak allocation.
         let digest = std::env::current_exe()
             .ok()
-            .and_then(|exe| std::fs::read(exe).ok())
-            .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
+            .and_then(|exe| {
+                use std::io::Read;
+                let mut file = std::fs::File::open(exe).ok()?;
+                let mut hash = blake3::Hasher::new();
+                let mut buf = [0u8; 1 << 20];
+                loop {
+                    match file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => { hash.update(&buf[..n]); }
+                        Err(_) => return None,
+                    }
+                }
+                Some(hash.finalize().to_hex().to_string())
+            })
             .unwrap_or_else(|| format!("unknown-{}", std::process::id()));
         format!("powermove-native {digest}")
     })
