@@ -102,6 +102,8 @@ harness = false
 name = "pm-corpus"
 path = "../../../../tools/corpus/main.rs"
 
+[dev-dependencies.pm-aero-core]
+path = "../aero-core"
 [dev-dependencies.gpui]
 package = "gpui-ce"
 path = "../../vendor/gpui-ce/crates/gpui"
