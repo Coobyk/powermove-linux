@@ -1106,7 +1106,9 @@ mod tests {
         model
     }
     fn wait(store: &Store, id: &str) {
-        for _ in 0..500 {
+        // Up to 30 s: a debug build under a parallel test run can take more
+        // than 5 s to hash a 3 MB download.
+        for _ in 0..3000 {
             if store.status()["models"][0]["state"] != "downloading" {
                 return;
             }

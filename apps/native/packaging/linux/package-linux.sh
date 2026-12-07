@@ -13,6 +13,7 @@
 #                    [--version X.Y.Z] [--arch x86_64|aarch64]
 #                    [--icon icon.png]... [--out DIR | --dir APPDIR] [--dev]
 #                    [--transcribe DIR | --transcribe-lane cpu-vulkan|cuda | --no-transcribe]
+#                    [--transcribe-cuda | --transcribe-cuda-dir DIR]
 #
 # Helpers are taken from --helpers (default: next to --native) and are required.
 # --ffmpeg defaults to $PM_FFMPEG_DIR, then ~/.cache/powermove-engine/ffmpeg/out.
@@ -22,7 +23,10 @@
 # --transcribe defaults to $PM_TRANSCRIBE_RUNTIME, else the pinned transcribe.cpp
 # runtime (packaging/linux/transcribe-runtime.json, lane cpu-vulkan) fetched
 # digest-checked into ~/.cache/powermove-engine/transcribe by
-# apps/native/scripts/linux-transcribe-runtime.sh.
+# apps/native/scripts/linux-transcribe-runtime.sh. --transcribe-cuda also
+# bundles the pinned CUDA lane (or --transcribe-cuda-dir DIR) in
+# usr/Resources/transcribe-cuda, which the app loads only when the NVIDIA
+# driver and CUDA 12 runtime and cuBLAS load.
 #
 # Layout (mirrors Powermove.app/Contents/{MacOS,Resources} for the app's
 # exe-relative lookups):
@@ -52,8 +56,10 @@ LIBS=()
 TRANSCRIBE_DIR="${PM_TRANSCRIBE_RUNTIME:-}"
 TRANSCRIBE_LANE="cpu-vulkan"
 WITH_TRANSCRIBE=1
+TRANSCRIBE_CUDA_DIR=""
+WITH_TRANSCRIBE_CUDA=0
 
-usage() { sed -n '2,34p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,36p' "$0"; exit "${1:-0}"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -71,6 +77,8 @@ while [ $# -gt 0 ]; do
     --no-ffmpeg) WITH_FFMPEG=0; shift ;;
     --transcribe) TRANSCRIBE_DIR="$2"; shift 2 ;;
     --transcribe-lane) TRANSCRIBE_LANE="$2"; shift 2 ;;
+    --transcribe-cuda) WITH_TRANSCRIBE_CUDA=1; shift ;;
+    --transcribe-cuda-dir) TRANSCRIBE_CUDA_DIR="$2"; WITH_TRANSCRIBE_CUDA=1; shift 2 ;;
     --no-transcribe) WITH_TRANSCRIBE=0; shift ;;
     --no-rpath) SET_RPATH=0; shift ;;
     -h|--help) usage 0 ;;
@@ -171,6 +179,20 @@ if [ "$WITH_TRANSCRIBE" = 1 ]; then
     [ -e "$lib" ] && cp "$lib" "$STAGE/usr/Resources/transcribe/"
   done
   [ -d "$TRANSCRIBE_DIR/licenses" ] && cp -R "$TRANSCRIBE_DIR/licenses" "$STAGE/usr/Resources/transcribe/"
+  # The CUDA lane goes beside it in transcribe-cuda; the app takes it only
+  # when the NVIDIA driver and CUDA 12 libraries load, else the default runtime.
+  if [ -z "$TRANSCRIBE_CUDA_DIR" ] && [ "$WITH_TRANSCRIBE_CUDA" = 1 ]; then
+    TRANSCRIBE_CUDA_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/powermove-engine/transcribe/0.3.1-cuda-$ARCH"
+    PM_TRANSCRIBE_ARCH="$ARCH" "$ROOT/apps/native/scripts/linux-transcribe-runtime.sh" \
+      "$TRANSCRIBE_CUDA_DIR" cuda >/dev/null
+  fi
+  if [ -n "$TRANSCRIBE_CUDA_DIR" ]; then
+    [ -f "$TRANSCRIBE_CUDA_DIR/libggml-cuda.so" ] \
+      || { echo "error: no CUDA transcribe.cpp runtime in $TRANSCRIBE_CUDA_DIR" >&2; exit 1; }
+    mkdir -p "$STAGE/usr/Resources/transcribe-cuda"
+    cp "$TRANSCRIBE_CUDA_DIR/contract.json" "$TRANSCRIBE_CUDA_DIR"/*.so "$STAGE/usr/Resources/transcribe-cuda/"
+    [ -d "$TRANSCRIBE_CUDA_DIR/licenses" ] && cp -R "$TRANSCRIBE_CUDA_DIR/licenses" "$STAGE/usr/Resources/transcribe-cuda/"
+  fi
 else
   echo "note: --no-transcribe; Generate Captions will say its runtime is missing." >&2
 fi

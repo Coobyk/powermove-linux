@@ -196,7 +196,15 @@ fn complete(dir: &Path) -> bool {
     dir.join("contract.json").is_file() && dir.join(library_name()).is_file()
 }
 fn push(out: &mut Vec<PathBuf>, dir: PathBuf) {
-    for dir in [dir.clone(), dir.join("transcribe")] {
+    #[cfg(target_os = "linux")]
+    let dirs = [
+        dir.clone(),
+        dir.join("transcribe-cuda"),
+        dir.join("transcribe"),
+    ];
+    #[cfg(not(target_os = "linux"))]
+    let dirs = [dir.clone(), dir.join("transcribe")];
+    for dir in dirs {
         if !out.contains(&dir) {
             out.push(dir);
         }
@@ -250,6 +258,131 @@ pub fn candidate_dirs_from(
     }
     out
 }
+/// Whether `dir` is the CUDA lane (it ships `libggml-cuda.so`). That lane's
+/// CPU fallback is ggml's baseline x86-64 build, so it is only worth taking
+/// when CUDA itself will start.
+#[cfg(target_os = "linux")]
+pub fn is_cuda_lane(dir: &Path) -> bool {
+    dir.join("libggml-cuda.so").is_file()
+}
+/// The runtime to load from complete folders in preference order: the first
+/// CUDA lane whose CUDA libraries resolve (unless the CPU or Vulkan is asked
+/// for by name), else the first other runtime, else the first at all.
+#[cfg(target_os = "linux")]
+pub fn choose(
+    dirs: impl IntoIterator<Item = PathBuf>,
+    request: c_int,
+    cuda_ready: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| complete(d)).collect();
+    let wants_cuda = matches!(request, BACKEND_AUTO | 5);
+    if wants_cuda && let Some(dir) = dirs.iter().find(|d| is_cuda_lane(d) && cuda_ready(d)) {
+        return Some(dir.clone());
+    }
+    dirs.iter()
+        .find(|d| !is_cuda_lane(d))
+        .or(dirs.first())
+        .cloned()
+}
+/// [`choose`] for this process: `PM_TRANSCRIBE_BACKEND` and [`cuda::ready`].
+#[cfg(target_os = "linux")]
+pub fn choose_here(dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    choose(
+        dirs,
+        backend_request(std::env::var("PM_TRANSCRIBE_BACKEND").ok().as_deref()),
+        cuda::ready,
+    )
+}
+/// The CUDA 12 user-space libraries the CUDA lane's `libggml-cuda.so` links
+/// against. ggml opens that module from its own folder, so libraries in a
+/// CUDA toolkit or a Python wheel off the loader path would leave it
+/// unloadable; they are loaded globally first, which satisfies its
+/// dependencies by soname.
+#[cfg(target_os = "linux")]
+pub mod cuda {
+    use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Mutex, OnceLock},
+    };
+    /// In load order (cuBLAS needs cuBLASLt).
+    pub const LIBRARIES: [&str; 3] = ["libcudart.so.12", "libcublasLt.so.12", "libcublas.so.12"];
+    /// Folders searched before the loader's own path: `PM_CUDA_LIBRARY_PATH`,
+    /// the runtime folder, then the CUDA 12 toolkit's usual homes.
+    pub fn search_dirs(runtime: &Path, env: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = env
+            .map(|v| std::env::split_paths(v).collect())
+            .unwrap_or_default();
+        out.push(runtime.to_path_buf());
+        out.push("/usr/local/cuda/lib64".into());
+        out.push("/usr/local/cuda/targets/x86_64-linux/lib".into());
+        out.push("/usr/local/cuda/targets/sbsa-linux/lib".into());
+        let mut versioned: Vec<PathBuf> = std::fs::read_dir("/usr/local")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("cuda-12"))
+            })
+            .map(|p| p.join("lib64"))
+            .collect();
+        versioned.sort();
+        out.extend(versioned.into_iter().rev());
+        out
+    }
+    fn open(name: &str, dirs: &[PathBuf]) -> Result<Library, String> {
+        let mut last = None;
+        for path in dirs.iter().map(|d| d.join(name)).filter(|p| p.is_file()) {
+            // SAFETY: a CUDA runtime library; its initialisers only register
+            // with the driver.
+            match unsafe { Library::open(Some(&path), RTLD_NOW | RTLD_GLOBAL) } {
+                Ok(lib) => return Ok(lib),
+                Err(e) => last = Some(e.to_string()),
+            }
+        }
+        // SAFETY: as above, from the loader's own search path.
+        unsafe { Library::open(Some(name), RTLD_NOW | RTLD_GLOBAL) }
+            .map_err(|e| last.unwrap_or_else(|| e.to_string()))
+    }
+    /// Loads the NVIDIA driver and the CUDA libraries for `runtime`, or says
+    /// which is missing. Loaded libraries stay for the process.
+    pub fn preload(runtime: &Path) -> Result<(), String> {
+        static KEPT: Mutex<Vec<Library>> = Mutex::new(vec![]);
+        let dirs = search_dirs(runtime, std::env::var_os("PM_CUDA_LIBRARY_PATH").as_deref());
+        let mut libs = vec![
+            open("libcuda.so.1", &[]).map_err(|_| "no NVIDIA driver (libcuda.so.1)".to_string())?,
+        ];
+        for name in LIBRARIES {
+            libs.push(open(name, &dirs).map_err(|e| format!("{name} is missing ({e})"))?);
+        }
+        KEPT.lock().unwrap_or_else(|e| e.into_inner()).extend(libs);
+        Ok(())
+    }
+    /// [`preload`] once per process, logging why CUDA is unavailable.
+    pub fn ready(runtime: &Path) -> bool {
+        static READY: OnceLock<Mutex<Vec<(PathBuf, bool)>>> = OnceLock::new();
+        let seen = READY.get_or_init(Default::default);
+        let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, ok)) = seen.iter().find(|(d, _)| d == runtime) {
+            return *ok;
+        }
+        let ok = match preload(runtime) {
+            Ok(()) => true,
+            Err(why) => {
+                eprintln!(
+                    "transcribe: CUDA runtime at {} not used: {why}",
+                    runtime.display()
+                );
+                false
+            }
+        };
+        seen.push((runtime.to_path_buf(), ok));
+        ok
+    }
+}
 /// [`candidate_dirs_from`] for this process and user.
 pub fn candidate_dirs() -> Vec<PathBuf> {
     candidate_dirs_from(
@@ -258,18 +391,22 @@ pub fn candidate_dirs() -> Vec<PathBuf> {
         std::env::var_os("LD_LIBRARY_PATH").as_deref(),
     )
 }
-/// The first complete runtime folder of [`candidate_dirs`].
+/// The runtime folder of [`candidate_dirs`] to load: on Linux by
+/// [`choose_here`], elsewhere the first complete one.
 pub fn discovered_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    return choose_here(candidate_dirs());
+    #[cfg(not(target_os = "linux"))]
     candidate_dirs().into_iter().find(|d| complete(d))
 }
 impl Runtime {
     /// Load the first complete discovered runtime folder.
     pub fn load_discovered() -> Result<Self> {
         let mut incomplete = false;
+        if let Some(dir) = discovered_dir() {
+            return Self::load(&dir);
+        }
         for dir in candidate_dirs() {
-            if complete(&dir) {
-                return Self::load(&dir);
-            }
             incomplete |= dir.join("contract.json").exists() || dir.join(library_name()).exists();
         }
         Err(Error::Runtime(if incomplete {
@@ -301,6 +438,12 @@ impl Runtime {
             return Err(reinstall(format!(
                 "the transcription runtime is version {version}, but its binding is {VERSION}"
             )));
+        }
+        // The CUDA lane's backend module finds its CUDA libraries only once
+        // they are loaded (a toolkit or wheel folder is off the loader path).
+        #[cfg(target_os = "linux")]
+        if is_cuda_lane(dir) {
+            cuda::ready(dir);
         }
         // SAFETY: loading the library runs its initialisers; it is the pinned
         // build whose contract was checked above.
@@ -369,8 +512,7 @@ impl Runtime {
         let load: Symbol<
             unsafe extern "C" fn(*const c_char, *const ModelLoadParams, *mut *mut c_void) -> c_int,
         > = self.symbol("transcribe_model_load_file")?;
-        let requested =
-            backend_request(std::env::var("PM_TRANSCRIBE_BACKEND").ok().as_deref());
+        let requested = backend_request(std::env::var("PM_TRANSCRIBE_BACKEND").ok().as_deref());
         let mut handle = std::ptr::null_mut();
         let mut status = 0;
         // A backend asked for by name that this machine lacks (no CUDA
@@ -671,6 +813,49 @@ mod tests {
         #[cfg(not(target_os = "linux"))]
         let _ = found;
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_cuda_lane_is_taken_only_when_cuda_starts_and_is_wanted() {
+        let root = std::env::temp_dir().join(format!("pm-transcribe-lanes-{}", std::process::id()));
+        let (cuda, vulkan) = (root.join("transcribe-cuda"), root.join("transcribe"));
+        for dir in [&cuda, &vulkan] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("contract.json"), "{}").unwrap();
+            std::fs::write(dir.join(library_name()), "").unwrap();
+        }
+        std::fs::write(cuda.join("libggml-cuda.so"), "").unwrap();
+        // `push` lists the CUDA lane ahead of the default one.
+        let mut listed = vec![];
+        push(&mut listed, root.clone());
+        let dirs = || listed.clone();
+        assert_eq!(choose(dirs(), BACKEND_AUTO, |_| true), Some(cuda.clone()));
+        assert_eq!(choose(dirs(), 5, |_| true), Some(cuda.clone()));
+        assert_eq!(
+            choose(dirs(), BACKEND_AUTO, |_| false),
+            Some(vulkan.clone())
+        );
+        assert_eq!(choose(dirs(), 5, |_| false), Some(vulkan.clone()));
+        assert_eq!(choose(dirs(), 3, |_| true), Some(vulkan.clone()));
+        assert_eq!(choose(dirs(), 1, |_| true), Some(vulkan.clone()));
+        // Only the CUDA lane: it still runs (its Vulkan or CPU) without CUDA.
+        std::fs::remove_dir_all(&vulkan).unwrap();
+        assert_eq!(choose(dirs(), BACKEND_AUTO, |_| false), Some(cuda.clone()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cuda_libraries_are_searched_in_the_named_folders_first() {
+        let dirs = cuda::search_dirs(Path::new("/rt"), Some(OsStr::new("/a:/b")));
+        assert_eq!(
+            &dirs[..4],
+            &[
+                PathBuf::from("/a"),
+                "/b".into(),
+                "/rt".into(),
+                "/usr/local/cuda/lib64".into()
+            ]
+        );
     }
     #[test]
     fn a_missing_or_drifted_runtime_refuses_with_a_reason() {

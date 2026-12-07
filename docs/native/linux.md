@@ -147,8 +147,14 @@ Transcription into the same store, resumable and SHA-256 checked.
   (SSE4.2 up to AVX-512/Zen 4; Armv8.0 up to Armv9.2) and uses a Vulkan GPU
   when one initialises; a missing loader or driver just leaves the CPU. The
   `cuda` lane also needs the CUDA 12 runtime (`libcudart.so.12`,
-  `libcublas.so.12`) and an NVIDIA driver; without them its CUDA module is
-  skipped and it runs on Vulkan or the CPU with the generic CPU kernels.
+  `libcublas.so.12`, `libcublasLt.so.12`) and an NVIDIA driver; without them
+  its CUDA module is skipped and it runs on Vulkan or the CPU with the generic
+  (baseline x86-64) CPU kernels. `package-linux.sh --transcribe-cuda` bundles
+  it in `usr/Resources/transcribe-cuda` beside the default runtime, and the
+  app loads it only when the driver and those libraries load (searched in
+  `PM_CUDA_LIBRARY_PATH`, the runtime folder, `/usr/local/cuda*/lib64`, then
+  the loader path, and loaded globally so ggml's CUDA module resolves them);
+  otherwise it takes the `cpu-vulkan` runtime and logs why.
   `PM_TRANSCRIBE_BACKEND=cpu|vulkan|cuda|cpu-accel` asks for one backend; one
   that doesn't initialise falls back to auto.
 - **Aligner.** macOS multiplies with Accelerate; Linux uses the

@@ -50,7 +50,8 @@ pub fn store() -> Option<&'static Store> {
     pm_builtins::speech::store()
 }
 /// The runtime folder: the bundle's `Resources/transcribe`, else
-/// `PM_TRANSCRIBE_RUNTIME` (development), else on Linux an installed one.
+/// `PM_TRANSCRIBE_RUNTIME` (development).
+#[cfg(not(target_os = "linux"))]
 fn runtime_dir() -> Option<PathBuf> {
     let bundled = std::env::current_exe()
         .ok()?
@@ -58,17 +59,27 @@ fn runtime_dir() -> Option<PathBuf> {
         .parent()
         .map(|c| c.join("Resources").join("transcribe"))
         .filter(|d| d.join("contract.json").is_file());
-    let dir = bundled.or_else(|| {
+    bundled.or_else(|| {
         std::env::var_os("PM_TRANSCRIBE_RUNTIME")
             .map(PathBuf::from)
             .filter(|d| d.join("contract.json").is_file())
-    });
-    // On Linux a runtime may also be installed beside the binary or in a
-    // system or user lib folder (`pm_transcribe::runtime::candidate_dirs`).
-    #[cfg(target_os = "linux")]
-    return dir.or_else(pm_transcribe::runtime::discovered_dir);
-    #[cfg(not(target_os = "linux"))]
-    dir
+    })
+}
+/// The runtime folder on Linux: the bundle's `Resources/transcribe-cuda` or
+/// `Resources/transcribe`, `PM_TRANSCRIBE_RUNTIME` (development), else an
+/// installed one (`pm_transcribe::runtime::candidate_dirs`). The CUDA lane is
+/// taken only when CUDA starts (`pm_transcribe::runtime::choose`).
+#[cfg(target_os = "linux")]
+fn runtime_dir() -> Option<PathBuf> {
+    let resources = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("Resources")));
+    let dirs = resources
+        .into_iter()
+        .flat_map(|r| [r.join("transcribe-cuda"), r.join("transcribe")])
+        .chain(std::env::var_os("PM_TRANSCRIBE_RUNTIME").map(PathBuf::from))
+        .chain(pm_transcribe::runtime::candidate_dirs());
+    pm_transcribe::runtime::choose_here(dirs)
 }
 
 #[derive(Clone, Debug, Default)]
