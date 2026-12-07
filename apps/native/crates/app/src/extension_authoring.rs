@@ -165,9 +165,28 @@ impl ExtensionHost for AppExtensions {
     }
     fn api_pack(&self) -> Vec<(String, String)> {
         PACK.iter()
-            .map(|(n, t)| ((*n).into(), (*t).into()))
+            .map(|(n, t)| match *n {
+                "builtin-effects.json" => ((*n).into(), builtin_effects(t)),
+                _ => ((*n).into(), (*t).into()),
+            })
             .collect()
     }
+}
+
+/// The pinned main definitions plus the effects made here (Fill, Noise),
+/// so the reference lists every built-in the Effects panel offers.
+fn builtin_effects(pinned: &str) -> String {
+    let mut reference: Value = serde_json::from_str(pinned).expect("pinned main effects");
+    let effects = reference["effects"].as_array_mut().expect("pinned effects");
+    for definition in [
+        pm_fx_defs::native_effects::fill(),
+        pm_fx_defs::native_effects::noise(),
+    ] {
+        if !effects.iter().any(|e| e["id"] == definition.id.as_str()) {
+            effects.push(serde_json::to_value(definition).expect("an effect definition"));
+        }
+    }
+    serde_json::to_string_pretty(&reference).expect("the effects reference")
 }
 
 fn settle(ticket: Ticket<Evaluation>) -> Result<(), String> {
