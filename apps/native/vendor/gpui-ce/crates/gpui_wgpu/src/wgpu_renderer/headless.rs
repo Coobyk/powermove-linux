@@ -182,31 +182,47 @@ impl CpuFramePresenter {
         if self.target.as_ref().is_none_or(|target| target.size != size) {
             self.target = Some(renderer.create_offscreen_target());
         }
-        let target = self.target.as_ref().expect("target was just ensured");
-        let Some(submission) =
-            renderer.render_to_view_with_readback(scene, &target.view, target.readback_copy())
-        else {
-            return false;
+        // Render and map in a scope so the failure branch below can drop the
+        // whole target: a buffer whose map was requested may be left mapped or
+        // mapping-pending, and wgpu rejects unmapping, copying into, and
+        // re-mapping such a buffer. Recreating it is the only state transition
+        // that is always valid, and it only happens on failure frames.
+        let mapped = {
+            let target = self.target.as_ref().expect("target was just ensured");
+            let Some(submission) = renderer.render_to_view_with_readback(
+                scene,
+                &target.view,
+                target.readback_copy(),
+            ) else {
+                return false;
+            };
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            target
+                .readback
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = sender.send(result);
+                });
+            if renderer
+                .resources()
+                .device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: None,
+                })
+                .is_err()
+                || !matches!(receiver.recv(), Ok(Ok(())))
+            {
+                false
+            } else {
+                true
+            }
         };
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        target
-            .readback
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = sender.send(result);
-            });
-        if renderer
-            .resources()
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            })
-            .is_err()
-            || !matches!(receiver.recv(), Ok(Ok(())))
-        {
+        if !mapped {
+            self.target = None;
             return false;
         }
+        let target = self.target.as_ref().expect("target survives success");
         let width = target.size.width.0 as u32;
         let height = target.size.height.0 as u32;
         let format = renderer.target.format();

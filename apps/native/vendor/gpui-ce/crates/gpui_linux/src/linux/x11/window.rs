@@ -1035,6 +1035,9 @@ impl ShmPresenter {
             }
         });
         self.presenter = presenter;
+        if std::env::var_os("PM_SHM_DEBUG").is_some() && (!drawn || write_failed) {
+            eprintln!("shm present FAILED drawn={} write_failed={}", drawn, write_failed);
+        }
         drawn && !write_failed
     }
 
@@ -1116,6 +1119,9 @@ impl ShmPresenter {
             bands.push((start, count));
         }
         if bands.is_empty() {
+            if std::env::var_os("PM_SHM_DEBUG").is_some() {
+                eprintln!("shm frame: no dirty rows");
+            }
             return true;
         }
         // Merge bands separated by only a few clean rows: one larger upload is
@@ -1146,7 +1152,7 @@ impl ShmPresenter {
                 xproto::ImageFormat::Z_PIXMAP.into(),
                 false,
                 shm_xid,
-                (start * width * 4) as u32,
+                0,
             );
             if result.is_err() {
                 return false;
@@ -1154,6 +1160,9 @@ impl ShmPresenter {
         }
         xcb_flush(xcb);
         self.server_reading = true;
+        if std::env::var_os("PM_SHM_DEBUG").is_some() {
+            eprintln!("shm frame: {} bands uploaded", merged.len());
+        }
         true
     }
 
@@ -2140,7 +2149,14 @@ impl PlatformWindow for X11Window {
             }
         };
         if !drawn_with_shm {
-            inner.renderer.draw(scene);
+            if inner.shm_presenter.is_some() {
+                // Never touch the swapchain on scanout-less servers: acquiring
+                // it is exactly the expensive driver path this window avoids,
+                // and a transient offscreen failure recovers on the next frame.
+                inner.force_render_after_recovery = true;
+            } else {
+                inner.renderer.draw(scene);
+            }
         }
         crate::feel::finish_frame("x11", draw_started);
 
