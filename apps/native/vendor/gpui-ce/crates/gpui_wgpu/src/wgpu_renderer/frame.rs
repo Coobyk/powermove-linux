@@ -9,7 +9,7 @@ use gpui::{
     Scene, ScenePlanRequirements, Shadow, SubpixelSprite, Underline,
 };
 use gpui_render::TargetStack;
-use gpui_render::blur::{FilterCompositeClip, FilterCompositeParameters};
+use gpui_render::blur::{DotUniforms, FilterCompositeClip, FilterCompositeParameters};
 use gpui_render::shaders::{
     common::{FontRasterizationUniforms, GlobalUniforms, ShaderBool},
     interface as shader_interface,
@@ -442,6 +442,7 @@ impl<'a> FrameEncoder<'a> {
                                 blur_radius: filter.max_blur_radius(),
                                 opacity: filter.opacity,
                                 clip: FilterCompositeClip::RoundedBounds,
+                                dots: DotUniforms::default(),
                             },
                         );
                     }
@@ -504,6 +505,7 @@ impl<'a> FrameEncoder<'a> {
                             blur_radius: boundary.max_blur_radius(),
                             opacity: boundary.opacity,
                             clip: FilterCompositeClip::ContentShape,
+                            dots: DotUniforms::from_filters(&boundary.filters),
                         },
                     );
                     pass = begin_scene_render_pass(
