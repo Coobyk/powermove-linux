@@ -396,19 +396,16 @@ mod imp {
         fn drop(&mut self) { self.release(); }
     }
 
+    /// Never locked: with no raw deltas to hand on, Fly looks by the
+    /// pointer's positions, as macOS does when the lock is not engaged.
     #[derive(Default)]
-    pub struct PointerLock {
-        locked: bool,
-    }
+    pub struct PointerLock;
     impl PointerLock {
-        pub fn new() -> Self { Self::default() }
-        pub fn engage(&mut self, _: Option<(f64, f64)>) { self.locked = true; }
-        pub fn is_locked(&self) -> bool { self.locked }
+        pub fn new() -> Self { Self }
+        pub fn engage(&mut self, _: Option<(f64, f64)>) {}
+        pub fn is_locked(&self) -> bool { false }
         pub fn take_delta(&self) -> Option<(f64, f64)> { None }
-        pub fn release(&mut self) { self.locked = false; }
-    }
-    impl Drop for PointerLock {
-        fn drop(&mut self) { self.release(); }
+        pub fn release(&mut self) {}
     }
 }
 #[cfg(not(target_os = "macos"))]
