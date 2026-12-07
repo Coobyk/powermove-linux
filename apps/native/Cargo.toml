@@ -43,3 +43,6 @@ wgpu = { path = "../../engine/third_party/wgpu" }
 # GPUI's layout engine with taffy 0.14's measure cache: 0.13's measured every
 # level of nested flex columns again (vendor/taffy/POWERMOVE.md).
 taffy = { path = "vendor/taffy" }
+# AT-SPI text offsets past the end clamp, as ATK's do, so Orca speaks a field
+# whose caret rests at its end (vendor/accesskit_atspi_common/POWERMOVE.md).
+accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
