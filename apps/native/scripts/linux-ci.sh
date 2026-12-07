@@ -103,6 +103,7 @@ rust() {
       # target that fails without a FAILED test result (crash, harnessless
       # target), is never retried.
       local failed=() targets_failed results_failed
+      sed -i 's/\x1b\[[0-9;]*m//g' "$log" # CARGO_TERM_COLOR=always in CI
       mapfile -t failed < <(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$log" | sort -u)
       targets_failed=$(grep -c '^error: test failed, to rerun pass' "$log" || true)
       results_failed=$(grep -c '^test result: FAILED' "$log" || true)
@@ -112,16 +113,17 @@ rust() {
       else
         echo "==> retrying ${#failed[@]} failed $pkg test(s) once, one at a time"
         for name in "${failed[@]}"; do
-          if (cd "$native" && with_display cargo test --locked -p "$pkg" "${select[@]}" -- --exact "$name" --test-threads 1) >/dev/null 2>&1; then
+          if (cd "$native" && with_display cargo test --locked -p "$pkg" "${select[@]}" -- --exact "$name" --test-threads 1) >"$log.retry" 2>&1; then
             echo "linux-ci.sh: INTERMITTENT $pkg $name (failed, then passed alone)"
           else
+            tail -n 40 "$log.retry"
             echo "linux-ci.sh: FAILED $pkg $name (failed again alone)"
             status=1
           fi
         done
       fi
     fi
-    rm -f "$log"
+    rm -f "$log" "$log.retry"
   done
   return $status
 }
