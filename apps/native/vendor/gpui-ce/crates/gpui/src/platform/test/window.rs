@@ -35,6 +35,7 @@ pub(crate) struct TestWindowState {
     input_callback: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
+    hovered: bool,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved_callback: Option<Box<dyn FnMut()>>,
     appearance_change_callback: Option<Box<dyn FnMut()>>,
@@ -103,6 +104,7 @@ impl TestWindow {
             input_callback: None,
             active_status_change_callback: None,
             hover_status_change_callback: None,
+            hovered: false,
             resize_callback: None,
             moved_callback: None,
             appearance_change_callback: None,
@@ -179,7 +181,32 @@ impl TestWindow {
         self.0.lock().resize_callback = Some(callback);
     }
 
+    /// macOS reads a window's hover from its activation; where hover is the
+    /// platform's own report, a test window activated or deactivated gets the
+    /// same pointer state so window-level hover means the same in tests.
+    fn simulate_hover_with_activation(&self, hovered: bool) {
+        if !cfg!(any(
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "freebsd"
+        )) {
+            return;
+        }
+        let mut lock = self.0.lock();
+        if lock.hovered == hovered {
+            return;
+        }
+        lock.hovered = hovered;
+        let Some(mut callback) = lock.hover_status_change_callback.take() else {
+            return;
+        };
+        drop(lock);
+        callback(hovered);
+        self.0.lock().hover_status_change_callback = Some(callback);
+    }
+
     pub(crate) fn simulate_active_status_change(&self, active: bool) {
+        self.simulate_hover_with_activation(active);
         let mut lock = self.0.lock();
         let Some(mut callback) = lock.active_status_change_callback.take() else {
             return;
@@ -345,7 +372,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_hovered(&self) -> bool {
-        false
+        self.0.lock().hovered
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {

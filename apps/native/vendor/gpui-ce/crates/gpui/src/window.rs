@@ -1306,13 +1306,32 @@ enum InputModality {
     Touch,
 }
 
+#[cfg(not(feature = "test-support"))]
 static LEFT_MOUSE_BUTTON_HELD: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+// Each test drives its own simulated pointer on its own thread; parallel tests
+// must not see one another's buttons.
+#[cfg(feature = "test-support")]
+thread_local! {
+    static LEFT_MOUSE_BUTTON_HELD_IN_TEST: std::sync::atomic::AtomicBool =
+        const { std::sync::atomic::AtomicBool::new(false) };
+}
+
+fn set_left_mouse_button_held(held: bool) {
+    #[cfg(not(feature = "test-support"))]
+    LEFT_MOUSE_BUTTON_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "test-support")]
+    LEFT_MOUSE_BUTTON_HELD_IN_TEST.with(|h| h.store(held, std::sync::atomic::Ordering::Relaxed));
+}
 
 /// Whether the left mouse button is down, as the last pointer event of any
 /// window reported it.
 pub fn left_mouse_button_held() -> bool {
-    LEFT_MOUSE_BUTTON_HELD.load(std::sync::atomic::Ordering::Relaxed)
+    #[cfg(not(feature = "test-support"))]
+    return LEFT_MOUSE_BUTTON_HELD.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "test-support")]
+    LEFT_MOUSE_BUTTON_HELD_IN_TEST.with(|h| h.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 thread_local! {
@@ -6546,17 +6565,14 @@ impl Window {
             // API for the mouse position can only occur on the main thread.
             PlatformInput::MouseMove(mouse_move) => {
                 // A move without the button corrects a release delivered elsewhere.
-                LEFT_MOUSE_BUTTON_HELD.store(
-                    mouse_move.pressed_button == Some(MouseButton::Left),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                set_left_mouse_button_held(mouse_move.pressed_button == Some(MouseButton::Left));
                 self.mouse_position = mouse_move.position;
                 self.modifiers = mouse_move.modifiers;
                 PlatformInput::MouseMove(mouse_move)
             }
             PlatformInput::MouseDown(mouse_down) => {
                 if mouse_down.button == MouseButton::Left {
-                    LEFT_MOUSE_BUTTON_HELD.store(true, std::sync::atomic::Ordering::Relaxed);
+                    set_left_mouse_button_held(true);
                 }
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
@@ -6564,7 +6580,7 @@ impl Window {
             }
             PlatformInput::MouseUp(mouse_up) => {
                 if mouse_up.button == MouseButton::Left {
-                    LEFT_MOUSE_BUTTON_HELD.store(false, std::sync::atomic::Ordering::Relaxed);
+                    set_left_mouse_button_held(false);
                 }
                 self.mouse_position = mouse_up.position;
                 self.modifiers = mouse_up.modifiers;
