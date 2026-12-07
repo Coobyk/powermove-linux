@@ -7442,6 +7442,7 @@ dependencies = [
  "futures-lite",
  "gpui-ce",
  "gpui_ce_apple",
+ "gpui_ce_linux",
  "gpui_ce_macos",
  "gpui_ce_parley",
  "gpui_ce_wgpu",

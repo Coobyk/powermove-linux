@@ -1,7 +1,10 @@
-//! P-FEEL (`gpui_apple::feel`): the probe's trace file is opened and written
-//! off the asking thread, so a slow or unread file never stalls input.
-#![cfg(target_os = "macos")]
+//! P-FEEL (`gpui_apple::feel` / `gpui_linux::feel`): the probe's trace file is
+//! opened and written off the asking thread, so a slow or unread file never stalls input.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 use gpui_apple::feel;
+#[cfg(target_os = "linux")]
+use gpui_linux::feel;
 use std::{io::BufRead, sync::mpsc, time::Duration};
 
 #[test]
