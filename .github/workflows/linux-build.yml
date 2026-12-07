@@ -121,13 +121,19 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
             /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
           df -h /
+      # Full history: the pm-mcp/pm-kernel oracle tests `git show` sources at
+      # earlier commits of this repository.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Install Linux build dependencies, bun and the Rust toolchain
         run: |
           apps/native/scripts/linux-deps.sh
+          # Pillow renders the 48 px AppDir icon the bundle audit requires.
+          sudo apt-get install -y --no-install-recommends python3-pil
           echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Restore the pinned FFmpeg build
