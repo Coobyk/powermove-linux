@@ -482,7 +482,10 @@ impl Render for NativeControl {
             .aria_label(self.accessible_label())
             .aria_disabled(self.disabled);
         if !self.identifier.is_empty() {
-            base = base.accessibility_id(self.identifier.clone());
+            let selector = self.identifier.clone();
+            base = base
+                .accessibility_id(self.identifier.clone())
+                .debug_selector(move || selector);
         }
         match self.kind {
             Kind::Checkbox | Kind::Radio | Kind::Switch => {
@@ -571,6 +574,9 @@ impl Render for NativeControl {
                 if this.disabled {
                     return;
                 }
+                // The click is the control's, as a native control's is: the
+                // card or row it sits on does not also take it.
+                cx.stop_propagation();
                 match this.kind {
                     Kind::Checkbox | Kind::Radio | Kind::Switch => {
                         this.press("space", cx);

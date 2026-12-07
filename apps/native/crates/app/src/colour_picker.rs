@@ -1507,7 +1507,13 @@ mod tests {
             vcx.update(|w, cx| {
                 picker.read_with(cx, |p, cx| {
                     assert_eq!(p.focus_index, VALUE_STOP);
-                    assert!(p.stops[VALUE_STOP].is_focused(w));
+                    // AppKit's field keeps the keyboard outside GPUI; the
+                    // Linux field takes GPUI focus inside the value stop.
+                    if cfg!(target_os = "macos") {
+                        assert!(p.stops[VALUE_STOP].is_focused(w));
+                    } else {
+                        assert!(p.stops[VALUE_STOP].contains_focused(w, cx));
+                    }
                     assert!(p.focus.contains_focused(w, cx));
                 })
             });
