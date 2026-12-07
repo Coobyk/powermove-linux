@@ -6,7 +6,10 @@
 //! or `HWDEC <file>: software (<why>)`. Where the pinned FFmpeg opens a CUDA
 //! device, a software fallback for plain 8-bit 4:2:0 H.264/HEVC fails the
 //! test (`PM_MEDIA_HWDEC_REQUIRE=0` reports instead; `=1` requires hardware
-//! frames from whichever device opens).
+//! frames for such streams from whichever device opens). HEVC smaller than
+//! 144x144 is NVDEC's to refuse ("Video height 96 not within range from 144
+//! to 8192" for the 160x90 fixtures), and alpha streams decode in software
+//! by design.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -45,11 +48,9 @@ fn hardware_decode_matches_the_reference_or_falls_back() {
     let mut files = files;
     files.truncate(4);
     let (cuda, vaapi) = (device_opens("cuda"), device_opens("vaapi"));
-    // The fixtures are 160x90, and a T4 attached CUDA to the HEVC one yet
-    // decoded it in software. The suspected cause, not yet confirmed, is
-    // NVDEC's smallest HEVC frame; FFmpeg's error line above the summary
-    // says. So where NVENC can make one, a 1280x720 clip of each codec is
-    // decoded too. `nvenc-` in the name marks them.
+    // The fixtures are 160x90, below NVDEC's smallest HEVC frame, so where
+    // NVENC can make one, a 1280x720 clip of each codec is decoded too.
+    // `nvenc-` in the name marks them.
     let made = std::env::temp_dir().join(format!("pm-media-hwdec-{}", std::process::id()));
     if cuda {
         std::fs::create_dir_all(&made).unwrap();
@@ -72,7 +73,7 @@ fn hardware_decode_matches_the_reference_or_falls_back() {
     eprintln!("HWDEC devices the pinned FFmpeg opens: cuda={cuda} vaapi={vaapi}");
     let require = match std::env::var("PM_MEDIA_HWDEC_REQUIRE").as_deref() {
         Ok("0") => |_plain: bool| false,
-        Ok("1") => |_plain: bool| true,
+        Ok("1") => |plain: bool| plain,
         _ if cuda => |plain: bool| plain,
         _ => |_plain: bool| false,
     };
@@ -119,10 +120,10 @@ fn hardware_decode_matches_the_reference_or_falls_back() {
             .collect();
         assert!(problems.is_empty(), "{}: {problems:?}", path.display());
         // NVDEC decodes plain 8-bit 4:2:0 on every GPU it runs on; alpha
-        // layers and other samplings are the driver's to refuse.
-        // The small HEVC fixture's fallback is reported, not required, until
-        // its cause is known; the 1280x720 HEVC clip is required.
-        let small_hevc = run.source.info.codec == "hevc" && !run.name.starts_with("nvenc-");
+        // layers, other samplings and HEVC under 144x144 (NVDEC's minimum
+        // coded size) are the driver's to refuse.
+        let info = &run.source.info;
+        let small_hevc = info.codec == "hevc" && (info.width < 144 || info.height < 144);
         let plain =
             run.source.info.pix_fmt == "yuv420p" && !run.name.contains("alpha") && !small_hevc;
         for r in &run.runs {

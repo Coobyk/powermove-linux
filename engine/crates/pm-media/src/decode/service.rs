@@ -246,7 +246,9 @@ impl Default for ServiceConfig {
     fn default() -> Self {
         ServiceConfig {
             cache_bytes: 24 << 20,
-            pool_free_bytes: 16 << 20,
+            // Room to reuse a 4K 10-bit frame (25 MB) and the next one in
+            // flight; at 16 MB every such frame was a fresh, faulted-in mapping.
+            pool_free_bytes: 64 << 20,
             // Four until a release build meets PM-604's memory bar with more.
             threads: 4,
             idle_sessions: 1,
