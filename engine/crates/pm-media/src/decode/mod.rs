@@ -89,7 +89,7 @@ impl Decoder {
             Decoder::Ff(d) => DecoderInfo {
                 backend: Backend::Ffmpeg,
                 name: d.name().to_string(),
-                hardware: false,
+                hardware: d.hardware(),
                 zero_copy: d.direct(),
                 output: None,
             },
@@ -211,6 +211,16 @@ impl Decoder {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// The hardware device type an FFmpeg decoder was given (`cuda`,
+    /// `vaapi`) and the frames that device has decoded: a device with no
+    /// frames after decoding means the stream fell back to software.
+    pub fn ffmpeg_hardware(&self) -> Option<(&str, usize)> {
+        match self {
+            Decoder::Ff(d) => d.hardware_device().map(|n| (n, d.hardware_frames)),
+            _ => None,
         }
     }
 

@@ -66,6 +66,13 @@ struct Note {
     /// tighten join that takes an aside, a retake and a filler at once):
     /// each with its own kind, reason and words.
     parts: Vec<Value>,
+    /// The id of the cut this range re-makes (pm.cuts.adjust): a cut keeps
+    /// its id for life, and when it was first made (`at`).
+    id: Option<String>,
+    made: Option<u64>,
+    /// The ids a merged cut took in (one record per join): kept when
+    /// pm.cuts.adjust re-makes it.
+    merged: Vec<Value>,
 }
 fn notes(a: &Value) -> Result<Vec<Note>> {
     let ranges = a["ranges"].as_array().cloned().unwrap_or_default();
@@ -130,6 +137,9 @@ fn notes(a: &Value) -> Result<Vec<Note>> {
                         "check": if p["check"].is_string() { p["check"].clone() } else { Value::Null }})
                 })
                 .collect(),
+            id: n["id"].as_str().filter(|id| id.starts_with("cut") && id.len() <= 64).map(str::to_owned),
+            made: n["cutAt"].as_u64(),
+            merged: n["merged"].as_array().into_iter().flatten().filter(|x| x.is_string()).cloned().collect(),
         });
     }
     Ok(out)
@@ -205,6 +215,8 @@ fn heard(a: &Value, span: (f64, f64)) -> String {
 /// One record per removed span, from the notes of the ranges it came from.
 pub(crate) fn describe_spans(a: &Value, spans: &[(f64, f64)], frame: f64, now: u64) -> Result<Vec<Value>> {
     let notes = notes(a)?;
+    // A kept id goes on one span only (the first that takes its range).
+    let mut taken_ids: HashSet<String> = HashSet::new();
     Ok(spans
         .iter()
         .map(|&(sa, sb)| {
@@ -250,18 +262,29 @@ pub(crate) fn describe_spans(a: &Value, spans: &[(f64, f64)], frame: f64, now: u
             } else {
                 reasons.join("; ")
             };
+            let kept_id = mine
+                .iter()
+                .find_map(|n| n.id.clone().filter(|id| !taken_ids.contains(id)));
+            let made = mine.iter().find_map(|n| n.made);
+            if let Some(id) = &kept_id {
+                taken_ids.insert(id.clone());
+            }
             let mut record = json!({
-                "id": pm_kernel::new_id("cut"),
+                "id": kept_id.unwrap_or_else(|| pm_kernel::new_id("cut")),
                 "kind": kind,
                 "reason": reason,
                 "words": words,
                 "check": mine.iter().find_map(|n| n.check.clone()),
                 "length": round6(sb - sa),
-                "at": now,
+                "at": made.unwrap_or(now),
                 "state": if mine.iter().any(|n| n.kept) { json!("kept") } else { Value::Null },
             });
             if mixed {
                 record["parts"] = json!(parts);
+            }
+            let aliases: Vec<&Value> = mine.iter().flat_map(|n| n.merged.iter()).filter(|x| **x != record["id"]).collect();
+            if !aliases.is_empty() {
+                record["merged"] = json!(aliases);
             }
             record
         })
@@ -333,8 +356,17 @@ pub fn list(p: &Value) -> Vec<Value> {
     let mut seen = HashSet::new();
     let mut layers: Vec<&Value> = p["layers"].as_array().into_iter().flatten().collect();
     layers.sort_by_key(|l| l["type"] != "video");
-    for l in layers {
+    // A copy on a piece away from its join (an old split's) is listed only
+    // when no piece at the join holds it.
+    let mut ordered: Vec<(&Value, &Value)> = vec![];
+    for l in layers.iter().copied() {
         for r in records(l) {
+            ordered.push((l, r));
+        }
+    }
+    ordered.sort_by_key(|(l, r)| (l["type"] != "video", !at_its_join(p, l, r)));
+    for (l, r) in ordered {
+        {
             let Some(id) = r["id"].as_str() else { continue };
             if !seen.insert(id.to_owned()) {
                 continue;
@@ -368,6 +400,168 @@ pub fn list(p: &Value) -> Vec<Value> {
             .as_f64()
             .unwrap_or(0.)
             .total_cmp(&b["time"].as_f64().unwrap_or(0.))
+    });
+    out
+}
+
+/// `edit_video` hold: keeps the cuts a tighten or reel held (the gate or
+/// listening wouldn't place them) in the project, on the clip `layerId`,
+/// until one is settled or dismissed (w233: they lived only in the call's
+/// return, and agents trimming it to fit lost them). Each item names its
+/// media range (`source`, seconds) and kind; one already held for the same
+/// media, kind and range is replaced and keeps its id.
+pub(crate) fn hold(p: &Value, a: &Value, now: u64) -> Result<(Value, Value)> {
+    let layer = a["layerId"].as_str().ok_or_else(|| Error::invalid("hold needs layerId."))?;
+    let items = a["items"].as_array().filter(|v| !v.is_empty()).ok_or_else(|| Error::invalid("hold needs items."))?;
+    let mut next = p.clone();
+    let asset = next["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|l| l["id"] == layer)
+        .map(|l| l["d"]["asset"].clone())
+        .ok_or_else(|| Error::invalid("No such clip to hold cuts on."))?;
+    let same = |h: &Value, x: &Value| {
+        h["kind"] == x["kind"]
+            && (0..2).all(|k| (h["source"][k].as_f64().unwrap_or(f64::NAN) - x["source"][k].as_f64().unwrap_or(f64::NAN)).abs() < 1e-3)
+    };
+    let mut ids = vec![];
+    for (k, item) in items.iter().enumerate() {
+        let (Some(a0), Some(b0)) = (item["source"][0].as_f64(), item["source"][1].as_f64()) else {
+            return Err(Error::invalid("Each held item needs source [start, end] in media seconds."));
+        };
+        if b0 < a0 {
+            return Err(Error::invalid("A held item's source ends before it starts."));
+        }
+        // The same item held before (on any piece of this media) keeps its id.
+        let mut id = None;
+        for l in next["layers"].as_array_mut().into_iter().flatten().filter(|l| l["d"]["asset"] == asset) {
+            if let Some(list) = l["held"].as_array_mut() {
+                if let Some(old) = list.iter().find(|h| same(h, item)) {
+                    id = old["id"].as_str().map(str::to_owned);
+                }
+                list.retain(|h| !same(h, item));
+            }
+        }
+        let id = id.unwrap_or_else(|| format!("held_{now:x}_{k}"));
+        let mut item = item.clone();
+        item["id"] = json!(id);
+        item["heldAt"] = json!(now);
+        let l = next["layers"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .find(|l| l["id"] == layer)
+            .expect("found above");
+        if !l["held"].is_array() {
+            l["held"] = json!([]);
+        }
+        l["held"].as_array_mut().expect("array").push(item);
+        ids.push(json!(id));
+    }
+    Ok((next, json!({"held": ids})))
+}
+
+/// `edit_video` assign_speaker: who says the words of `assetId` in
+/// `assign.start`–`assign.end` (media seconds), kept on the media and
+/// applied to its dialogue read (w233: the speaker read wrong where voices
+/// overlap). A later assignment over the same stretch replaces it.
+pub(crate) fn assign_speaker(p: &Value, a: &Value) -> Result<(Value, Value)> {
+    let asset = a["assetId"].as_str().ok_or_else(|| Error::invalid("assign_speaker needs assetId."))?;
+    let x = &a["assign"];
+    let (Some(start), Some(end), Some(speaker)) = (x["start"].as_f64(), x["end"].as_f64(), x["speaker"].as_u64()) else {
+        return Err(Error::invalid("assign_speaker needs assign {start, end, speaker}."));
+    };
+    if end < start || speaker > 7 {
+        return Err(Error::invalid("assign_speaker: start ≤ end (media seconds) and a speaker 0–7."));
+    }
+    let mut next = p.clone();
+    let record = next["assets"]
+        .get_mut(asset)
+        .filter(|r| r.is_object())
+        .ok_or_else(|| Error::invalid("No such media in this project."))?;
+    if !record["speakers"].is_array() {
+        record["speakers"] = json!([]);
+    }
+    let list = record["speakers"].as_array_mut().expect("array");
+    list.retain(|r| !(r["start"].as_f64().is_some_and(|s| s >= start - 1e-3) && r["end"].as_f64().is_some_and(|e| e <= end + 1e-3)));
+    list.push(json!({"start": round6(start), "end": round6(end), "speaker": speaker, "text": x["text"]}));
+    let n = list.len();
+    Ok((next, json!({"assigned": n})))
+}
+
+/// `edit_video` settle_held: takes the held items `heldIds` out of the
+/// project: settled (a cut made from one of its options) or dismissed (the
+/// agent leaves it as it plays).
+pub(crate) fn settle_held(p: &Value, a: &Value) -> Result<(Value, Value)> {
+    let ids: HashSet<&str> = a["heldIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if ids.is_empty() {
+        return Err(Error::invalid("settle_held needs heldIds, from pm.cuts.held()."));
+    }
+    let mut next = p.clone();
+    let mut gone = HashSet::new();
+    for l in next["layers"].as_array_mut().into_iter().flatten() {
+        if let Some(list) = l["held"].as_array_mut() {
+            list.retain(|h| {
+                let hit = h["id"].as_str().is_some_and(|id| ids.contains(id));
+                if hit {
+                    gone.insert(h["id"].as_str().unwrap_or("").to_owned());
+                }
+                !hit
+            });
+        }
+    }
+    if gone.is_empty() {
+        return Err(Error::invalid("None of these held cuts are in this composition (settled already?)."));
+    }
+    let mut gone: Vec<String> = gone.into_iter().collect();
+    gone.sort();
+    Ok((next, json!({"settled": gone})))
+}
+
+/// Every held cut in the composition, once each, in media order, with where
+/// its range plays now (`at`, composition seconds; null when no piece plays
+/// it) and the clip playing it. One a recorded cut now removes (most of its
+/// range gone) is settled and left out.
+pub fn list_held(p: &Value) -> Vec<Value> {
+    let layers: Vec<&Value> = p["layers"].as_array().into_iter().flatten().collect();
+    let cut = list(p);
+    let mut seen = HashSet::new();
+    let mut out = vec![];
+    for l in &layers {
+        for h in l["held"].as_array().into_iter().flatten() {
+            let Some(id) = h["id"].as_str() else { continue };
+            if !seen.insert(id.to_owned()) {
+                continue;
+            }
+            let (Some(a0), Some(b0)) = (h["source"][0].as_f64(), h["source"][1].as_f64()) else { continue };
+            let asset = &l["d"]["asset"];
+            let removed: f64 = cut
+                .iter()
+                .filter(|c| &c["mediaId"] == asset)
+                .filter_map(|c| Some((c["source"][0].as_f64()?, c["source"][1].as_f64()?)))
+                .map(|(x, y)| (y.min(b0) - x.max(a0)).max(0.))
+                .sum();
+            if b0 > a0 && removed >= 0.5 * (b0 - a0) {
+                continue;
+            }
+            let host = layers.iter().find(|x| {
+                &x["d"]["asset"] == asset && {
+                    let t = trim_of(x);
+                    t <= a0 + EPS && t + x["dur"].as_f64().unwrap_or(0.) * rate_of(x) >= a0 - EPS
+                }
+            });
+            let mut h = h.clone();
+            h["mediaId"] = asset.clone();
+            h["clip"] = host.map_or(Value::Null, |x| x["id"].clone());
+            h["at"] = host.map_or(Value::Null, |x| json!(round6(from_of(x) + (a0 - trim_of(x)) / rate_of(x))));
+            out.push(h);
+        }
+    }
+    out.sort_by(|a, b| {
+        (a["mediaId"].as_str(), a["source"][0].as_f64().unwrap_or(0.))
+            .partial_cmp(&(b["mediaId"].as_str(), b["source"][0].as_f64().unwrap_or(0.)))
+            .unwrap_or(std::cmp::Ordering::Equal)
     });
     out
 }
@@ -409,6 +603,166 @@ fn neighbour<'a>(p: &'a Value, l: &Value, edge_in: bool) -> Option<&'a Value> {
     }
 }
 
+/// The id a cut goes by now: `id` itself, or the cut it was merged into
+/// (cuts that met at one join became one record; its `merged` names the
+/// ids it took in, so an agent holding either still reaches it).
+pub(crate) fn resolve_id(p: &Value, id: &str) -> String {
+    p["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(records)
+        .find(|r| {
+            r["merged"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|x| x == id))
+                && r["id"] != id
+        })
+        .and_then(|r| r["id"].as_str())
+        .unwrap_or(id)
+        .to_owned()
+}
+
+/// One record per join (w246): cuts that meet at one join (a pause cut
+/// beside a filler cut applied later, or a cut that took more of the media
+/// a join already left out) become one record whose `source` is everything
+/// the join leaves out, with each cut's kind, reason and words in `parts`
+/// and their ids in `merged`. The earliest cut's id is kept. Restore, keep
+/// and adjust then act on the whole join, never on half of it. Returns
+/// each merged-away id with the id that took it in.
+pub(crate) fn merge_joins(p: &mut Value) -> Vec<(String, String)> {
+    let mut out = vec![];
+    let Some(layers) = p["layers"].as_array() else {
+        return out;
+    };
+    // The records at one join: (holder index, records as (layer index,
+    // record), edge).
+    type Group<'a> = (usize, Vec<(usize, Value)>, &'a str);
+    let mut groups: Vec<Group> = vec![];
+    for (i, l) in layers.iter().enumerate() {
+        if !matches!(l["type"].as_str(), Some("video" | "audio")) {
+            continue;
+        }
+        let mut at_in: Vec<(usize, Value)> = records(l)
+            .filter(|r| r["edge"] == "in")
+            .map(|r| (i, r.clone()))
+            .collect();
+        let before = neighbour(p, l, true);
+        if let Some(n) = before {
+            let j = layers.iter().position(|x| x["id"] == n["id"]).unwrap_or(i);
+            at_in.extend(records(n).filter(|r| r["edge"] != "in").map(|r| (j, r.clone())));
+        }
+        if at_in.len() > 1 {
+            groups.push((i, at_in, "in"));
+        }
+        if neighbour(p, l, false).is_none() {
+            let at_out: Vec<(usize, Value)> = records(l)
+                .filter(|r| r["edge"] != "in")
+                .map(|r| (i, r.clone()))
+                .collect();
+            if at_out.len() > 1 {
+                groups.push((i, at_out, "out"));
+            }
+        }
+    }
+    if groups.is_empty() {
+        return out;
+    }
+    // (holder index, merged record, (layer index, id) of each record it replaces)
+    type Write = (usize, Value, Vec<(usize, String)>);
+    let mut writes: Vec<Write> = vec![];
+    for (holder, mut group, edge) in groups {
+        let l = &layers[holder];
+        group.sort_by(|(_, a), (_, b)| {
+            let key = |r: &Value| (r["at"].as_f64().unwrap_or(f64::INFINITY), r["source"][0].as_f64().unwrap_or(0.));
+            let (ka, kb) = (key(a), key(b));
+            ka.0.total_cmp(&kb.0).then(ka.1.total_cmp(&kb.1))
+        });
+        let span = |r: &Value| (r["source"][0].as_f64().unwrap_or(f64::NAN), r["source"][1].as_f64().unwrap_or(f64::NAN));
+        let (lo, hi) = group
+            .iter()
+            .map(|(_, r)| span(r))
+            .filter(|(a, b)| a.is_finite() && b.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
+        let source = join_source(p, l, edge == "in")
+            .filter(|(a, b)| b > a)
+            .or_else(|| (hi > lo).then_some((lo, hi)));
+        let Some((sa, sb)) = source else { continue };
+        let first = &group[0].1;
+        let mut parts: Vec<Value> = vec![];
+        let mut by_source: Vec<&Value> = group.iter().map(|(_, r)| r).collect();
+        by_source.sort_by(|a, b| span(a).0.total_cmp(&span(b).0));
+        for r in &by_source {
+            match r["parts"].as_array().filter(|x| !x.is_empty()) {
+                Some(own) => parts.extend(own.iter().cloned()),
+                None => parts.push(json!({"kind": r["kind"], "reason": r["reason"], "words": r["words"], "check": r["check"]})),
+            }
+        }
+        let kind = parts
+            .iter()
+            .filter_map(|x| x["kind"].as_str())
+            .find(|k| *k != "pause")
+            .unwrap_or("pause");
+        let words = by_source
+            .iter()
+            .filter_map(|r| r["words"].as_str().map(str::trim).filter(|w| !w.is_empty()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let reason = parts
+            .iter()
+            .map(|x| format!("{}: {}", x["kind"].as_str().unwrap_or(""), x["reason"].as_str().unwrap_or("")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut merged: Vec<Value> = vec![];
+        for (_, r) in &group {
+            for id in std::iter::once(&r["id"]).chain(r["merged"].as_array().into_iter().flatten()) {
+                if id.is_string() && *id != first["id"] && !merged.contains(id) {
+                    merged.push(id.clone());
+                }
+            }
+        }
+        let mut record = first.clone();
+        let rate = rate_of(l);
+        record["kind"] = json!(kind);
+        record["reason"] = json!(reason.chars().take(600).collect::<String>());
+        record["words"] = json!(words);
+        record["check"] = group.iter().find_map(|(_, r)| r["check"].as_str().map(|c| json!(c))).unwrap_or(Value::Null);
+        record["state"] = if group.iter().all(|(_, r)| r["state"] == "kept") { json!("kept") } else { Value::Null };
+        record["source"] = json!([round6(sa), round6(sb)]);
+        record["length"] = json!(round6((sb - sa) / rate.max(1e-9)));
+        record["edge"] = json!(edge);
+        record["parts"] = json!(parts);
+        record["merged"] = json!(merged);
+        // The join's crossfade, if any cut at it had one.
+        if record["tight"].is_null()
+            && let Some(t) = group.iter().find_map(|(_, r)| r["tight"].is_object().then(|| r["tight"].clone()))
+        {
+            record["tight"] = t;
+        }
+        let first_id = first["id"].as_str().unwrap_or("").to_owned();
+        for id in merged.iter().filter_map(Value::as_str) {
+            out.push((id.to_owned(), first_id.clone()));
+        }
+        let drop: Vec<(usize, String)> = group
+            .iter()
+            .filter_map(|(j, r)| Some((*j, r["id"].as_str()?.to_owned())))
+            .collect();
+        writes.push((holder, record, drop));
+    }
+    let list = p["layers"].as_array_mut().expect("layers");
+    for (holder, record, drop) in writes {
+        for (j, id) in drop {
+            without(&mut list[j], &id);
+        }
+        let l = &mut list[holder];
+        if !l["cuts"].is_array() {
+            l["cuts"] = json!([]);
+        }
+        l["cuts"].as_array_mut().expect("array").push(record);
+    }
+    out
+}
+
 fn protected(l: &Value, layers: &[Value], seen: &mut HashSet<String>) -> bool {
     if l["lock"] == true {
         return true;
@@ -425,13 +779,47 @@ fn protected(l: &Value, layers: &[Value], seen: &mut HashSet<String>) -> bool {
         .is_some_and(|g| protected(g, layers, seen))
 }
 fn holders(p: &Value, id: &str) -> Vec<(usize, Value)> {
-    p["layers"]
+    let all: Vec<(usize, Value)> = p["layers"]
         .as_array()
         .into_iter()
         .flatten()
         .enumerate()
         .filter_map(|(i, l)| Some((i, records(l).find(|r| r["id"] == id)?.clone())))
-        .collect()
+        .collect();
+    // A record copied onto a piece that isn't at its join (a split before
+    // w252 copied the head's records onto the tail): only the piece at the
+    // join holds it, per layer type.
+    let layers = p["layers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut out = vec![];
+    for kind in ["video", "audio"] {
+        let mine: Vec<&(usize, Value)> = all.iter().filter(|(i, _)| layers[*i]["type"] == kind).collect();
+        if mine.len() <= 1 {
+            out.extend(mine.into_iter().cloned());
+            continue;
+        }
+        let at: Vec<&(usize, Value)> = mine.iter().copied().filter(|(i, r)| at_its_join(p, &layers[*i], r)).collect();
+        match at.is_empty() {
+            true => out.push(mine[0].clone()),
+            false => out.extend(at.into_iter().cloned()),
+        }
+    }
+    out.extend(all.iter().filter(|(i, _)| !matches!(layers[*i]["type"].as_str(), Some("video" | "audio"))).cloned());
+    out
+}
+/// Whether piece `l` sits where its record `r` says the cut was: its source
+/// In at the removed media's end (edge in) or its source Out at its start.
+fn at_its_join(p: &Value, l: &Value, r: &Value) -> bool {
+    let fps = p["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
+    let rate = rate_of(l);
+    let slack = 0.5 * rate / fps;
+    let [sa, sb] = [r["source"][0].as_f64(), r["source"][1].as_f64()].map(|v| v.unwrap_or(f64::NAN));
+    // Or a join that leaves media out (a split's continuous join leaves none).
+    let gap = |edge_in: bool| join_source(p, l, edge_in).is_some_and(|(a, b)| b - a > SAME);
+    if r["edge"] == "in" {
+        (trim_of(l) - sb).abs() < slack || gap(true)
+    } else {
+        (trim_of(l) + l["dur"].as_f64().unwrap_or(0.) * rate - sa).abs() < slack || gap(false)
+    }
 }
 fn shift_keys(l: &mut Value, by: f64) {
     fn walk(v: &mut Value, by: f64) {
@@ -484,7 +872,7 @@ fn same_clip(a: &Value, b: &Value) -> bool {
     let strip = |l: &Value| {
         let mut d = l["d"].clone();
         if let Some(o) = d.as_object_mut() {
-            for key in ["trim", "fadeIn", "fadeOut", "audioFadeIn", "audioFadeOut", "audioGain", "gain"] {
+            for key in ["trim", "fadeIn", "fadeOut", "audioFadeIn", "audioFadeOut", "audioGain", "gain", "overlapIn", "overlapOut", "audioOverlapIn", "audioOverlapOut"] {
                 o.remove(key);
             }
         }
@@ -644,6 +1032,8 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
     let id = a["cutId"]
         .as_str()
         .ok_or_else(|| Error::invalid("restore_cut needs cutId, from pm.cuts.list()."))?;
+    let id = resolve_id(p, id);
+    let id = id.as_str();
     let layers = p["layers"].as_array().unwrap();
     let held = holders(p, id);
     if held.is_empty() {
@@ -665,10 +1055,12 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
             return Err(Error::invalid("This cut's record is damaged and can't be put back."));
         }
         let (trim, dur) = (trim_of(l), l["dur"].as_f64().unwrap_or(0.));
+        // Within half a frame: a piece put on whole frames since is still at its join.
+        let slack = 0.5 * rate / fps.max(1.);
         let joined = if r["edge"] == "in" {
-            (trim - sb).abs() < SAME
+            (trim - sb).abs() < slack
         } else {
-            (trim + dur * rate - sa).abs() < SAME
+            (trim + dur * rate - sa).abs() < slack
         };
         if !joined {
             return Err(Error::invalid(
@@ -709,6 +1101,10 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
         let _ = rate;
     }
     // Seamless neighbours become one clip again, when every holder has one.
+    // Seamless within half a frame (w237: a restore before had put its piece
+    // on whole frames, its far end 6 ms short, and the next restore beside it
+    // left separate clips).
+    let half = 0.5 / fps.max(1.);
     let all = next["layers"].as_array().unwrap().clone();
     let mut planned = vec![];
     for (i, r) in &held {
@@ -720,14 +1116,14 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
                 && same_clip(n, l)
                 && !protected(n, &all, &mut HashSet::new())
                 && if r["edge"] == "in" {
-                    (end_of(n) - t).abs() < SAME
+                    (end_of(n) - t).abs() < half
                         && (trim_of(n) + n["dur"].as_f64().unwrap_or(0.) * rate - trim_of(l)).abs()
-                            < SAME
+                            < half * rate
                 } else {
                     // Its neighbour still starts at the join (before opening up).
-                    (from_of(n) - t).abs() < SAME
+                    (from_of(n) - t).abs() < half
                         && (trim_of(n) - (trim_of(l) + l["dur"].as_f64().unwrap_or(0.) * rate)).abs()
-                            < SAME
+                            < half * rate
                 }
         });
         match neighbour {
@@ -768,6 +1164,15 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
                 None => d.remove("audioFadeOut"),
             };
         }
+        // The healed clip's out edge is the removed piece's: so is its overlap.
+        for key in ["overlapOut", "audioOverlapOut"] {
+            if let Some(d) = s["d"].as_object_mut() {
+                match r["d"].get(key) {
+                    Some(f) => d.insert(key.into(), f.clone()),
+                    None => d.remove(key),
+                };
+            }
+        }
         append_records(s, &r);
         merges.push((survivor.as_str().unwrap().to_owned(), removed.as_str().unwrap().to_owned()));
         gone.insert(removed.as_str().unwrap().to_owned());
@@ -799,8 +1204,11 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
             let lid = l["id"].as_str().unwrap_or("");
             if keep.contains(lid) && !gone.contains(lid) {
                 let d = l["dur"].as_f64().unwrap_or(0.);
+                // Exactly whole (w261: the record's length is rounded to the
+                // microsecond, and a piece left 0.2 µs short of the clip
+                // after it let a frame fall between them, black).
                 let whole = ((d * fps.max(1.)).round() / fps.max(1.)).max(frame);
-                if (whole - d).abs() > EPS {
+                if whole != d {
                     l["dur"] = json!(whole);
                 }
             }
@@ -966,11 +1374,12 @@ pub(crate) fn restore(p: &Value, a: &Value, fps: f64, comp_dur: f64) -> Result<(
 
 /// `edit_video` keep_cuts: marks the cuts `cutIds` as reviewed and kept.
 pub(crate) fn keep(p: &Value, a: &Value) -> Result<(Value, Value)> {
-    let ids: HashSet<&str> = a["cutIds"]
+    let ids: HashSet<String> = a["cutIds"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        .map(|id| resolve_id(p, id))
         .collect();
     if ids.is_empty() {
         return Err(Error::invalid("keep_cuts needs cutIds, from pm.cuts.list()."));
@@ -979,7 +1388,7 @@ pub(crate) fn keep(p: &Value, a: &Value) -> Result<(Value, Value)> {
     let mut kept = HashSet::new();
     for l in next["layers"].as_array_mut().unwrap() {
         for r in l["cuts"].as_array_mut().into_iter().flatten() {
-            if let Some(id) = r["id"].as_str().filter(|id| ids.contains(id)) {
+            if let Some(id) = r["id"].as_str().filter(|id| ids.contains(*id)) {
                 kept.insert(id.to_owned());
                 r["state"] = json!("kept");
             }

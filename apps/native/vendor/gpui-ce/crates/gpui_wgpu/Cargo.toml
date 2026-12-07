@@ -37,6 +37,9 @@ wgsl-rs.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 pollster.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = "0.38"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation.workspace = true
 core-video.workspace = true

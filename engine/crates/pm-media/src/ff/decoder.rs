@@ -23,6 +23,8 @@ use pm_protocol::color::{Range, SampleAlignment};
 use std::ffi::{CString, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 /// Planar layout of a pixel format the importer samples directly: every
 /// component on its own plane, LSB-aligned, little-endian, one depth.
@@ -175,6 +177,141 @@ impl PlanarLayout {
 
 struct Opaque {
     pool: FramePool,
+    /// The hardware surface format to accept from the decoder, or
+    /// `AV_PIX_FMT_NONE` for software decoding.
+    hw_format: ff::AVPixelFormat,
+}
+
+/// Where the time of decoders given a hardware device goes, summed over the
+/// process, in microseconds. Software decoders do not touch it.
+#[derive(Default)]
+pub struct HwStats {
+    /// Decoders opened with a device, and the time opening them took.
+    pub opens: AtomicU64,
+    pub open_us: AtomicU64,
+    /// From the first packet of a decoder to its first frame: the
+    /// hardware decoder is created inside this.
+    pub first_frame_us: AtomicU64,
+    /// Inside FFmpeg's send-packet and receive-frame calls.
+    pub decode_us: AtomicU64,
+    /// Copying surfaces from the GPU, and the frames copied.
+    pub download_us: AtomicU64,
+    pub frames: AtomicU64,
+    /// Wrapping or converting the downloaded frames.
+    pub adopt_us: AtomicU64,
+    /// Seeks within a session.
+    pub flushes: AtomicU64,
+}
+
+impl HwStats {
+    /// The counters, in declaration order.
+    pub fn snapshot(&self) -> [u64; 8] {
+        [
+            &self.opens,
+            &self.open_us,
+            &self.first_frame_us,
+            &self.decode_us,
+            &self.download_us,
+            &self.frames,
+            &self.adopt_us,
+            &self.flushes,
+        ]
+        .map(|c| c.load(Ordering::Relaxed))
+    }
+}
+
+pub static HW_STATS: HwStats = HwStats {
+    opens: AtomicU64::new(0),
+    open_us: AtomicU64::new(0),
+    first_frame_us: AtomicU64::new(0),
+    decode_us: AtomicU64::new(0),
+    download_us: AtomicU64::new(0),
+    frames: AtomicU64::new(0),
+    adopt_us: AtomicU64::new(0),
+    flushes: AtomicU64::new(0),
+};
+
+fn add_us(to: &AtomicU64, since: Instant) {
+    to.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// Hardware decoding on Linux through FFmpeg's hwaccels (VAAPI, NVDEC).
+/// Off unless `PM_MEDIA_HWDEC` asks for it (`auto`, `vaapi` or `cuda`):
+/// software decoding is the reference every platform shares, and a GPU
+/// decode is copied back to system memory, so it pays only for heavy
+/// streams. A stream or machine the GPU cannot decode falls back to the
+/// software decoder in the same session (FFmpeg asks `get_format` again
+/// without the hardware format).
+#[cfg(target_os = "linux")]
+mod hw {
+    use super::ff;
+    use std::collections::HashMap;
+    use std::ptr;
+    use std::sync::{Mutex, OnceLock};
+
+    fn requested() -> &'static [ff::AVHWDeviceType] {
+        static ASKED: OnceLock<Vec<ff::AVHWDeviceType>> = OnceLock::new();
+        ASKED.get_or_init(|| {
+            match std::env::var("PM_MEDIA_HWDEC")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "auto" | "1" => vec![ff::AV_HWDEVICE_TYPE_CUDA, ff::AV_HWDEVICE_TYPE_VAAPI],
+                "cuda" | "nvdec" => vec![ff::AV_HWDEVICE_TYPE_CUDA],
+                "vaapi" => vec![ff::AV_HWDEVICE_TYPE_VAAPI],
+                _ => vec![],
+            }
+        })
+    }
+
+    /// One device per type for the process, or the fact that it cannot be
+    /// opened here. Stored as an address: the reference is never freed.
+    fn device(kind: ff::AVHWDeviceType) -> Option<*mut ff::AVBufferRef> {
+        static DEVICES: OnceLock<Mutex<HashMap<u32, usize>>> = OnceLock::new();
+        let mut devices = DEVICES.get_or_init(Default::default).lock().unwrap();
+        let at = *devices.entry(kind).or_insert_with(|| unsafe {
+            let mut dev: *mut ff::AVBufferRef = ptr::null_mut();
+            let r = ff::av_hwdevice_ctx_create(&mut dev, kind, ptr::null(), ptr::null_mut(), 0);
+            if r < 0 { 0 } else { dev as usize }
+        });
+        (at != 0).then_some(at as *mut ff::AVBufferRef)
+    }
+
+    /// Gives `ctx` a hardware device `codec` decodes on, and returns the
+    /// surface format its frames then arrive in and the device type's name.
+    pub unsafe fn attach(
+        ctx: *mut ff::AVCodecContext,
+        codec: *const ff::AVCodec,
+    ) -> (ff::AVPixelFormat, Option<String>) {
+        unsafe {
+            for &kind in requested() {
+                let mut i = 0;
+                loop {
+                    let config = ff::avcodec_get_hw_config(codec, i);
+                    if config.is_null() {
+                        break;
+                    }
+                    i += 1;
+                    if (*config).device_type != kind
+                        || (*config).methods as u32 & ff::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX
+                            == 0
+                    {
+                        continue;
+                    }
+                    let Some(dev) = device(kind) else { break };
+                    let held = ff::av_buffer_ref(dev);
+                    if held.is_null() {
+                        break;
+                    }
+                    (*ctx).hw_device_ctx = held;
+                    let name = super::cstr(ff::av_hwdevice_get_type_name(kind));
+                    return ((*config).pix_fmt, name);
+                }
+            }
+            (ff::AV_PIX_FMT_NONE, None)
+        }
+    }
 }
 
 unsafe extern "C" fn get_buffer2(
@@ -234,12 +371,34 @@ unsafe extern "C" fn release(opaque: *mut c_void, _data: *mut u8) {
     unsafe { drop(Box::from_raw(opaque as *mut SlotRef)) }
 }
 
-/// Picks the first software format the decoder offers.
+/// Picks the hardware surface format this decoder was given a device for,
+/// when the decoder offers it; otherwise the first software format.
 unsafe extern "C" fn get_format(
-    _ctx: *mut ff::AVCodecContext,
+    ctx: *mut ff::AVCodecContext,
     fmt: *const ff::AVPixelFormat,
 ) -> ff::AVPixelFormat {
     unsafe {
+        let mut wanted = (*((*ctx).opaque as *const Opaque)).hw_format;
+        // A stream with alpha (HEVC's alpha layer) decodes in software: the
+        // hardware decoders produce its base layer only.
+        let mut p = fmt;
+        while wanted != ff::AV_PIX_FMT_NONE && *p != ff::AV_PIX_FMT_NONE {
+            let d = ff::av_pix_fmt_desc_get(*p);
+            if !d.is_null()
+                && (*d).flags as u32 & ff::AV_PIX_FMT_FLAG_HWACCEL == 0
+                && (*d).flags as u32 & ff::AV_PIX_FMT_FLAG_ALPHA != 0
+            {
+                wanted = ff::AV_PIX_FMT_NONE;
+            }
+            p = p.add(1);
+        }
+        let mut p = fmt;
+        while wanted != ff::AV_PIX_FMT_NONE && *p != ff::AV_PIX_FMT_NONE {
+            if *p == wanted {
+                return wanted;
+            }
+            p = p.add(1);
+        }
         let mut p = fmt;
         while *p != ff::AV_PIX_FMT_NONE {
             let d = ff::av_pix_fmt_desc_get(*p);
@@ -291,6 +450,14 @@ pub struct FfDecoder {
     pub copies: usize,
     /// Frames FFmpeg flagged corrupt (dropped, never returned).
     pub corrupt: usize,
+    /// Frames a hardware decoder produced (copied back from the GPU).
+    pub hardware_frames: usize,
+    hw_format: ff::AVPixelFormat,
+    hw_device: Option<String>,
+    /// When a decoder with a device got its first packet; cleared by its
+    /// first frame.
+    first_packet: Option<Instant>,
+    awaiting_first: bool,
     /// Interlacing of the last decoded frame.
     pub last_fields: FieldFlags,
 }
@@ -363,7 +530,15 @@ impl FfDecoder {
             {
                 (*ctx).thread_type = ff::FF_THREAD_SLICE as i32;
             }
-            let op = Box::into_raw(Box::new(Opaque { pool: pool.clone() }));
+            let opening = Instant::now();
+            #[cfg(target_os = "linux")]
+            let (hw_format, hw_device) = hw::attach(ctx, codec);
+            #[cfg(not(target_os = "linux"))]
+            let (hw_format, hw_device) = (ff::AV_PIX_FMT_NONE, None::<String>);
+            let op = Box::into_raw(Box::new(Opaque {
+                pool: pool.clone(),
+                hw_format,
+            }));
             (*ctx).opaque = op as *mut c_void;
             (*ctx).get_format = Some(get_format);
             (*ctx).get_buffer2 = Some(get_buffer2);
@@ -374,6 +549,10 @@ impl FfDecoder {
                 ff::avcodec_free_context(&mut ctx);
                 drop(Box::from_raw(op));
                 return Err(e);
+            }
+            if hw_format != ff::AV_PIX_FMT_NONE {
+                HW_STATS.opens.fetch_add(1, Ordering::Relaxed);
+                add_us(&HW_STATS.open_us, opening);
             }
             let name = cstr((*codec).name).unwrap_or_default();
             let internal_copy = INTERNAL_COPY.contains(&name.as_str());
@@ -389,6 +568,11 @@ impl FfDecoder {
                 draining: false,
                 copies: 0,
                 corrupt: 0,
+                hardware_frames: 0,
+                hw_format,
+                hw_device,
+                first_packet: None,
+                awaiting_first: hw_format != ff::AV_PIX_FMT_NONE,
                 last_fields: FieldFlags::default(),
             })
         }
@@ -398,6 +582,19 @@ impl FfDecoder {
         &self.name
     }
 
+    /// The hardware device type this decoder was given (`cuda`, `vaapi`),
+    /// whether or not the stream then decoded on it: see
+    /// [`FfDecoder::hardware`].
+    pub fn hardware_device(&self) -> Option<&str> {
+        self.hw_device.as_deref()
+    }
+
+    /// Whether frames have come from the hardware decoder. A decoder given a
+    /// device that fell back to software for its stream says `false`.
+    pub fn hardware(&self) -> bool {
+        self.hardware_frames > 0
+    }
+
     /// The decoder writes its output into pool frames itself.
     pub fn direct(&self) -> bool {
         self.dr1
@@ -405,6 +602,10 @@ impl FfDecoder {
 
     /// Sends one packet (`None` drains) and appends every frame now available.
     pub fn send(&mut self, p: Option<&Packet>, out: &mut Vec<DecodedFrame>) -> Result<()> {
+        let timed = self.hw_format != ff::AV_PIX_FMT_NONE;
+        if self.awaiting_first && self.first_packet.is_none() {
+            self.first_packet = Some(Instant::now());
+        }
         unsafe {
             match p {
                 Some(p) => {
@@ -435,7 +636,11 @@ impl FfDecoder {
                         ptr::copy_nonoverlapping(1u64.to_be_bytes().as_ptr(), sd, 8);
                         ptr::copy_nonoverlapping(a.as_ptr(), sd.add(8), a.len());
                     }
+                    let t = Instant::now();
                     let r = ff::avcodec_send_packet(self.ctx, self.pkt);
+                    if timed {
+                        add_us(&HW_STATS.decode_us, t);
+                    }
                     // Damaged packets are reported per frame; a decoder that
                     // rejects one keeps going with the next.
                     if r < 0 && r != ff::AVERROR_INVALIDDATA {
@@ -453,7 +658,11 @@ impl FfDecoder {
                 }
             }
             loop {
+                let t = Instant::now();
                 let r = ff::avcodec_receive_frame(self.ctx, self.frame);
+                if timed {
+                    add_us(&HW_STATS.decode_us, t);
+                }
                 if r == ff::averror(libc::EAGAIN) || r == ff::AVERROR_EOF {
                     break;
                 }
@@ -462,6 +671,33 @@ impl FfDecoder {
                     continue;
                 }
                 check(r, "receive frame")?;
+                if let Some(t) = self.first_packet.take() {
+                    add_us(&HW_STATS.first_frame_us, t);
+                    self.awaiting_first = false;
+                }
+                if self.hw_format != ff::AV_PIX_FMT_NONE && (*self.frame).format == self.hw_format {
+                    // A GPU surface: copy it to system memory once.
+                    let mut sw = ff::av_frame_alloc();
+                    if sw.is_null() {
+                        return Err(MediaError::OutOfMemory(0));
+                    }
+                    let t = Instant::now();
+                    let mut r = ff::av_hwframe_transfer_data(sw, self.frame, 0);
+                    add_us(&HW_STATS.download_us, t);
+                    HW_STATS.frames.fetch_add(1, Ordering::Relaxed);
+                    if r >= 0 {
+                        r = ff::av_frame_copy_props(sw, self.frame);
+                    }
+                    if r < 0 {
+                        ff::av_frame_free(&mut sw);
+                        ff::av_frame_unref(self.frame);
+                        check(r, "download hardware frame")?;
+                    }
+                    ff::av_frame_unref(self.frame);
+                    ff::av_frame_move_ref(self.frame, sw);
+                    ff::av_frame_free(&mut sw);
+                    self.hardware_frames += 1;
+                }
                 let flags = (*self.frame).flags as u32;
                 if flags & ff::AV_FRAME_FLAG_CORRUPT != 0 || (*self.frame).decode_error_flags != 0 {
                     if std::env::var_os("PM_MEDIA_TRACE").is_some() {
@@ -487,7 +723,12 @@ impl FfDecoder {
                 };
                 let f = ff::av_frame_alloc();
                 ff::av_frame_move_ref(f, self.frame);
-                out.push(self.adopt(pts, f)?);
+                let t = Instant::now();
+                let adopted = self.adopt(pts, f)?;
+                if timed {
+                    add_us(&HW_STATS.adopt_us, t);
+                }
+                out.push(adopted);
             }
         }
         Ok(())
@@ -580,6 +821,9 @@ impl FfDecoder {
     /// point (a seek within one session).
     pub fn flush(&mut self) {
         unsafe { ff::avcodec_flush_buffers(self.ctx) };
+        if self.hw_format != ff::AV_PIX_FMT_NONE {
+            HW_STATS.flushes.fetch_add(1, Ordering::Relaxed);
+        }
         self.draining = false;
     }
 }
@@ -604,6 +848,19 @@ unsafe fn convert_to_planar(
     f: *const ff::AVFrame,
     range: Range,
     label: String,
+) -> Result<DecodedFrame> {
+    unsafe { convert_to_planar_with(pool, f, range, label, true) }
+}
+
+/// `direct` lets NV12 and P010 rows, which hardware decoders return for
+/// every frame, be split without the per-sample reader. The result is the
+/// same either way.
+unsafe fn convert_to_planar_with(
+    pool: &FramePool,
+    f: *const ff::AVFrame,
+    range: Range,
+    label: String,
+    direct: bool,
 ) -> Result<DecodedFrame> {
     unsafe {
         let fmt = (*f).format;
@@ -690,8 +947,39 @@ unsafe fn convert_to_planar(
             }
         };
         let neutral = if depth > 8 { 1u16 << (depth - 1) } else { 128 };
+        let semi = direct && (fmt == ff::AV_PIX_FMT_NV12 || fmt == ff::AV_PIX_FMT_P010LE);
         for (op, plane) in layout.planes.iter().enumerate() {
             for y in 0..plane.height {
+                if semi {
+                    // Plane 0 is luma; plane 1 interleaves Cb and Cr.
+                    let (sp, step, first) = match op {
+                        0 => (0, 1, 0),
+                        1 => (1, 2, 0),
+                        _ => (1, 2, 1),
+                    };
+                    let src = (*f).data[sp].offset(y as isize * (*f).linesize[sp] as isize);
+                    let dst = slot.ptr().add(plane.offset + y * plane.stride);
+                    if bps == 1 {
+                        if step == 1 {
+                            ptr::copy_nonoverlapping(src, dst, plane.width);
+                        } else {
+                            let src = std::slice::from_raw_parts(src, plane.width * 2);
+                            let dst = std::slice::from_raw_parts_mut(dst, plane.width);
+                            for (o, pair) in dst.iter_mut().zip(src.chunks_exact(2)) {
+                                *o = pair[first];
+                            }
+                        }
+                    } else {
+                        // P010 keeps its 10 bits at the top of each word.
+                        let src = src as *const u16;
+                        let dst = dst as *mut u16;
+                        for x in 0..plane.width {
+                            let v = src.add(x * step + first).read_unaligned();
+                            dst.add(x).write_unaligned(u16::from_le(v) >> 6);
+                        }
+                    }
+                    continue;
+                }
                 if pal {
                     // Palette entries are native-endian 0xAARRGGBB.
                     let palette = (*f).data[1] as *const u32;
@@ -760,5 +1048,47 @@ unsafe fn convert_to_planar(
             })),
             color: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The direct NV12/P010 split writes what the per-sample reader writes.
+    #[test]
+    fn direct_semi_planar_conversion_matches_the_per_sample_one() {
+        let pool = FramePool::new(64 << 20);
+        for fmt in [ff::AV_PIX_FMT_NV12, ff::AV_PIX_FMT_P010LE] {
+            for (w, h) in [(64, 36), (37, 21), (2, 2), (1, 1)] {
+                unsafe {
+                    let mut f = ff::av_frame_alloc();
+                    (*f).format = fmt;
+                    (*f).width = w;
+                    (*f).height = h;
+                    assert!(ff::av_frame_get_buffer(f, 0) >= 0);
+                    let mut seed = 0x9e37_79b9u32 ^ (w * 131 + h) as u32;
+                    for (p, rows) in [(0, h), (1, (h + 1) / 2)] {
+                        let len = ((*f).linesize[p] * rows) as usize;
+                        for i in 0..len {
+                            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            *(*f).data[p].add(i) = (seed >> 24) as u8;
+                        }
+                    }
+                    let run = |direct| {
+                        convert_to_planar_with(&pool, f, Range::Limited, "x".into(), direct)
+                            .unwrap()
+                    };
+                    let (fast, slow) = (run(true), run(false));
+                    assert_eq!(fast.format, slow.format, "{fmt} {w}x{h}");
+                    assert_eq!(
+                        fast.md5_hex().unwrap(),
+                        slow.md5_hex().unwrap(),
+                        "{fmt} {w}x{h}"
+                    );
+                    ff::av_frame_free(&mut f);
+                }
+            }
+        }
     }
 }

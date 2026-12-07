@@ -5,9 +5,18 @@
 //! ground (the stage's dim is a plain veil under it). The mark is a signed
 //! distance field made once from its outline, on the worker that compiles the
 //! shader; nothing is made or read back per frame.
+#[cfg(target_os = "macos")]
 use gpui::{NativeTexture, TextureLease, Window};
+#[cfg(target_os = "macos")]
 use metal::*;
+#[cfg(target_os = "macos")]
 use std::sync::{Arc, mpsc};
+
+#[cfg(not(target_os = "macos"))]
+#[path = "light_cpu.rs"]
+mod cpu;
+#[cfg(not(target_os = "macos"))]
+pub use cpu::{LightState, Picture, paint};
 
 /// What one frame of the mark shows (`light.metal`'s `Light`).
 #[repr(C)]
@@ -43,14 +52,18 @@ pub struct Light {
 const DOMAIN: [f32; 4] = [-96., -80., 96., 82.];
 const FIELD: (usize, usize) = (1024, 864);
 
+#[cfg(target_os = "macos")]
 #[derive(Debug)]
 struct Lease(#[allow(dead_code)] Arc<OutputHandle>);
+#[cfg(target_os = "macos")]
 #[derive(Debug)]
 struct OutputHandle;
+#[cfg(target_os = "macos")]
 impl TextureLease for Lease {
     fn gpu_completed(&self, _: bool) {}
 }
 
+#[cfg(target_os = "macos")]
 pub struct LightRenderer {
     queue: CommandQueue,
     event: Event,
@@ -61,6 +74,7 @@ pub struct LightRenderer {
     /// GPUI lets go of it.
     outputs: Vec<((u32, u32), Texture, Arc<OutputHandle>)>,
 }
+#[cfg(target_os = "macos")]
 impl LightRenderer {
     /// Compiles the shader and makes the mark's field (a worker's job).
     pub fn new(device: &DeviceRef) -> Result<Self, String> {
@@ -170,6 +184,7 @@ impl LightRenderer {
     }
 }
 
+#[cfg(target_os = "macos")]
 /// The renderer, made on a worker from the stage's first frame.
 #[derive(Default)]
 pub struct LightState {
@@ -179,6 +194,7 @@ pub struct LightState {
     /// The last frames: a held picture is drawn once.
     last: Vec<(Light, Arc<NativeTexture>)>,
 }
+#[cfg(target_os = "macos")]
 impl LightState {
     pub fn warm(&mut self, window: &Window) {
         if self.renderer.is_some() || self.warming.is_some() || self.failed {
@@ -454,7 +470,7 @@ mod tests {
         }
     }
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod gpu_cost {
     #[test]
     #[ignore = "measures the GPU; run by hand"]

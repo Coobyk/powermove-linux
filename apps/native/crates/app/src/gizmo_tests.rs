@@ -1,5 +1,3 @@
-#![cfg(target_os = "macos")]
-
 //! Viewer gizmos: real pointer input through the mounted viewer panel into kernel
 //! gestures. The scene is real; the engine overlay is observed at its entry point.
 use crate::gizmo::{GizmoSurface, Host, Navigate, Tool, ViewFrame, text::TextInput};
@@ -11,6 +9,9 @@ use gpui::{
     App, AppContext, Bounds, CursorStyle, Entity, Modifiers, MouseButton, MouseDownEvent,
     MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px,
 };
+#[cfg(not(target_os = "macos"))]
+use crate::gizmo::text::TextEvent;
+#[cfg(target_os = "macos")]
 use gpui_macos::native_text::TextEvent;
 use pm_engine_service::OverlayLine;
 use pm_kernel::{Call, Caller, HistoryCall, Request, SelectionCall};
@@ -90,7 +91,7 @@ impl FakeInput {
         self.send(TextEvent::Changed(self.value.borrow().clone()));
     }
     fn key(&self, key: &'static str) {
-        self.send(TextEvent::Key(key));
+        self.send(TextEvent::Key(key.into()));
     }
     /// Keys typed faster than they are handed over: still on their way.
     fn type_queued(&self, text: &str) {

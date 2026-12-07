@@ -33,8 +33,11 @@ pub fn corpus_dir() -> PathBuf {
     let dir = std::env::var_os("PM_MEDIA_CORPUS")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
+            PathBuf::from(std::env::var("HOME").unwrap()).join(if cfg!(target_os = "macos") {
+                "Library/Caches/powermove-engine/media-corpus"
+            } else {
+                ".cache/powermove-engine/media-corpus"
+            })
         });
     assert!(
         dir.join("h264-bpyramid.mp4").is_file(),
@@ -48,8 +51,11 @@ pub fn ffmpeg_bin() -> PathBuf {
     let dir = std::env::var_os("PM_FFMPEG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
+            PathBuf::from(std::env::var("HOME").unwrap()).join(if cfg!(target_os = "macos") {
+                "Library/Caches/powermove-engine/ffmpeg/out"
+            } else {
+                ".cache/powermove-engine/ffmpeg/out"
+            })
         });
     dir.join("bin/ffmpeg")
 }
@@ -137,6 +143,9 @@ pub struct BackendRun {
     pub backend: Backend,
     pub name: String,
     pub hardware: bool,
+    /// The FFmpeg hardware device type given and the frames it decoded in
+    /// the sequential pass.
+    pub hardware_device: Option<(String, usize)>,
     pub output: String,
     pub frames: usize,
     pub copied_frames: usize,
@@ -423,12 +432,17 @@ pub fn run_file(path: &Path, only: Option<&[Backend]>, purpose: DecodePurpose) -
             norm.push(norm_hash(f));
         }
         drop(by_sample);
+        // After decoding: an FFmpeg hardware decoder is known to be one only
+        // once frames have come from the device.
+        let hardware = info.hardware || dec.info().hardware;
+        let hardware_device = dec.ffmpeg_hardware().map(|(n, f)| (n.to_string(), f));
         drop(dec);
         let seq_ms = t0.elapsed().as_secs_f64() * 1e3;
         let mut run = BackendRun {
             backend: b,
             name: info.name.clone(),
-            hardware: info.hardware,
+            hardware,
+            hardware_device,
             output,
             frames: n,
             copied_frames: copied,

@@ -28,7 +28,7 @@ elif [[ "$PLATFORM" == linux ]]; then
 else
   DEFAULT_OUT="$HERE/out"
 fi
-OUT="$(cd "$DEFAULT_OUT" && pwd)" || { echo "error: no build output at $DEFAULT_OUT" >&2; exit 1; }
+OUT="$(cd "$DEFAULT_OUT" && pwd -P)" || { echo "error: no build output at $DEFAULT_OUT" >&2; exit 1; }
 
 normalize_arch() {
   case "$1" in x86_64|amd64) echo x86_64 ;; arm64|aarch64) echo arm64 ;; *) return 1 ;; esac
@@ -171,6 +171,8 @@ for bin in "${binaries[@]}"; do
         fail "$rel dependency $dep is unresolved in ldd"
         continue
       fi
+      # ldd prints the runpath as written ($ORIGIN/../lib -> out/bin/../lib).
+      dest="$(realpath -m -- "$dest")"
       internal=0
       for soname in "${linux_sonames[@]}"; do [[ "$dep" == "$soname" ]] && internal=1; done
       if (( internal )); then
@@ -282,7 +284,8 @@ list_names() {
 declare_lists() {
   for kind in protocol device demuxer muxer decoder encoder filter hwaccel; do
     list_names "$kind" | sort -u > "$TMP/$kind"
-    [[ -s "$TMP/$kind" ]] || fail "could not list ${kind}s from ffmpeg"
+    # A Linux build without VAAPI has no hwaccels; required ones are checked below.
+    [[ -s "$TMP/$kind" || ( "$kind" == hwaccel && "$PLATFORM" == linux ) ]] || fail "could not list ${kind}s from ffmpeg"
   done
 }
 

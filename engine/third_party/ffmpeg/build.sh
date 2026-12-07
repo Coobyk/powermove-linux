@@ -344,8 +344,16 @@ build_zimg() {
   fi
 }
 
+# NVENC on Linux: headers only. FFmpeg loads libcuda and libnvidia-encode from
+# the NVIDIA driver at run time, so nothing NVIDIA ships is linked.
+build_nvcodec() {
+  [[ "$PLATFORM" == linux ]] || return 0
+  log "install nv-codec-headers"
+  make -C "$(src_of nv-codec-headers)" PREFIX="$PREFIX" LIBDIR=lib install
+}
+
 # Each step in a subshell, so a failed `cd` cannot leak into the next one.
-for step in zlib libvpx opus dav1d svtav1 freetype harfbuzz zimg; do
+for step in zlib libvpx opus dav1d svtav1 freetype harfbuzz zimg nvcodec; do
   ( "build_$step" )
 done
 
@@ -397,15 +405,26 @@ else
   if [[ "${PM_FFMPEG_VAAPI:-auto}" == 1 && "$VAAPI" != 1 ]]; then die "PM_FFMPEG_VAAPI=1 but libva >= 0.35.0 was not found by pkg-config"; fi
   (( VAAPI )) && CONFIGURE_FLAGS+=(--enable-vaapi) && log "VAAPI enabled (libva found)"
 
-  # The doubled dollars survive FFmpeg configure's eval and make expansion;
-  # make then passes the shell-quoted literal $ORIGIN to the linker.
+  # The escaped dollars survive FFmpeg configure's eval; make then passes the
+  # shell-quoted literal $ORIGIN to the linker. Executables link through one
+  # make expansion ($$ in config.mak). Libraries link through ffbuild/library.mak,
+  # whose $(eval) template and $(call) expand LDSOFLAGS twice, so they need $$$$.
   LINUX_EXE_RPATH='--extra-ldexeflags=-Wl,-rpath,'"'"'\$\$ORIGIN/../lib'"'"
-  LINUX_SO_RPATH='--extra-ldsoflags=-Wl,-rpath,'"'"'\$\$ORIGIN'"'"
+  LINUX_SO_RPATH='--extra-ldsoflags=-Wl,-rpath,'"'"'\$\$\$\$ORIGIN'"'"
+  # No --extra-cflags: FFmpeg compiles in-tree by relative path, so it needs no
+  # -ffile-prefix-map, and configure records its arguments verbatim in the
+  # libraries (FFMPEG_CONFIGURATION), which would leak $WORK. --enable-shared
+  # already builds position-independent code.
   CONFIGURE_FLAGS+=(
     --target-os=linux
-    --extra-cflags="$BASE_FLAGS"
+    --enable-ffnvcodec --enable-nvenc --enable-nvdec
     "$LINUX_EXE_RPATH"
     "$LINUX_SO_RPATH"
+    # SVT-AV1's CMake build hands nasm absolute source paths, which become local
+    # STT_FILE symbols. strip removes them, but the GNU build ID is hashed before
+    # that, so the build ID would follow $WORK. Dropping local symbols at link
+    # time keeps libavcodec byte-identical across work directories.
+    --extra-ldsoflags=-Wl,--discard-all
     # libstdc++ for harfbuzz and zimg (C++). iconv is in glibc on GNU/Linux.
     --extra-libs="-lstdc++ -lm"
   )

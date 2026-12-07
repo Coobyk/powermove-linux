@@ -1507,6 +1507,9 @@ mod tests {
             vcx.update(|w, cx| {
                 picker.read_with(cx, |p, cx| {
                     assert_eq!(p.focus_index, VALUE_STOP);
+                    #[cfg(target_os = "linux")]
+                    assert!(p.stops[VALUE_STOP].contains_focused(w, cx));
+                    #[cfg(not(target_os = "linux"))]
                     assert!(p.stops[VALUE_STOP].is_focused(w));
                     assert!(p.focus.contains_focused(w, cx));
                 })

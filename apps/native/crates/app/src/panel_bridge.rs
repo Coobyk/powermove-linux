@@ -6,7 +6,9 @@
 use crate::session::Controller;
 #[cfg(target_os = "macos")]
 use gpui_macos::feel as platform_feel;
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+use gpui_linux::feel as platform_feel;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod platform_feel {
     pub fn enabled() -> bool {
         false

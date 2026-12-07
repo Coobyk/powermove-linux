@@ -1,0 +1,145 @@
+#!/bin/sh
+# Checks that this machine can run this Powermove bundle and says what each
+# missing piece costs. Exits 1 only when the app cannot start or draw.
+#   doctor            (AppRun --pm-doctor)
+set -u
+self=$(readlink -f -- "$0" 2>/dev/null) || self=$0
+appdir=$(CDPATH='' cd -- "$(dirname -- "$self")/../../.." && pwd)
+bindir="$appdir/usr/bin"
+failed=0
+ok() { printf '  ok    %s\n' "$*"; }
+warn() { printf '  warn  %s\n' "$*"; }
+fail() { printf '  FAIL  %s\n' "$*"; failed=1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+# A shared library the loader can find by SONAME.
+have_lib() {
+  if have ldconfig; then ldconfig -p 2>/dev/null | grep -q "[[:space:]]$1 "; return; fi
+  for d in /usr/lib /usr/lib64 /lib /lib64 /usr/lib/*-linux-gnu; do [ -e "$d/$1" ] && return 0; done
+  return 1
+}
+newer_or_equal() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$2" ]; }
+
+echo "Powermove bundle: $appdir"
+info="$appdir/usr/share/powermove/build-info"
+need_glibc=$(sed -n 's/^glibc_min=//p' "$info" 2>/dev/null)
+need_arch=$(sed -n 's/^arch=//p' "$info" 2>/dev/null)
+[ -f "$info" ] && sed 's/^/  /' "$info"
+
+echo "System"
+arch=$(uname -m)
+if [ -n "$need_arch" ] && [ "$arch" != "$need_arch" ]; then fail "this bundle is for $need_arch, this machine is $arch"
+else ok "architecture $arch"; fi
+glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')
+if [ -z "$glibc" ]; then fail "no GNU C library (musl systems are not supported)"
+elif [ -n "$need_glibc" ] && ! newer_or_equal "$glibc" "$need_glibc"; then fail "glibc $glibc is older than the $need_glibc this bundle was built against"
+else ok "glibc $glibc${need_glibc:+ (needs $need_glibc)}"; fi
+
+echo "Bundle"
+for exe in powermove-native pm-store-helper pm-glsl-compiler ffmpeg ffprobe pm-cli; do
+  path="$bindir/$exe"
+  if [ ! -x "$path" ]; then
+    case "$exe" in
+      pm-cli) ;;
+      ffmpeg|ffprobe) warn "$exe is not bundled: import and export use the system FFmpeg" ;;
+      *) fail "$exe is missing from usr/bin" ;;
+    esac
+    continue
+  fi
+  missing=$(env -u LD_LIBRARY_PATH ldd "$path" 2>/dev/null | awk '/not found/ {print $1}' | sort -u | tr '\n' ' ')
+  if [ -n "$missing" ]; then
+    fail "$exe: missing shared libraries: $missing"
+    for lib in $missing; do
+      case "$lib" in
+        libwebkit2gtk-4.1.so.0|libjavascriptcoregtk-4.1.so.0) echo "        install WebKitGTK 4.1: libwebkit2gtk-4.1-0 (Debian/Ubuntu), webkit2gtk4.1 (Fedora), webkit2gtk-4.1 (Arch)" ;;
+        libgtk-3.so.0|libgdk-3.so.0) echo "        install GTK 3: libgtk-3-0" ;;
+        libsoup-3.0.so.0) echo "        install libsoup 3: libsoup-3.0-0" ;;
+      esac
+    done
+  else ok "$exe: every shared library resolves"; fi
+done
+
+echo "Display and GPU"
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then ok "Wayland session ($WAYLAND_DISPLAY)"
+elif [ -n "${DISPLAY:-}" ]; then ok "X11 session ($DISPLAY)"
+else warn "neither WAYLAND_DISPLAY nor DISPLAY is set: no window can open from this shell"; fi
+if have_lib libvulkan.so.1; then ok "Vulkan loader (libvulkan.so.1)"
+else fail "no Vulkan loader: install libvulkan1 (Debian/Ubuntu), vulkan-loader (Fedora), vulkan-icd-loader (Arch)"; fi
+icds=$(ls /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json \
+  "${XDG_DATA_HOME:-$HOME/.local/share}"/vulkan/icd.d/*.json 2>/dev/null | wc -l)
+if [ "$icds" -gt 0 ]; then ok "$icds Vulkan driver(s) registered"
+else fail "no Vulkan driver: install mesa-vulkan-drivers, or the NVIDIA driver"; fi
+if have vulkaninfo; then
+  gpus=$(vulkaninfo --summary 2>/dev/null | sed -n 's/^[[:space:]]*deviceName[[:space:]]*=[[:space:]]*//p' | tr '\n' ';')
+  [ -n "$gpus" ] && ok "Vulkan devices: $gpus"
+  case "$gpus" in *llvmpipe*) case "$gpus" in *\;*\;*) ;; *) warn "only software Vulkan (llvmpipe): the app runs, slowly" ;; esac ;; esac
+fi
+
+echo "Video"
+ffmpeg="$bindir/ffmpeg"
+if [ -x "$ffmpeg" ]; then
+  encoders=$("$ffmpeg" -hide_banner -encoders 2>/dev/null)
+  hwaccels=$("$ffmpeg" -hide_banner -hwaccels 2>/dev/null)
+  if [ -z "$encoders" ]; then fail "the bundled ffmpeg does not run"
+  else
+    ok "bundled ffmpeg runs: $("$ffmpeg" -version 2>/dev/null | head -n1 | cut -d' ' -f1-3)"
+    if echo "$encoders" | grep -q h264_nvenc; then
+      if have_lib libnvidia-encode.so.1; then ok "NVENC: encoder built in and libnvidia-encode.so.1 is installed"
+      elif have nvidia-smi; then warn "NVENC: NVIDIA driver without libnvidia-encode.so.1; install libnvidia-encode-<driver major> for hardware H.264/HEVC export"
+      else ok "NVENC: built in; no NVIDIA driver on this machine"; fi
+    else warn "the bundled ffmpeg has no NVENC encoders"; fi
+    if echo "$hwaccels" | grep -q vaapi; then
+      if have_lib libva.so.2; then ok "VAAPI: built in and libva.so.2 is installed"
+      else warn "VAAPI: built in, but libva.so.2 is not installed (libva2)"; fi
+    fi
+    if ! echo "$encoders" | grep -q libx264; then
+      sys=$(PATH=$(echo ":$PATH:" | sed "s|:$bindir:|:|g; s|^:||; s|:\$||") command -v ffmpeg 2>/dev/null)
+      if [ -n "$sys" ] && "$sys" -hide_banner -encoders 2>/dev/null | grep -q libx264; then
+        ok "software H.264/HEVC export: system ffmpeg at $sys (the bundled LGPL build has no libx264)"
+      else
+        warn "software H.264/HEVC export needs a system ffmpeg with libx264 (install ffmpeg); without it those exports need NVENC"
+      fi
+    fi
+  fi
+fi
+
+# Extension panels and pages are WebKitGTK 4.1 documents. The library and its
+# page processes (WebKitWebProcess, WebKitNetworkProcess) are the system's:
+# they start each other by absolute path and cannot live in a bundle.
+if env -u LD_LIBRARY_PATH ldd "$bindir/powermove-native" 2>/dev/null | grep -q 'libwebkit2gtk-4\.1\.so\.0'; then
+  echo "Extension panels"
+  if have_lib libwebkit2gtk-4.1.so.0; then ok "WebKitGTK 4.1 (libwebkit2gtk-4.1.so.0)"
+  else fail "WebKitGTK 4.1 is not installed (libwebkit2gtk-4.1-0): Powermove cannot start"; fi
+  case "${PM_WEBKIT_SANDBOX:-}" in
+    0) warn "PM_WEBKIT_SANDBOX=0: extension pages run without WebKit's sandbox" ;;
+    1) ok "PM_WEBKIT_SANDBOX=1: WebKit's sandbox is forced on" ;;
+    *)
+      if ! have bwrap; then warn "no bwrap (bubblewrap): extension pages run without WebKit's sandbox"
+      elif ! have xdg-dbus-proxy; then warn "no xdg-dbus-proxy: extension pages run without WebKit's sandbox"
+      elif bwrap --unshare-all --ro-bind / / true >/dev/null 2>&1; then ok "page sandbox: bubblewrap and xdg-dbus-proxy work"
+      else warn "bubblewrap cannot create a user namespace here (containers, or kernel.apparmor_restrict_unprivileged_userns=1): extension pages run without WebKit's sandbox"; fi ;;
+  esac
+fi
+
+echo "Desktop helpers"
+if have zenity || have kdialog; then ok "file dialogs: $(have zenity && echo zenity) $(have kdialog && echo kdialog)"
+else warn "no zenity or kdialog: Open, Save and Import dialogs cannot appear"; fi
+have xdg-open && ok "xdg-open" || warn "no xdg-open (xdg-utils): links and Show in Files do nothing"
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  have wl-copy && have wl-paste && ok "clipboard: wl-clipboard" || warn "no wl-copy/wl-paste (wl-clipboard): some clipboard actions fail"
+else
+  have xclip && ok "clipboard: xclip" || warn "no xclip: some clipboard actions fail"
+fi
+have notify-send && ok "notify-send" || warn "no notify-send (libnotify-bin): no desktop notifications"
+have secret-tool && ok "secret-tool" || warn "no secret-tool (libsecret-tools): sign-in is not remembered in the keyring"
+have fc-list && ok "fontconfig (fc-list)" || warn "no fc-list (fontconfig): the font list is empty"
+if have tesseract; then
+  if tesseract --list-langs 2>/dev/null | grep -qx eng; then ok "tesseract with English data (text in frames)"
+  else warn "tesseract has no English data (tesseract-ocr-eng): text in frames is not detected"; fi
+else warn "no tesseract (tesseract-ocr): text in frames is not detected"; fi
+have curl && ok "curl" || warn "no curl: agent runtimes cannot download"
+if [ -n "${APPIMAGE:-}" ]; then
+  have fusermount || have fusermount3 || warn "no fusermount: run the AppImage with --appimage-extract-and-run"
+fi
+
+if [ "$failed" = 1 ]; then echo "Powermove cannot run here until the FAIL lines are fixed."; exit 1; fi
+echo "Powermove can run here."

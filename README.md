@@ -197,7 +197,7 @@ docs/            Design language, engine and native architecture notes, telemetr
 
 ## Build from source
 
-Powermove builds on **macOS 14 or later on Apple silicon**. Prerequisites:
+Powermove builds on **macOS 14 or later on Apple silicon**. A Linux developer build (Ubuntu, Vulkan) is described in [docs/native/linux.md](docs/native/linux.md). Prerequisites:
 
 - Xcode Command Line Tools: `xcode-select --install`
 - [rustup](https://rustup.rs) — each Rust workspace pins **Rust 1.96.1** in `rust-toolchain.toml`, installed automatically on first use.

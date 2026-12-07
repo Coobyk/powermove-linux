@@ -43,8 +43,13 @@ fn ffmpeg() -> std::path::PathBuf {
     std::env::var_os("PM_FFMPEG_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
+            std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(
+                if cfg!(target_os = "macos") {
+                    "Library/Caches/powermove-engine/ffmpeg/out"
+                } else {
+                    ".cache/powermove-engine/ffmpeg/out"
+                },
+            )
         })
         .join("bin/ffmpeg")
 }

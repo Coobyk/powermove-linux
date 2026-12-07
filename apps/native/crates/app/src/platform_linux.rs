@@ -1,7 +1,8 @@
 //! Linux implementations of the app platform services. Desktop integration is
-//! deliberately conservative: xdg-open/dbus for documents and folders,
-//! zenity/kdialog for file choosers, and wl-clipboard/xclip when present.
-//! Every chooser is asynchronous, matching the AppKit sheet contract.
+//! deliberately conservative: xdg-open/dbus for documents and folders, the
+//! XDG file-chooser portal first and zenity/kdialog as its fallback, and
+//! wl-clipboard/xclip when present. Every chooser is asynchronous, matching
+//! the AppKit sheet contract.
 
 use std::{
     path::{Path, PathBuf},
@@ -96,6 +97,97 @@ fn chooser() -> Option<&'static str> {
         .find(|c| command_exists(c))
 }
 
+enum PortalOutcome<T> {
+    Done(T),
+    Unavailable,
+}
+
+fn portal_filter(extensions: &[&str]) -> Option<ashpd::desktop::file_chooser::FileFilter> {
+    if extensions.is_empty() {
+        return None;
+    }
+    let mut filter = ashpd::desktop::file_chooser::FileFilter::new("Supported files");
+    for extension in extensions {
+        filter = filter.glob(&format!("*.{extension}"));
+    }
+    Some(filter)
+}
+
+fn portal_uri_path(uri: &ashpd::Uri) -> Option<PathBuf> {
+    url::Url::parse(uri.as_str()).ok()?.to_file_path().ok()
+}
+
+fn portal_open_paths(
+    xid: Option<u64>,
+    files: bool,
+    folders: bool,
+    multiple: bool,
+    extensions: &[&str],
+    prompt: &str,
+    default: Option<&Path>,
+) -> PortalOutcome<Vec<PathBuf>> {
+    use ashpd::desktop::file_chooser::SelectedFiles;
+    let result = futures_lite::future::block_on(async {
+        let mut request = SelectedFiles::open_file()
+            .title(prompt)
+            .accept_label(prompt)
+            .modal(true)
+            .multiple(multiple)
+            .directory(folders && !files);
+        if let Some(xid) = xid {
+            request = request.identifier(ashpd::WindowIdentifier::from_xid(xid));
+        }
+        if let Some(filter) = portal_filter(extensions) {
+            request = request.filter(filter);
+        }
+        if let Some(default) = default {
+            let folder = if default.is_dir() { Some(default) } else { default.parent() };
+            if let Some(folder) = folder {
+                request = request.current_folder(folder)?;
+            }
+        }
+        let selected = request.send().await?.response()?;
+        Ok::<_, ashpd::Error>(selected.uris().iter().filter_map(portal_uri_path).collect::<Vec<_>>())
+    });
+    match result {
+        Ok(paths) => PortalOutcome::Done(paths),
+        Err(ashpd::Error::Response(_)) => PortalOutcome::Done(vec![]),
+        Err(_) => PortalOutcome::Unavailable,
+    }
+}
+
+fn portal_save_path(
+    xid: Option<u64>,
+    name: &str,
+    directory: Option<&Path>,
+    extensions: &[&str],
+) -> PortalOutcome<Option<PathBuf>> {
+    use ashpd::desktop::file_chooser::SelectedFiles;
+    let result = futures_lite::future::block_on(async {
+        let mut request = SelectedFiles::save_file()
+            .title("Save")
+            .accept_label("Save")
+            .modal(true)
+            .current_name(name);
+        if let Some(xid) = xid {
+            request = request.identifier(ashpd::WindowIdentifier::from_xid(xid));
+        }
+        if let Some(filter) = portal_filter(extensions) {
+            request = request.filter(filter);
+        }
+        if let Some(directory) = directory {
+            request = request.current_folder(directory)?;
+        }
+        let selected = request.send().await?.response()?;
+        Ok::<_, ashpd::Error>(selected.uris().first().and_then(portal_uri_path))
+    });
+    match result {
+        Ok(path) => PortalOutcome::Done(path),
+        Err(ashpd::Error::Response(_)) => PortalOutcome::Done(None),
+        Err(_) => PortalOutcome::Unavailable,
+    }
+}
+
 fn zenity_filter(extensions: &[&str]) -> Option<String> {
     (!extensions.is_empty()).then(|| {
         let patterns = extensions
@@ -135,11 +227,7 @@ fn zenity_open(
     if !output.status.success() {
         return vec![];
     }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(PathBuf::from)
-        .collect()
+    chooser_paths(&String::from_utf8_lossy(&output.stdout))
 }
 
 fn kdialog_open(
@@ -167,7 +255,11 @@ fn kdialog_open(
     if folders && !files {
         command.arg("--getexistingdirectory").arg(&start);
     } else if multiple {
-        command.arg("--getopenfilenames").arg(&start).arg(&filter);
+        command
+            .arg("--getopenfilenames")
+            .arg(&start)
+            .arg(&filter)
+            .arg("--separate-output");
     } else {
         command.arg("--getopenfilename").arg(&start).arg(&filter);
     }
@@ -178,14 +270,21 @@ fn kdialog_open(
     if !output.status.success() {
         return vec![];
     }
-    String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .filter(|part| !part.is_empty())
+    chooser_paths(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// One chosen path per line; spaces inside a path belong to the path.
+fn chooser_paths(stdout: &str) -> Vec<PathBuf> {
+    stdout
+        .lines()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .filter(|line| !line.trim().is_empty())
         .map(PathBuf::from)
         .collect()
 }
 
 fn open_paths_linux(
+    xid: Option<u64>,
     files: bool,
     folders: bool,
     multiple: bool,
@@ -193,6 +292,12 @@ fn open_paths_linux(
     prompt: &str,
     default: Option<&Path>,
 ) -> Vec<PathBuf> {
+    if files || folders {
+        match portal_open_paths(xid, files, folders, multiple, extensions, prompt, default) {
+            PortalOutcome::Done(paths) => return paths,
+            PortalOutcome::Unavailable => {}
+        }
+    }
     match chooser() {
         Some("zenity") => zenity_open(files, folders, multiple, extensions, prompt, default),
         Some("kdialog") => kdialog_open(files, folders, multiple, extensions, prompt, default),
@@ -200,7 +305,11 @@ fn open_paths_linux(
     }
 }
 
-fn save_path_linux(name: &str, directory: Option<&Path>, extensions: &[&str]) -> Option<PathBuf> {
+fn save_path_linux(xid: Option<u64>, name: &str, directory: Option<&Path>, extensions: &[&str]) -> Option<PathBuf> {
+    match portal_save_path(xid, name, directory, extensions) {
+        PortalOutcome::Done(path) => return path,
+        PortalOutcome::Unavailable => {}
+    }
     let start = directory
         .unwrap_or(Path::new(""))
         .join(name)
@@ -248,18 +357,21 @@ fn save_path_linux(name: &str, directory: Option<&Path>, extensions: &[&str]) ->
 }
 
 /// An open chooser that takes `.cube` and `.3dl` files.
-pub fn lut_file(_window: &crate::platform::NSWindow) -> async_channel::Receiver<Option<PathBuf>> {
-    spawn_answer(|| {
-        open_paths_linux(true, false, false, &["cube", "3dl"], "Choose a LUT", None)
+pub fn lut_file(window: &crate::platform::NSWindow) -> async_channel::Receiver<Option<PathBuf>> {
+    let xid = window.xid();
+    spawn_answer(move || {
+        open_paths_linux(xid, true, false, false, &["cube", "3dl"], "Choose a LUT", None)
             .into_iter()
             .next()
     })
 }
 
 /// Import CDL…'s open chooser.
-pub fn cdl_file(_window: &crate::platform::NSWindow) -> async_channel::Receiver<Option<PathBuf>> {
-    spawn_answer(|| {
+pub fn cdl_file(window: &crate::platform::NSWindow) -> async_channel::Receiver<Option<PathBuf>> {
+    let xid = window.xid();
+    spawn_answer(move || {
         open_paths_linux(
+            xid,
             true,
             false,
             false,
@@ -292,18 +404,19 @@ pub fn paths_named(
 }
 
 pub fn paths_named_in(
-    _window: &crate::platform::NSWindow,
+    window: &crate::platform::NSWindow,
     save: bool,
     name: &str,
     start: Option<&Path>,
 ) -> async_channel::Receiver<Option<PathBuf>> {
+    let xid = window.xid();
     let name = name.to_owned();
     let start = start.map(Path::to_path_buf);
     spawn_answer(move || {
         if save {
-            save_path_linux(&name, start.as_deref(), &[])
+            save_path_linux(xid, &name, start.as_deref(), &[])
         } else {
-            open_paths_linux(true, false, false, &[], "Open", start.as_deref())
+            open_paths_linux(xid, true, false, false, &[], "Open", start.as_deref())
                 .into_iter()
                 .next()
         }
@@ -370,13 +483,14 @@ pub fn import_paths(
 }
 
 pub fn import_media_paths(
-    _window: &crate::platform::NSWindow,
+    window: &crate::platform::NSWindow,
     extensions: &[&str],
 ) -> async_channel::Receiver<Vec<PathBuf>> {
+    let xid = window.xid();
     let extensions = extensions.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     spawn_answer(move || {
         let exts = extensions.iter().map(String::as_str).collect::<Vec<_>>();
-        open_paths_linux(true, true, true, &exts, "Import", None)
+        open_paths_linux(xid, true, true, true, &exts, "Import", None)
     })
 }
 
@@ -533,7 +647,7 @@ pub fn pasteboard_media() -> Option<PastedMedia> {
     if !files.is_empty() {
         return Some(PastedMedia::Files(files));
     }
-    if let Some((data, kind)) = clipboard_bytes(&["image/png", "image/tiff"]) {
+    if let Some((data, kind)) = clipboard_bytes(&["image/png", "image/jpeg", "image/tiff"]) {
         return Some(PastedMedia::Image {
             data,
             png: kind == "image/png",
@@ -569,7 +683,7 @@ pub(crate) fn agent_pasteboard() -> Option<AgentPaste> {
     if !files.is_empty() {
         return Some(AgentPaste::Files(files));
     }
-    if let Some((data, kind)) = clipboard_bytes(&["image/png", "image/tiff"]) {
+    if let Some((data, kind)) = clipboard_bytes(&["image/png", "image/jpeg", "image/tiff"]) {
         return Some(AgentPaste::Image {
             data,
             png: kind == "image/png",
@@ -579,23 +693,77 @@ pub(crate) fn agent_pasteboard() -> Option<AgentPaste> {
     crate::media::agent_pasted_path(&text).map(|p| AgentPaste::Files(vec![p]))
 }
 
-pub fn tiff_to_png(_tiff: &[u8]) -> Option<Vec<u8>> {
-    None
+/// A copied picture that isn't a PNG (a browser's JPEG; the name is the
+/// Mac pasteboard's TIFF), as a PNG. None when it can't be decoded.
+pub fn tiff_to_png(picture: &[u8]) -> Option<Vec<u8>> {
+    let decoded = image::load_from_memory(picture).ok()?.into_rgba8();
+    let mut png = Vec::new();
+    decoded
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(png)
 }
 
 pub fn has_pasteboard_content() -> bool {
-    pasteboard_media().is_some() || pasteboard_svg().is_some() || paste_text().contains("(figma)")
+    pasteboard_media().is_some() || pasteboard_svg().is_some() || pasteboard_figma_html().is_some()
+}
+
+/// How long a clipboard answer stands for the menus and toolbar that ask on
+/// every frame. The clipboard is read by a helper process, which the main
+/// thread never waits on: a stale answer is returned while a worker refreshes.
+const PASTEBOARD_FRESH: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[derive(Default)]
+struct PasteboardKnown {
+    content: bool,
+    at: Option<std::time::Instant>,
+    reading: bool,
+}
+
+/// Whether the cached answer is due a refresh that is not already running.
+fn pasteboard_stale(known: &PasteboardKnown, now: std::time::Instant) -> bool {
+    !known.reading
+        && known
+            .at
+            .is_none_or(|at| now.duration_since(at) >= PASTEBOARD_FRESH)
 }
 
 pub fn has_pasteboard_content_per_frame() -> bool {
-    has_pasteboard_content()
+    static KNOWN: std::sync::Mutex<PasteboardKnown> = std::sync::Mutex::new(PasteboardKnown {
+        content: false,
+        at: None,
+        reading: false,
+    });
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if pasteboard_stale(&known, std::time::Instant::now()) {
+        known.reading = true;
+        let spawned = std::thread::Builder::new()
+            .name("pm-clipboard".into())
+            .spawn(|| {
+                let content = has_pasteboard_content();
+                let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+                known.content = content;
+                known.at = Some(std::time::Instant::now());
+                known.reading = false;
+            });
+        if spawned.is_err() {
+            known.reading = false;
+        }
+    }
+    known.content
+}
+
+/// Figma's clipboard HTML: the `text/html` flavour, else plain text that
+/// carries the same markup.
+fn pasteboard_figma_html() -> Option<String> {
+    clipboard_bytes(&["text/html"])
+        .map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned())
+        .filter(|html| html.contains("(figma)"))
+        .or_else(|| Some(paste_text()).filter(|text| text.contains("(figma)")))
 }
 
 pub fn pasteboard_figma() -> Option<(String, Option<Vec<u8>>)> {
-    let html = paste_text();
-    if !html.contains("(figma)") {
-        return None;
-    }
+    let html = pasteboard_figma_html()?;
     let png = clipboard_bytes(&["image/png"]).map(|(data, _)| data);
     Some((html, png))
 }
@@ -614,12 +782,13 @@ pub fn answer_next_open_panel(paths: Vec<PathBuf>) {
 }
 
 pub fn choose_paths(
-    _window: &crate::platform::NSWindow,
+    window: &crate::platform::NSWindow,
     folders: bool,
     multiple: bool,
     extensions: &[&str],
     prompt: &str,
 ) -> async_channel::Receiver<Vec<PathBuf>> {
+    let xid = window.xid();
     let extensions = extensions.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let prompt = prompt.to_owned();
     spawn_answer(move || {
@@ -628,7 +797,7 @@ pub fn choose_paths(
             return paths;
         }
         let exts = extensions.iter().map(String::as_str).collect::<Vec<_>>();
-        open_paths_linux(!folders, folders, multiple, &exts, &prompt, None)
+        open_paths_linux(xid, !folders, folders, multiple, &exts, &prompt, None)
     })
 }
 
@@ -638,7 +807,7 @@ pub fn bundle_id() -> Option<String> {
 
 #[allow(clippy::too_many_arguments)]
 pub fn ext_open_dialog(
-    _window: &crate::platform::NSWindow,
+    window: &crate::platform::NSWindow,
     files: bool,
     folders: bool,
     multiple: bool,
@@ -648,30 +817,32 @@ pub fn ext_open_dialog(
     _message: Option<&str>,
     default_path: Option<&Path>,
 ) -> async_channel::Receiver<Option<Vec<PathBuf>>> {
+    let xid = window.xid();
     let extensions = extensions.to_vec();
     let title = title.unwrap_or("Open").to_owned();
     let default = default_path.map(Path::to_path_buf);
     spawn_answer(move || {
         let exts = extensions.iter().map(String::as_str).collect::<Vec<_>>();
-        let paths = open_paths_linux(files, folders, multiple, &exts, &title, default.as_deref());
+        let paths = open_paths_linux(xid, files, folders, multiple, &exts, &title, default.as_deref());
         (!paths.is_empty()).then_some(paths)
     })
 }
 
 pub fn ext_save_dialog(
-    _window: &crate::platform::NSWindow,
+    window: &crate::platform::NSWindow,
     _title: Option<&str>,
     _message: Option<&str>,
     default_path: Option<&Path>,
     default_name: Option<&str>,
     extensions: &[String],
 ) -> async_channel::Receiver<Option<PathBuf>> {
+    let xid = window.xid();
     let extensions = extensions.to_vec();
     let name = default_name.unwrap_or("Untitled").to_owned();
     let default = default_path.map(Path::to_path_buf);
     spawn_answer(move || {
         let exts = extensions.iter().map(String::as_str).collect::<Vec<_>>();
-        save_path_linux(&name, default.as_deref(), &exts)
+        save_path_linux(xid, &name, default.as_deref(), &exts)
     })
 }
 
@@ -709,6 +880,40 @@ pub fn open_document(path: &Path) -> bool {
     command_exists("xdg-open") && spawn_detached("xdg-open", &[path.to_string_lossy().into_owned()])
 }
 
+/// Safely opens a local file or folder linked from agent prose. Regular
+/// documents and media open in their registered viewer, plain directories in
+/// the file manager; executables, scripts and bundles are only revealed,
+/// never run. Disk and process work: run off the main thread.
+pub fn open_local_link(raw: &str) -> Result<(), &'static str> {
+    if pm_compat_runner::store_install::lane_launch() {
+        eprintln!("Powermove (lane build) would open local link: {raw}");
+        if let Some(log) = std::env::var_os("PM_FAKE_URL_LOG") {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+            {
+                let _ = writeln!(file, "{raw}");
+            }
+        }
+        return Ok(());
+    }
+    const MOVED: &str = "That file couldn’t be found. It may have moved.";
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let candidate = super::resolve_local_link_path(raw, home.as_deref()).ok_or(MOVED)?;
+    let resolved = std::fs::canonicalize(&candidate).map_err(|_| MOVED)?;
+    let metadata = std::fs::symlink_metadata(&resolved).map_err(|_| MOVED)?;
+    if super::is_bundle_or_executable(&resolved, &metadata) {
+        reveal(&resolved);
+        return Ok(());
+    }
+    if !open_document(&resolved) {
+        reveal(&resolved);
+    }
+    Ok(())
+}
+
 fn file_uri(path: &Path) -> Option<String> {
     url::Url::from_file_path(path).ok().map(|u| u.into())
 }
@@ -716,12 +921,7 @@ fn file_uri(path: &Path) -> Option<String> {
 /// Selects `path` in the desktop file manager when it implements
 /// org.freedesktop.FileManager1; otherwise opens its containing folder.
 pub fn reveal(path: &Path) {
-    let path = if path.is_dir() {
-        path.to_path_buf()
-    } else {
-        path.parent().unwrap_or(path).to_path_buf()
-    };
-    if let Some(uri) = file_uri(&path) {
+    if let Some(uri) = file_uri(path) {
         let sent = std::process::Command::new("dbus-send")
             .args([
                 "--session",
@@ -729,7 +929,7 @@ pub fn reveal(path: &Path) {
                 "--dest=org.freedesktop.FileManager1",
                 "/org/freedesktop/FileManager1",
                 "org.freedesktop.FileManager1.ShowItems",
-                &format!("array:string:{uri}"),
+                &format!("array:string:{}", dbus_array_item(&uri)),
                 "string:",
             ])
             .stdout(Stdio::null())
@@ -740,8 +940,25 @@ pub fn reveal(path: &Path) {
             return;
         }
     }
+    let folder = reveal_folder(path);
     let _ = command_exists("xdg-open")
-        && spawn_detached("xdg-open", &[path.to_string_lossy().into_owned()]);
+        && spawn_detached("xdg-open", &[folder.to_string_lossy().into_owned()]);
+}
+
+/// The folder shown when the file manager cannot select an item: a folder
+/// itself, else the item's parent.
+fn reveal_folder(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent().unwrap_or(path).to_path_buf()
+    }
+}
+
+/// dbus-send splits `array:string:` values at commas; a URI keeps its own
+/// percent-encoded.
+fn dbus_array_item(uri: &str) -> String {
+    uri.replace(',', "%2C")
 }
 
 pub fn history_labels(_undo: Option<&str>, _redo: Option<&str>) {}
@@ -811,10 +1028,12 @@ pub fn export_destination_in(
     if !folder {
         return paths_named_in(window, true, name, directory);
     }
+    let xid = window.xid();
     let name = PathBuf::from(name).file_name().map(|s| s.to_owned());
     let directory = directory.map(Path::to_path_buf);
     spawn_answer(move || {
         let parent = open_paths_linux(
+            xid,
             false,
             true,
             false,
@@ -834,9 +1053,16 @@ pub fn ns_window(
 ) -> Option<crate::platform::Retained<crate::platform::NSWindow>> {
     use raw_window_handle::HasWindowHandle;
     let raw = HasWindowHandle::window_handle(window).ok()?.as_raw();
-    Some(std::sync::Arc::new(crate::platform::NSWindow::new(
-        format!("{raw:?}"),
-    )))
+    let xid = match raw {
+        raw_window_handle::RawWindowHandle::Xlib(handle) => Some(handle.window),
+        raw_window_handle::RawWindowHandle::Xcb(handle) => Some(u64::from(handle.window.get())),
+        _ => None,
+    };
+    let native = crate::platform::NSWindow::new(format!("{raw:?}"));
+    Some(std::sync::Arc::new(match xid {
+        Some(xid) => native.with_xid(xid),
+        None => native,
+    }))
 }
 
 /// There is no Dock on Linux; desktop attention requests are compositor
@@ -874,5 +1100,75 @@ mod open_url_tests {
         assert!(!super::opens_urls(true, true));
         assert!(super::opens_urls(false, false));
         assert!(super::open_url("https://example.com/never-opened"));
+    }
+}
+
+#[cfg(test)]
+mod chooser_tests {
+    use std::path::PathBuf;
+
+    #[test]
+    fn reveal_selects_the_item_and_falls_back_to_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a, b.pmv");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(super::reveal_folder(&file), dir.path());
+        assert_eq!(super::reveal_folder(dir.path()), dir.path());
+        let uri = super::file_uri(&file).unwrap();
+        assert!(uri.ends_with("/a,%20b.pmv"), "{uri}");
+        assert!(!super::dbus_array_item(&uri).contains(','));
+    }
+
+    #[test]
+    fn the_per_frame_clipboard_answer_refreshes_only_when_stale() {
+        let now = std::time::Instant::now();
+        let mut known = super::PasteboardKnown::default();
+        assert!(super::pasteboard_stale(&known, now));
+        known.reading = true;
+        assert!(!super::pasteboard_stale(&known, now));
+        known.reading = false;
+        known.at = Some(now);
+        assert!(!super::pasteboard_stale(&known, now));
+        assert!(super::pasteboard_stale(&known, now + super::PASTEBOARD_FRESH));
+    }
+
+    #[test]
+    fn chosen_paths_keep_their_spaces() {
+        assert_eq!(
+            super::chooser_paths("/home/a/My Clips/one take.mov\n/tmp/b.mp4\n\n"),
+            [
+                PathBuf::from("/home/a/My Clips/one take.mov"),
+                PathBuf::from("/tmp/b.mp4")
+            ]
+        );
+        assert!(super::chooser_paths("\n").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod pasted_picture_tests {
+    #[test]
+    fn a_copied_jpeg_becomes_a_png() {
+        let picture = image::RgbImage::from_pixel(4, 3, image::Rgb([200, 40, 40]));
+        let mut jpeg = Vec::new();
+        picture
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        let png = super::tiff_to_png(&jpeg).unwrap();
+        let back = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert_eq!((back.width(), back.height()), (4, 3));
+        assert!(super::tiff_to_png(b"not a picture").is_none());
+    }
+}
+
+#[cfg(test)]
+mod same_window_tests {
+    #[test]
+    fn same_window_compares_window_identity_not_token_allocations() {
+        let a = pm_shell::NativeWindow::new("one").with_xid(42);
+        let b = pm_shell::NativeWindow::new("one").with_xid(42);
+        let c = pm_shell::NativeWindow::new("one").with_xid(43);
+        assert!(crate::platform::same_window(&a, &b));
+        assert!(!crate::platform::same_window(&a, &c));
     }
 }

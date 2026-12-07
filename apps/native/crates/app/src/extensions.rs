@@ -362,7 +362,12 @@ pub struct Extensions {
     /// `(compat_revision, native_effects_revision, native_loading)` last
     /// pinned, so `drain_builtins` skips redundant JSON cloning on every wake.
     native_effects_key: Option<(u64, u64, usize)>,
+    /// Runs the WebKitGTK pages' GLib work and repaints their new frames.
+    #[cfg(target_os = "linux")]
+    pump: Option<gpui::Task<()>>,
 }
+#[cfg(target_os = "linux")]
+const PAGE_PUMP: std::time::Duration = std::time::Duration::from_millis(8);
 impl Default for Extensions {
     fn default() -> Self {
         // An extension's sheet goes through the app's gate, as the app's own do.
@@ -462,6 +467,8 @@ impl Default for Extensions {
             awaiting: Default::default(),
             reconciled: None,
             native_effects_key: None,
+            #[cfg(target_os = "linux")]
+            pump: None,
         }
     }
 }
@@ -1495,7 +1502,8 @@ impl Controller {
                     entry.shortcut = row["id"]
                         .as_str()
                         .filter(|c| !c.is_empty())
-                        .and_then(pm_shell::menu::chord_for);
+                        .and_then(pm_shell::menu::chord_for)
+                        .map(|chord| pm_shell::menu::shortcut_label(&chord));
                     entry
                 })
                 .collect()
@@ -3189,7 +3197,47 @@ impl Controller {
             .filter(|(key, _)| !key.starts_with(EXPORT_PAGE))
             .map(|(_, page)| page.borrow().accessibility_view())
             .collect();
+        #[cfg(target_os = "linux")]
+        {
+            let layer_views = self.extensions.views.clone();
+            shell.native_layers = Some(Rc::new(move || {
+                layer_views
+                    .borrow()
+                    .iter()
+                    .filter(|(key, _)| !key.starts_with(EXPORT_PAGE))
+                    .filter_map(|(_, page)| page.try_borrow().ok().map(|host| host.layers()))
+                    .flatten()
+                    .collect()
+            }));
+            let input_views = self.extensions.views.clone();
+            shell.native_input = Some(Rc::new(move |input| {
+                let mut took = false;
+                for (key, page) in input_views.borrow().iter() {
+                    if key.starts_with(EXPORT_PAGE) {
+                        continue;
+                    }
+                    if let Ok(mut host) = page.try_borrow_mut() {
+                        took |= host.dispatch_input(input);
+                    }
+                }
+                took
+            }));
+        }
         drop(shell);
+        #[cfg(target_os = "linux")]
+        if self.extensions.pump.is_none() {
+            self.extensions.pump = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(PAGE_PUMP).await;
+                    if pm_compat_host::pump() && this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                    if this.upgrade().is_none() {
+                        break;
+                    }
+                }
+            }));
+        }
         self.extensions.pages.insert(
             key.clone(),
             Page {

@@ -80,14 +80,14 @@ pub fn trash() -> TrashHook {
     }))
 }
 
-/// XDG Trash fallback for Linux. Files and their `.trashinfo` records are
-/// owner-private; a name collision gets a numeric suffix, as desktop trash
-/// implementations do.
+/// The person's Trash on Linux, by the freedesktop.org Trash specification:
+/// the home trash (`$XDG_DATA_HOME/Trash`) for files on its volume, else the
+/// volume's own `.Trash-$uid` so nothing is copied across volumes. An error
+/// where neither can take the file: the kernel then leaves it where it is
+/// and lists it, as on a Mac volume without a Trash.
 #[cfg(target_os = "linux")]
 pub fn trash() -> TrashHook {
     TrashHook(Arc::new(|path: &Path| {
-        use std::io::Write as _;
-        use std::os::unix::fs::DirBuilderExt as _;
         let home = std::env::var_os("HOME").ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotFound, "HOME is not set")
         })?;
@@ -95,45 +95,132 @@ pub fn trash() -> TrashHook {
             .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(home).join(".local/share"));
-        let trash = data.join("Trash");
-        let files = trash.join("files");
-        let info = trash.join("info");
-        for dir in [&files, &info] {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        }
-        let name = path.file_name().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
-        })?;
-        let mut candidate = files.join(name);
-        let mut info_name = std::ffi::OsString::from(name);
-        for n in 1.. {
-            if !candidate.exists() && !info.join(&info_name).with_extension("trashinfo").exists() {
-                break;
-            }
-            let numbered = format!("{}.{n}", name.to_string_lossy());
-            candidate = files.join(&numbered);
-            info_name = std::ffi::OsString::from(numbered);
-            if n == 999 {
-                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free trash name"));
-            }
-        }
-        std::fs::rename(path, &candidate)?;
-        let deletion = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        // The XDG field wants local ISO time; a compact UTC timestamp is
-        // accepted by common desktop implementations and avoids a chrono dependency.
-        let record = format!(
-            "[Trash Info]\nPath={}\nDeletionDate={}\n",
-            percent_encode_path(path),
-            deletion
-        );
-        let info_path = info.join(format!("{}.trashinfo", info_name.to_string_lossy()));
-        let mut file = std::fs::File::create(info_path)?;
-        file.write_all(record.as_bytes())?;
-        Ok(candidate)
+        trash_from(path, &data.join("Trash"))
     }))
+}
+
+#[cfg(target_os = "linux")]
+fn trash_from(path: &Path, home_trash: &Path) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let absolute = std::path::absolute(path)?;
+    let device = std::fs::symlink_metadata(&absolute)?.dev();
+    let home_device = home_trash
+        .ancestors()
+        .find_map(|dir| std::fs::metadata(dir).ok())
+        .map(|m| m.dev());
+    if home_device == Some(device) {
+        return trash_into(&absolute, home_trash, &percent_encode_path(&absolute), now);
+    }
+    // Another volume: its top directory's per-user trash, with the original
+    // location recorded relative to that directory.
+    let top = volume_top(&absolute, device);
+    let relative = absolute.strip_prefix(&top).unwrap_or(&absolute);
+    let uid = unsafe { libc::getuid() };
+    trash_into(
+        &absolute,
+        &top.join(format!(".Trash-{uid}")),
+        &percent_encode_path(relative),
+        now,
+    )
+}
+
+/// The highest ancestor of `path` still on `device`.
+#[cfg(target_os = "linux")]
+fn volume_top(path: &Path, device: u64) -> std::path::PathBuf {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut top = path.parent().unwrap_or(path);
+    while let Some(parent) = top.parent() {
+        if std::fs::metadata(parent).map(|m| m.dev()).ok() != Some(device) {
+            break;
+        }
+        top = parent;
+    }
+    top.to_owned()
+}
+
+/// Moves `path` into `trash/files` and records it in `trash/info`. The
+/// record is claimed first (exclusively), so two trashings of one name never
+/// share it; a taken name gets a numeric suffix.
+#[cfg(target_os = "linux")]
+fn trash_into(
+    path: &Path,
+    trash: &Path,
+    recorded: &str,
+    now: i64,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    let (files, info) = (trash.join("files"), trash.join("info"));
+    for dir in [&files, &info] {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+    })?;
+    for n in 0..1000 {
+        let mut trashed = name.to_owned();
+        if n > 0 {
+            trashed.push(format!(".{n}"));
+        }
+        let candidate = files.join(&trashed);
+        let mut record_name = trashed;
+        record_name.push(".trashinfo");
+        let record_path = info.join(record_name);
+        if candidate.symlink_metadata().is_ok() {
+            continue;
+        }
+        let mut record = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&record_path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = record
+            .write_all(
+                format!(
+                    "[Trash Info]\nPath={recorded}\nDeletionDate={}\n",
+                    trash_date(now)
+                )
+                .as_bytes(),
+            )
+            .and_then(|()| std::fs::rename(path, &candidate));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&record_path);
+            return Err(e);
+        }
+        return Ok(candidate);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free trash name",
+    ))
+}
+
+/// The specification's `DeletionDate`: local time as `YYYY-MM-DDThh:mm:ss`.
+#[cfg(target_os = "linux")]
+fn trash_date(seconds: i64) -> String {
+    let seconds = seconds as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&seconds, &mut tm) }.is_null() {
+        unsafe { libc::gmtime_r(&seconds, &mut tm) };
+    }
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -147,6 +234,83 @@ fn percent_encode_path(path: &Path) -> String {
         }
     }
     out
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_trash_tests {
+    use super::*;
+
+    #[test]
+    fn a_trashed_file_is_recorded_as_the_specification_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("My Cut.pmv");
+        std::fs::write(&file, b"one").unwrap();
+        let trash = dir.path().join("Trash");
+        let moved = trash_from(&file, &trash).unwrap();
+        assert_eq!(moved, trash.join("files/My Cut.pmv"));
+        assert!(!file.exists());
+        assert_eq!(std::fs::read(&moved).unwrap(), b"one");
+        let record = std::fs::read_to_string(trash.join("info/My Cut.pmv.trashinfo")).unwrap();
+        let mut lines = record.lines();
+        assert_eq!(lines.next(), Some("[Trash Info]"));
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("Path={}", percent_encode_path(&file))
+        );
+        assert!(record.contains("My%20Cut.pmv"), "{record}");
+        let date = lines.next().unwrap().strip_prefix("DeletionDate=").unwrap();
+        let shape: String = date
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '0' } else { c })
+            .collect();
+        assert_eq!(shape, "0000-00-00T00:00:00");
+    }
+
+    #[test]
+    fn a_second_file_of_the_same_name_keeps_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = dir.path().join("Trash");
+        let file = dir.path().join("cut.pmv");
+        std::fs::write(&file, b"one").unwrap();
+        let first = trash_from(&file, &trash).unwrap();
+        std::fs::write(&file, b"two").unwrap();
+        let second = trash_from(&file, &trash).unwrap();
+        assert_eq!(second, trash.join("files/cut.pmv.1"));
+        assert_eq!(std::fs::read(first).unwrap(), b"one");
+        assert_eq!(std::fs::read(second).unwrap(), b"two");
+        assert!(trash.join("info/cut.pmv.trashinfo").is_file());
+        assert!(trash.join("info/cut.pmv.1.trashinfo").is_file());
+    }
+
+    #[test]
+    fn a_file_that_is_gone_leaves_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = dir.path().join("Trash");
+        assert!(trash_from(&dir.path().join("missing.pmv"), &trash).is_err());
+        assert!(
+            std::fs::read_dir(trash.join("info"))
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(true)
+        );
+    }
+
+    #[test]
+    fn the_deletion_date_is_local_iso_time() {
+        assert_eq!(trash_date(0).len(), 19);
+        assert_eq!(&trash_date(86_400 * 366)[4..5], "-");
+    }
+
+    #[test]
+    fn a_volume_top_is_an_ancestor_on_the_same_device() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.pmv");
+        std::fs::write(&file, b"").unwrap();
+        let device = std::fs::metadata(&file).unwrap().dev();
+        let top = volume_top(&file, device);
+        assert!(file.starts_with(&top));
+        assert_eq!(std::fs::metadata(&top).unwrap().dev(), device);
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

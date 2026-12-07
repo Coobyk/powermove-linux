@@ -50,6 +50,7 @@ use super::{
 
 use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, LinuxClient, capslock_from_xkb, cursor_style_to_icon_names,
+    custom_cursor_image,
     get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
     keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context,
     open_uri_internal,
@@ -176,6 +177,8 @@ pub struct X11ClientState {
     pub(crate) last_mouse_button: Option<MouseButton>,
     pub(crate) last_location: Point<Pixels>,
     pub(crate) current_count: usize,
+    /// Buttons whose press this client saw, by window.
+    pub(crate) pressed_buttons: PressedButtons,
     pub(crate) pinch_scale: f32,
 
     pub(crate) gpu_context: GpuContext,
@@ -239,6 +242,7 @@ impl X11ClientStatePtr {
         };
         let mut state = client.0.borrow_mut();
 
+        state.pressed_buttons.forget(x_window);
         if let Some(window_ref) = state.windows.remove(&x_window)
             && let Some(RefreshState::PeriodicRefresh {
                 event_loop_token, ..
@@ -525,6 +529,7 @@ impl X11Client {
             last_mouse_button: None,
             last_location: Point::new(px(0.0), px(0.0)),
             current_count: 0,
+            pressed_buttons: PressedButtons::default(),
             pinch_scale: 1.0,
             gpu_context: Rc::new(RefCell::new(None)),
             compositor_gpu,
@@ -802,15 +807,28 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 if let Some(window_ref) = state.windows.get_mut(&event.window) {
                     window_ref.is_mapped = false;
+                    window_ref.window.state.borrow_mut().mapped = false;
                 }
                 state.update_refresh_loop(event.window);
             }
             Event::MapNotify(event) => {
-                let mut state = self.0.borrow_mut();
-                if let Some(window_ref) = state.windows.get_mut(&event.window) {
-                    window_ref.is_mapped = true;
+                let activate = {
+                    let mut state = self.0.borrow_mut();
+                    let activate = if let Some(window_ref) = state.windows.get_mut(&event.window) {
+                        window_ref.is_mapped = true;
+                        let mut window = window_ref.window.state.borrow_mut();
+                        window.mapped = true;
+                        std::mem::take(&mut window.activation_pending)
+                            .then(|| window_ref.window.clone())
+                    } else {
+                        None
+                    };
+                    state.update_refresh_loop(event.window);
+                    activate
+                };
+                if let Some(window) = activate {
+                    window.activate();
                 }
-                state.update_refresh_loop(event.window);
             }
             Event::VisibilityNotify(event) => {
                 let mut state = self.0.borrow_mut();
@@ -1188,6 +1206,7 @@ impl X11Client {
                         state.last_mouse_button = Some(button);
                         state.last_location = position;
                         let current_count = state.current_count;
+                        state.pressed_buttons.press(event.event, button);
 
                         drop(state);
                         window.handle_input(PlatformInput::MouseDown(gpui::MouseDownEvent {
@@ -1235,7 +1254,20 @@ impl X11Client {
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
                         let click_count = state.current_count;
+                        // A window manager that focuses a window on click may
+                        // keep the press. The click still counts, as a sheet's
+                        // first click does on macOS.
+                        let missed = !state.pressed_buttons.release(event.event, button);
                         drop(state);
+                        if missed {
+                            window.handle_input(PlatformInput::MouseDown(gpui::MouseDownEvent {
+                                button,
+                                position,
+                                modifiers,
+                                click_count: 1,
+                                first_mouse: false,
+                            }));
+                        }
                         window.handle_input(PlatformInput::MouseUp(gpui::MouseUpEvent {
                             button,
                             position,
@@ -2017,9 +2049,82 @@ impl X11ClientState {
             .expect("Failed to initialize window refresh timer")
     }
 
+    fn create_custom_cursor(
+        &mut self,
+        image: &crate::linux::CustomCursorImage,
+    ) -> anyhow::Result<xproto::Cursor> {
+        let conn = self.xcb_connection.clone();
+        let formats = render::query_pict_formats(&*conn)?.reply()?;
+        let format = formats
+            .formats
+            .iter()
+            .find(|format| {
+                format.type_ == render::PictType::DIRECT
+                    && format.depth == 32
+                    && format.direct.red_shift == 16
+                    && format.direct.red_mask == 0xff
+                    && format.direct.green_shift == 8
+                    && format.direct.green_mask == 0xff
+                    && format.direct.blue_shift == 0
+                    && format.direct.blue_mask == 0xff
+                    && format.direct.alpha_shift == 24
+                    && format.direct.alpha_mask == 0xff
+            })
+            .map(|format| format.id)
+            .ok_or_else(|| anyhow!("X11 render has no ARGB32 cursor format"))?;
+        let root = conn.setup().roots[self.x_root_index].root;
+        let (width, height) = (image.width, image.height);
+        let pixmap = conn.generate_id()?;
+        conn.create_pixmap(32, pixmap, root, width, height)?.check()?;
+        let gc = conn.generate_id()?;
+        conn.create_gc(gc, pixmap, &xproto::CreateGCAux::new())?.check()?;
+        let little = conn.setup().image_byte_order == xproto::ImageOrder::LSB_FIRST;
+        let mut bytes = Vec::with_capacity(image.argb.len() * 4);
+        for pixel in &image.argb {
+            bytes.extend(if little {
+                pixel.to_le_bytes()
+            } else {
+                pixel.to_be_bytes()
+            });
+        }
+        conn.put_image(
+            xproto::ImageFormat::Z_PIXMAP,
+            pixmap,
+            gc,
+            width,
+            height,
+            0,
+            0,
+            0,
+            32,
+            &bytes,
+        )?.check()?;
+        conn.free_gc(gc)?.check()?;
+        let picture = conn.generate_id()?;
+        render::create_picture(
+            &*conn,
+            picture,
+            pixmap,
+            format,
+            &render::CreatePictureAux::new(),
+        )?.check()?;
+        let cursor = conn.generate_id()?;
+        render::create_cursor(&*conn, cursor, picture, image.hot_x, image.hot_y)?.check()?;
+        render::free_picture(&*conn, picture)?.check()?;
+        conn.free_pixmap(pixmap)?.check()?;
+        conn.flush()?;
+        Ok(cursor)
+    }
+
     fn get_cursor_icon(&mut self, style: CursorStyle) -> Option<xproto::Cursor> {
         if let Some(cursor) = self.cursor_cache.get(&style) {
             return *cursor;
+        }
+        if let CursorStyle::Custom(id) = style {
+            let cursor = custom_cursor_image(id)
+                .and_then(|image| self.create_custom_cursor(&image).log_err());
+            self.cursor_cache.insert(style, cursor);
+            return cursor;
         }
 
         let result = 'outer: {
@@ -2810,8 +2915,48 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
     key_event_state
 }
 
+/// The button presses delivered to each window and not yet released.
+#[derive(Default)]
+pub(crate) struct PressedButtons(Vec<(xproto::Window, MouseButton)>);
+
+impl PressedButtons {
+    pub(crate) fn press(&mut self, window: xproto::Window, button: MouseButton) {
+        if !self.0.contains(&(window, button)) {
+            self.0.push((window, button));
+        }
+    }
+
+    /// Whether the released button's press was seen.
+    pub(crate) fn release(&mut self, window: xproto::Window, button: MouseButton) -> bool {
+        let before = self.0.len();
+        self.0.retain(|held| *held != (window, button));
+        self.0.len() != before
+    }
+
+    pub(crate) fn forget(&mut self, window: xproto::Window) {
+        self.0.retain(|(w, _)| *w != window);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_release_without_its_press_is_reported_once() {
+        use super::PressedButtons;
+        use gpui::MouseButton::{Left, Right};
+        let mut pressed = PressedButtons::default();
+        assert!(!pressed.release(1, Left));
+        pressed.press(1, Left);
+        pressed.press(1, Left);
+        assert!(!pressed.release(2, Left));
+        assert!(!pressed.release(1, Right));
+        assert!(pressed.release(1, Left));
+        assert!(!pressed.release(1, Left));
+        pressed.press(1, Left);
+        pressed.forget(1);
+        assert!(!pressed.release(1, Left));
+    }
+
     use super::*;
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {

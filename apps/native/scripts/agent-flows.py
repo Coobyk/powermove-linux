@@ -112,29 +112,37 @@ def png_rows(data):
     return width, rows
 
 
-# The teal clip fill in dark and in light windows (pm-design `teal`).
-CLIPS = ((31, 75, 82), (194, 226, 227))
-
-
-def clip_left(mcp):
-    """Where the first clip starts in the timeline, in panel points: it sits at
-    the layer column's right edge."""
+def timeline_content_left(mcp):
+    """Where the timeline's clips begin, in panel points: the continuous
+    divider at the layer column's right edge. Clip fills vary with layer
+    type, label hue, selection and theme, so the divider is the stable probe."""
     content = mcp.tool("capture_panel", {"panelId": "timeline"})
     facts = json.loads(content[0]["text"])
     width, rows = png_rows(base64.b64decode(content[1]["data"]))
+    height = len(rows)
     points = facts["bounds"]["width"] / width
-    left = min((x for row in rows for x in range(width)
-                if any(near(tuple(row[x * 4:x * 4 + 3]), clip, 6) for clip in CLIPS)),
-               default=None)
-    return None if left is None else round(left * points)
+    best_count, best_x = 0, None
+    for x in range(80, width // 2):
+        count = 0
+        for y in range(30, height - 20):
+            r, g, b = rows[y][x * 4:x * 4 + 3]
+            if max(r, g, b) - min(r, g, b) <= 3 and 40 <= r <= 235:
+                count += 1
+        if count > best_count:
+            best_count, best_x = count, x
+    if best_x is None or best_count < height // 2:
+        return None
+    return round((best_x + 1) * points)
 
 
 def timeline_purple(mcp):
-    """Whether purple is painted anywhere on the timeline's clips."""
+    """Whether purple is painted over the timeline's clips. A few purple-ish
+    anti-aliased text pixels occur in chrome; painted clips cover hundreds."""
     content = mcp.tool("capture_panel", {"panelId": "timeline"})
     width, rows = png_rows(base64.b64decode(content[1]["data"]))
-    return any(near(tuple(row[x * 4:x * 4 + 3]), PURPLE, 30)
-               for row in rows for x in range(width))
+    count = sum(1 for row in rows for x in range(width)
+                if near(tuple(row[x * 4:x * 4 + 3]), PURPLE, 30))
+    return count > 100
 
 
 def layer_numbers(mcp):
@@ -226,15 +234,16 @@ EXTENSIONS = {
 }
 
 
-PROBES = {"v4-overlay": viewer_centre, "v1-timeline": clip_left, "v4-timeline": clip_left,
+PROBES = {"v4-overlay": viewer_centre, "v1-timeline": timeline_content_left,
+          "v4-timeline": timeline_content_left,
           "v4-painter": timeline_purple, "v4-layer-numbers": layer_numbers}
 # (visible?, reverted?) given the probe before and now; colours by default.
 CHECKS = {
-    "v1-timeline": (lambda before, now: now is not None and now >= 410,
+    "v1-timeline": (lambda before, now: now is not None and abs((now - before) - 100) <= 3,
                     lambda before, now: now is not None and abs(now - before) <= 3),
     "v4-painter": (lambda before, now: now is True, lambda before, now: now is False),
     "v4-layer-numbers": (lambda before, now: now is False, lambda before, now: now is True),
-    "v4-timeline": (lambda before, now: now is not None and abs(now - 341) <= 3,
+    "v4-timeline": (lambda before, now: now is not None and abs((now - before) - 20) <= 3,
                     lambda before, now: now is not None and abs(now - before) <= 3),
 }
 COLOUR = (lambda before, now: near(now, PURPLE), lambda before, now: near(now, before, 6))

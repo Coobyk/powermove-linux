@@ -523,6 +523,21 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
         }
     }
 
+    /// A call's progress lines: through the bridge to a running host (the
+    /// headless host in this process has no channel back mid-call).
+    fn invoke_progress(&mut self, name: &str, args: Value, on: &mut dyn FnMut(Value)) -> Result<Value> {
+        let mode_arc = self.mode.clone();
+        let mut mode = mode_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_attached(&mut mode)?;
+        match &mut *mode {
+            HeadlessMode::Proxy(bridge) => bridge.invoke_progress(name, args, on),
+            HeadlessMode::Headless(runtime) => runtime.connection.invoke(name, args),
+            HeadlessMode::Idle | HeadlessMode::HandedOff => {
+                Err(Error::unavailable("MCP host failed to attach"))
+            }
+        }
+    }
+
     fn disconnect(&mut self) -> Result<()> {
         for mut server in self.owned_servers.drain(..) {
             server.shutdown();
@@ -982,31 +997,30 @@ impl EngineJobs {
         ExportHandle::start_scheduled(&self.executable, session, self.activity.clone())
     }
 }
-/// An agent's export as the Export sheet's options: today's defaults, with
-/// the sheet's options the agent gave laid over them, checked by the same
-/// planner as a person's export.
+/// An agent's export as the Export sheet's options
+/// ([`pm_builtins::delivery::agent_options`]): the composition's size and
+/// rate, with the sheet's options the agent gave laid over them.
 fn sheet_options(
     project: &serde_json::Value,
     agent: &pm_mcp::services::VideoOptions,
 ) -> Result<pm_promedia::export_panel::Options> {
-    let mut sheet = json!({
-        "format": agent.format,
-        "scale": 1,
-        "width": project["w"],
-        "height": project["h"],
-        "fps": project["fps"],
-        "range": agent.range,
-        "quality": "high",
-        "mblur": agent.motion_blur,
-        "audio": agent.audio,
-        "alpha": agent.alpha,
-        "captionsBurn": false,
-        "captionsSidecar": "none",
-    });
-    for (key, value) in &agent.sheet {
-        sheet[key] = value.clone();
+    let mut asked = serde_json::Map::new();
+    for (key, value) in [
+        // A still of either kind is the sheet's Still Frame (a jpeg is
+        // converted once written).
+        ("format", json!(if matches!(agent.format.as_str(), "png" | "jpeg") { "still" } else { agent.format.as_str() })),
+        ("width", project["w"].clone()),
+        ("height", project["h"].clone()),
+        ("fps", project["fps"].clone()),
+        ("range", json!(agent.range)),
+        ("mblur", json!(agent.motion_blur)),
+        ("audio", json!(agent.audio)),
+        ("alpha", json!(agent.alpha)),
+    ] {
+        asked.insert(key.into(), value);
     }
-    pm_builtins::delivery::options(&sheet).map_err(Error::invalid)
+    asked.extend(agent.sheet.clone());
+    pm_builtins::delivery::agent_options(&asked).map_err(Error::invalid)
 }
 fn failed(error: impl std::fmt::Display) -> Error {
     Error {
@@ -1032,24 +1046,155 @@ fn finished(handle: ExportHandle) -> Result<(PathBuf, Vec<String>)> {
         ))),
     }
 }
-/// The published name made safe for a file: with a unique suffix, or as
-/// given to replace the last export of it (`replace`).
-fn file_name(name: &str, extension: &str, replace: bool) -> String {
-    let stem = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == ' ' {
-                c
+impl EngineJobs {
+    /// The mix as sound alone (wav: 24-bit 48 kHz; m4a: AAC through the
+    /// system's encoder), and with `stems` each track alone (its clips as
+    /// they play, gain, fades and keys applied; master and limiter off).
+    fn audio_export(
+        &self,
+        request: &VideoExportRequest,
+        published: &Arc<Published>,
+    ) -> Result<pm_mcp::services::VideoDelivered> {
+        const RATE: u32 = 48_000;
+        let project = &request.snapshot.project;
+        let options = &request.options;
+        let m4a = options.format == "m4a";
+        let work = project["work"]
+            .as_array()
+            .and_then(|w| Some((w.first()?.as_f64()?, w.get(1)?.as_f64()?)))
+            .filter(|(a, b)| b > a);
+        let (start, end) = match (options.range.as_str(), work) {
+            ("work", Some(span)) => span,
+            _ => (0., project["dur"].as_f64().unwrap_or(0.)),
+        };
+        if end <= start {
+            return Err(Error::invalid("The composition is empty: nothing to export."));
+        }
+        let comp_id = published.snapshot.render_comp();
+        let media = crate::media::for_session(
+            &published.snapshot,
+            &published.media,
+            published.path.as_deref(),
+            &crate::media::cache_root(&self.profile),
+        )
+        .map_err(failed)?;
+        let originals = media.catalog.originals;
+        let resolver = move |asset_id: &str| originals.get(asset_id).cloned();
+        std::fs::create_dir_all(&request.directory)?;
+        let name = options
+            .name
+            .clone()
+            .or_else(|| project["name"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "Untitled".into());
+        let ext = if m4a { "m4a" } else { "wav" };
+        let kbps = options.bitrate_kbps.unwrap_or(256).clamp(64, 320);
+        let (first, last) = (
+            (start * f64::from(RATE)).round() as i64,
+            (end * f64::from(RATE)).round() as i64,
+        );
+        let cache = pm_audio::SourceCache::new(64 << 20, 0);
+        let document = published.snapshot.document.clone();
+        // One file from one graph: a wav, or a wav made into AAC.
+        let write = |graph: pm_audio::MixGraph, out: &std::path::Path| -> Result<u64> {
+            let wav = if m4a {
+                out.with_file_name(format!(".{}.wav", out.file_stem().unwrap_or_default().to_string_lossy()))
             } else {
-                '_'
+                out.to_path_buf()
+            };
+            let mut mixer = pm_audio::Mixer::new(
+                pm_audio::MixFormat::stereo(RATE),
+                document.clone(),
+                Arc::new(graph),
+                pm_eval::Evaluator::new(),
+                cache.clone(),
+            );
+            let mut writer = pm_audio::offline::WavWriter::new(
+                std::io::BufWriter::new(std::fs::File::create(&wav)?),
+                pm_audio::offline::PcmFormat::S24,
+                2,
+                RATE,
+            )
+            .map_err(failed)?;
+            pm_audio::offline::render(&mut mixer, first, last, 4096, |at, samples| writer.write(at, samples))
+                .map_err(failed)?;
+            let (_, _, clipped) = writer.finish().map_err(failed)?;
+            if m4a {
+                let made = std::process::Command::new("/usr/bin/afconvert")
+                    .args(["-f", "m4af", "-d", "aac", "-b", &(kbps * 1000).to_string()])
+                    .arg(&wav)
+                    .arg(out)
+                    .output();
+                let _ = std::fs::remove_file(&wav);
+                match made {
+                    Ok(o) if o.status.success() => {}
+                    Ok(o) => return Err(failed(format!("AAC encoding failed: {}", String::from_utf8_lossy(&o.stderr).trim()))),
+                    Err(e) => return Err(failed(format!("AAC encoding failed: {e}"))),
+                }
             }
-        })
-        .take(100)
-        .collect::<String>();
-    if replace {
-        return format!("{stem}.{extension}");
+            Ok(clipped)
+        };
+        let result = (|| -> Result<pm_mcp::services::VideoDelivered> {
+            let graph = pm_audio::MixGraph::build(&document, &comp_id, &mut pm_eval::Evaluator::new(), &cache, &resolver)
+                .map_err(failed)?;
+            let mut notes: Vec<String> = graph
+                .problems
+                .iter()
+                .map(|(layer, _, why)| format!("{layer} is silent in the file: {why}"))
+                .collect();
+            let mix = request.directory.join(pm_mcp::services::export_file_name(&request.directory, &name, ext, options.replace));
+            let clipped = write(graph.clone(), &mix)?;
+            if clipped > 0 {
+                notes.push(format!("{clipped} samples clipped: lower the mix or turn on the limiter (pm.audio.mixLoudness)."));
+            }
+            if options.stems {
+                let mut stems = vec![];
+                for strip in &graph.strips {
+                    let voices: Vec<_> = graph.voices.iter().filter(|v| &v.strip == strip).cloned().collect();
+                    if voices.is_empty() {
+                        continue;
+                    }
+                    let track = project["layers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|l| l["id"] == strip.as_str())
+                        .and_then(|l| l["name"].as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| voices[0].name.clone());
+                    // A clip named after its file ("recorder.wav") names
+                    // the stem without the extension.
+                    let track = match std::path::Path::new(&track).extension().and_then(|e| e.to_str()) {
+                        Some(e) if ["wav", "aif", "aiff", "mp3", "m4a", "aac", "flac", "caf", "mp4", "mov", "m4v", "mkv", "webm", "mxf"].contains(&e.to_ascii_lowercase().as_str()) => {
+                            track[..track.len() - e.len() - 1].to_owned()
+                        }
+                        _ => track,
+                    };
+                    let alone = pm_audio::MixGraph { voices, master: 1., limit: None, ..graph.clone() };
+                    let path = request.directory.join(pm_mcp::services::export_file_name(
+                        &request.directory,
+                        &format!("{name} - {track}"),
+                        ext,
+                        options.replace,
+                    ));
+                    write(alone, &path)?;
+                    stems.push(path.display().to_string());
+                }
+                notes.push(format!("Stems: {}", stems.join(" | ")));
+            }
+            Ok(pm_mcp::services::VideoDelivered {
+                path: mix,
+                size: None,
+                fps: None,
+                notes,
+                codec: Some(if m4a { format!("AAC {kbps} kb/s, 48 kHz stereo") } else { "WAV PCM 24-bit, 48 kHz stereo".into() }),
+                seconds: Some(end - start),
+                captions: None,
+                verified: None,
+            })
+        })();
+        cache.shutdown();
+        result
     }
-    format!("{stem}-{}.{extension}", pm_kernel::new_id("export"))
 }
 impl ExportChild for EngineJobs {
     fn video(&self, request: &VideoExportRequest) -> Result<pm_mcp::services::VideoDelivered> {
@@ -1067,16 +1212,93 @@ impl ExportChild for EngineJobs {
             None => self.published(frozen)?,
         };
         let project = &frozen.project;
+        if pm_mcp::services::AUDIO_FORMATS.contains(&request.options.format.as_str()) {
+            return self.audio_export(request, &published);
+        }
         let options = sheet_options(project, &request.options)?;
-        let time = project["time"].as_f64().unwrap_or(0.);
+        let time = request.options.at.unwrap_or_else(|| project["time"].as_f64().unwrap_or(0.));
         let plan = pm_builtins::delivery::plan(&published.snapshot, &options, time)
             .map_err(Error::invalid)?;
-        let settings = plan
+        let mut settings = plan
             .settings
             .clone()
             .ok_or_else(|| Error::invalid("Missing render settings"))?;
+        // A data rate asked for, or one that keeps the file under a size.
+        let compressed = matches!(
+            settings.format,
+            pm_protocol::priority::ExportFormat::H264 | pm_protocol::priority::ExportFormat::Hevc { .. } | pm_protocol::priority::ExportFormat::Webm { .. }
+        );
+        if compressed {
+            let seconds = plan.frames as f64 * f64::from(settings.frame_rate.den) / f64::from(settings.frame_rate.num).max(1.);
+            // The sound's own rate: AAC at 128 kb/s a channel (stereo), a
+            // webm's 160 (w262: 192 assumed, a 20 MB copy came out 21.3).
+            let sound_kbps = match settings.format {
+                _ if !settings.audio => 0.,
+                pm_protocol::priority::ExportFormat::Webm { .. } => 160.,
+                _ => 256.,
+            };
+            let sized = request.options.target_megabytes.map(|mb| {
+                // 6% for the container and the encoder's overshoot.
+                ((mb * 8000. / seconds.max(0.1)) * 0.94 - sound_kbps).max(150.) as u32
+            });
+            settings.delivery.bitrate_kbps = match (request.options.bitrate_kbps, sized) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
         // What the file is: the agent may have chosen its size and rate.
         let (settings_size, settings_rate) = (settings.size, settings.frame_rate);
+        let codec_name = match &settings.format {
+            pm_protocol::priority::ExportFormat::ProRes { profile } => format!("ProRes {profile:?}"),
+            pm_protocol::priority::ExportFormat::H264 => "H.264".to_owned(),
+            pm_protocol::priority::ExportFormat::Hevc { ten_bit, .. } => format!("HEVC {}-bit", if *ten_bit { 10 } else { 8 }),
+            _ if request.options.format == "jpeg" => "JPEG".to_owned(),
+            _ if request.options.format == "png" => "PNG".to_owned(),
+            other => format!("{other:?}"),
+        };
+        // The captions the file should show, read back once it is written
+        // (w243: a reel came out bare while every check read the project).
+        // What the file should hold, read back once it is written (w257):
+        // the words the edit keeps, its joins and every cue.
+        let verify_plan = {
+            use pm_promedia::export_panel::Format;
+            let tick = pm_protocol::common::TICKS_PER_SECOND as f64;
+            let (start, end) = (settings.range.start.get() as f64 / tick, settings.range.end.get() as f64 / tick);
+            let snapshot = &published.snapshot;
+            matches!(options.format, Format::Mp4 | Format::Prores | Format::Webm)
+                .then(|| snapshot.root())
+                .flatten()
+                .and_then(|root| pm_kernel::model::comp_node(root, snapshot.open_comp().as_deref()))
+                .and_then(|comp| serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(&comp.to_value())).ok())
+                .map(|comp| crate::verified::plan(&published, &self.profile, &comp, start, end))
+        };
+        let burn_captions = {
+            use pm_promedia::export_panel::Format;
+            matches!(options.format, Format::Mp4 | Format::Prores | Format::Webm) && options.captions_burn && plan.captions > 0
+        };
+        let burned = {
+            use pm_promedia::export_panel::Format;
+            let video = matches!(options.format, Format::Mp4 | Format::Prores | Format::Webm);
+            let tick = pm_protocol::common::TICKS_PER_SECOND as f64;
+            let (start, end) = (
+                settings.range.start.get() as f64 / tick,
+                settings.range.end.get() as f64 / tick,
+            );
+            let rate = f64::from(settings_rate.num) / f64::from(settings_rate.den);
+            let snapshot = &published.snapshot;
+            snapshot
+                .root()
+                .filter(|_| video && options.captions_burn && plan.captions > 0)
+                .and_then(|root| pm_kernel::model::comp_node(root, snapshot.open_comp().as_deref()))
+                .and_then(|comp| {
+                    serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(
+                        &comp.to_value(),
+                    ))
+                    .ok()
+                })
+                .map(|comp| crate::captions_seen::expected(&comp, start, end, rate))
+                .unwrap_or_default()
+        };
         std::fs::create_dir_all(&request.directory)?;
         let name = request
             .options
@@ -1085,10 +1307,19 @@ impl ExportChild for EngineJobs {
             .or_else(|| project["name"].as_str().map(str::to_owned))
             .unwrap_or_else(|| "Untitled".into());
         let replace = request.options.replace;
-        let destination =
-            request
-                .directory
-                .join(file_name(&name, options.format.extension(), replace));
+        // A jpeg still is written as png beside it, then converted.
+        let jpeg = request.options.format == "jpeg";
+        let shown = pm_mcp::services::export_file_name(
+            &request.directory,
+            &name,
+            if jpeg { "jpg" } else { options.format.extension() },
+            replace,
+        );
+        let destination = request.directory.join(if jpeg {
+            format!(".{}.png", shown.trim_end_matches(".jpg"))
+        } else {
+            shown.clone()
+        });
         // Caption files beside the video, as a person's export writes them.
         let sidecar = match options.captions_sidecar.as_str() {
             "srt" => Some(pm_captions::CaptionFormat::Srt),
@@ -1185,13 +1416,43 @@ impl ExportChild for EngineJobs {
         }
         let size = (settings_size.width, settings_size.height);
         let fps = settings_rate.num as f64 / settings_rate.den as f64;
+        let seconds = plan.frames as f64 / fps.max(1e-6);
         let result = finished(handle).and_then(|(path, notes)| {
+            if !jpeg {
+                return Ok((path, notes));
+            }
+            let picture = image::open(&path).map_err(failed)?.to_rgb8();
+            let out = request.directory.join(&shown);
+            let file = std::fs::File::create(&out)?;
+            image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), 92)
+                .encode_image(&picture)
+                .map_err(failed)?;
+            let _ = std::fs::remove_file(&path);
+            Ok((out, notes))
+        }).and_then(|(path, mut notes)| {
             crate::export_coordinator::write_sidecars(&sidecars, replace).map_err(failed)?;
+            // The file read back: its words heard against the edit's, every
+            // cue against when its words are said and what the frames show
+            // (w257). Without a plan, the six-cue look of w243.
+            let verified = verify_plan.as_ref().map(|p| crate::verified::check(&path, p, size, fps, burn_captions));
+            let captions = match &verified {
+                Some(v) if burn_captions => Some(v["captions"].clone()),
+                Some(_) => None,
+                None => crate::captions_seen::check(&path, &burned, size),
+            };
+            match &verified {
+                Some(v) => notes.extend(crate::verified::note(v)),
+                None => notes.extend(captions.as_ref().and_then(crate::captions_seen::note)),
+            }
             Ok(pm_mcp::services::VideoDelivered {
                 path,
                 size: Some(size),
                 fps: Some(fps),
                 notes,
+                codec: Some(codec_name),
+                seconds: Some(seconds),
+                captions,
+                verified,
             })
         });
         task.finish(result.as_ref().map(|_| ()).map_err(|e| e.message.clone()));
@@ -2279,6 +2540,90 @@ fn measured_audio(
     Ok(measured)
 }
 
+/// The loudness of each span of a measured programme (its 100 ms blocks
+/// from `origin` seconds, its peaks at `rate` per second, linear) and of each
+/// group of spans read together, as `{spans, groups}`.
+fn span_loudness(
+    blocks: &pm_audio::loudness::Blocks,
+    origin: f64,
+    peaks: &[f64],
+    rate: f64,
+    peak_key: &str,
+    spans: &[(f64, f64, Option<String>)],
+) -> Value {
+    let block = |t: f64, up: bool| -> usize {
+        let x = ((t - origin) * 10.).max(0.);
+        (if up { x.ceil() } else { x.floor() }) as usize
+    };
+    let peak = |a: f64, b: f64| -> f64 {
+        let lo = (((a - origin) * rate).floor().max(0.) as usize).min(peaks.len());
+        let hi = (((b - origin) * rate).ceil().max(0.) as usize).clamp(lo, peaks.len());
+        peaks[lo..hi].iter().copied().fold(0., f64::max)
+    };
+    let db = |v: Option<f64>| v.map(|x| (x * 10.).round() / 10.);
+    let peak_db = |p: f64| (p > 1e-9).then(|| (20. * p.log10() * 10.).round() / 10.);
+    let mut out = vec![];
+    let mut groups: Vec<(String, Vec<(usize, usize)>, f64, f64, usize)> = vec![];
+    for (a, b, g) in spans {
+        let range = (block(*a, false), block(*b, true));
+        let r = blocks.spans(&[range]);
+        let p = peak(*a, *b);
+        let mut v = json!({"start": a, "end": b, "integratedLufs": db(r.integrated), "shortTermMaxLufs": db(r.short_term_max),
+            "momentaryMaxLufs": db(r.momentary_max)});
+        v[peak_key] = json!(peak_db(p));
+        if let Some(g) = g {
+            v["group"] = json!(g);
+            match groups.iter_mut().find(|x| &x.0 == g) {
+                Some(x) => {
+                    x.1.push(range);
+                    x.2 += b - a;
+                    x.3 = x.3.max(p);
+                    x.4 += 1;
+                }
+                None => groups.push((g.clone(), vec![range], b - a, p, 1)),
+            }
+        }
+        out.push(v);
+    }
+    let groups: Vec<Value> = groups
+        .iter()
+        .map(|(g, ranges, seconds, p, n)| {
+            let r = blocks.spans(ranges);
+            let mut v = json!({"group": g, "spans": n, "seconds": (seconds * 100.).round() / 100., "integratedLufs": db(r.integrated),
+                "shortTermMaxLufs": db(r.short_term_max), "momentaryMaxLufs": db(r.momentary_max)});
+            v[peak_key] = json!(peak_db(*p));
+            v
+        })
+        .collect();
+    json!({"spans": out, "groups": groups})
+}
+/// The file a media request plays and the streams and timing its clip
+/// hears.
+fn heard(
+    jobs: &EngineJobs,
+    request: &MediaRequest,
+) -> Result<(PathBuf, Vec<Option<usize>>, pm_media::clip::ClipTiming)> {
+    let path = jobs.original(request)?;
+    let published = jobs.published(&request.snapshot)?;
+    let record = request
+        .asset
+        .as_ref()
+        .and_then(|asset| asset["id"].as_str())
+        .and_then(|id| published.snapshot.root()?.get("assets")?.get(id));
+    let streams = pm_audio::graph::selected_streams(record);
+    if streams.is_empty() {
+        return Err(Error::invalid("This media's audio streams are all off."));
+    }
+    // A file read by path is heard as it would play once imported (w262:
+    // a camera whose picture starts a frame after its sound aligned a frame
+    // apart by path and by asset).
+    let timing = match record {
+        Some(_) => pm_audio::graph::clip_timing(record),
+        None => pm_media::clip::ClipTiming::of_asset(Some(pm_media::clip::ClipTiming::imported() as f64)),
+    };
+    Ok((path, streams, timing))
+}
+
 impl EngineHook for EngineJobs {
     fn prepare_definitions(&self, project: &str, document: u64, revision: u64) -> Result<()> {
         let published = self
@@ -2662,8 +3007,14 @@ impl EngineHook for EngineJobs {
             .map(|video| {
                 // How the picture is encoded (log curves included) and turned.
                 let colour = &video.color.interpreted;
+                // The picture's own frames and span (w262: agents worked the
+                // frame count out from the container's length and came out a
+                // frame or two short at 29.97).
+                let [num, den] = video.timebase;
+                let at = |pts: i64| (den != 0).then(|| (pts as f64 * num as f64 / den as f64 * 1e6).round() / 1e6);
                 json!({"index":probe.video_stream,"codec":video.codec.codec,"width":video.width,
-                    "height":video.height,"fps":fps,"alpha":video.alpha.is_some(),
+                    "height":video.height,"fps":fps,"frames":video.frames,
+                    "pictureStart":at(video.start_pts),"pictureEnd":at(video.end_pts),"alpha":video.alpha.is_some(),
                     "rotation":video.rotation.unwrap_or(0.),"variableRate":video.variable_rate,
                     "color":{"primaries":colour.primaries,"transfer":colour.transfer,
                         "matrix":colour.matrix,"range":colour.range,"bitDepth":colour.bit_depth,
@@ -2785,6 +3136,101 @@ impl EngineHook for EngineJobs {
             distinct_states: states.len(),
         })
     }
+    /// Shots and transitions over a window of source footage (w251): small
+    /// frames at about four a second (fewer on long windows) read by
+    /// `pm_mcp::structure`, then the faces and text on each shot from two
+    /// larger frames inside it. Kept per file and window: a programme read
+    /// once serves every script after it.
+    fn structure(&self, r: &pm_mcp::media_tools::StructureRequest) -> Result<pm_mcp::media_tools::Structure> {
+        use pm_mcp::media_tools::{Structure, StructureShot};
+        static KEPT: std::sync::Mutex<Vec<((std::path::PathBuf, u64, u64), Structure)>> = std::sync::Mutex::new(vec![]);
+        let path = self.original(&r.request)?;
+        let key = (path.clone(), r.start.to_bits(), r.end.to_bits());
+        if let Some((_, s)) = KEPT.lock().ok().and_then(|k| k.iter().find(|(k, _)| *k == key).cloned()) {
+            return Ok(s);
+        }
+        let span = (r.end - r.start).max(0.);
+        let step = (span / 720.).max(0.25);
+        let times: Vec<f64> = (0..).map(|i| r.start + i as f64 * step).take_while(|t| *t < r.end - 1e-3).collect();
+        if times.len() < 2 {
+            return Err(Error::invalid("The window is too short to read its structure."));
+        }
+        let small = self.source_frames(&r.request, &times, (64, 36))?;
+        if small.len() != times.len() {
+            return Err(Error::invalid("Engine did not return every requested media frame"));
+        }
+        let looks: Vec<pm_mcp::structure::Look> = small.iter().map(|(p, w, h)| pm_mcp::structure::look(p, *w, *h)).collect();
+        let probe = self.probe(&r.request, &r.source).ok();
+        let fps = probe.as_ref().and_then(|p| p.video.first().and_then(|v| v["fps"].as_f64())).filter(|f| *f > 1.).unwrap_or(30.);
+        // Each hard cut narrowed to the frame (a card's first frame is the
+        // card's, never the shot before): a few more small frames per cut.
+        let mut boundaries = pm_mcp::structure::boundaries(&times, &looks);
+        for b in boundaries.iter_mut().filter(|b| b.kind == pm_mcp::structure::Transition::Cut).take(400) {
+            *b = pm_mcp::structure::refine_cut(b, 1. / fps, |t| {
+                self.source_frames(&r.request, &[t], (64, 36)).ok()?.first().map(|(p, w, h)| pm_mcp::structure::look(p, *w, *h))
+            });
+            // On the frame grid, at the new shot's first frame: the old shot
+            // ends where the new one starts (w263: the old shot's end was its
+            // last frame's start, a frame before the next shot, so a split
+            // between the two, or at their midpoint, landed a frame early).
+            let frame = |t: f64| (t * fps + 1e-6).floor() / fps;
+            let (a, z) = (frame(b.start), frame(b.end));
+            let at = if z > a { z } else { a + 1. / fps };
+            *b = pm_mcp::structure::Boundary { kind: b.kind, start: at, end: at };
+        }
+        let shots = pm_mcp::structure::assemble(&times, &looks, &boundaries, r.start, r.end);
+        // Faces and text on each shot, from frames at a third and two thirds
+        // of it, at the picture's aspect (the first 120 shots).
+        // At the picture's shape as it plays (a phone clip turned 90° reads
+        // taller than wide; squashed, Vision finds no face in it).
+        let (w, h) = probe.as_ref().and_then(|p| {
+            p.video.first().and_then(|v| {
+                let (w, h) = (v["width"].as_f64()?, v["height"].as_f64()?);
+                Some(if (v["rotation"].as_f64().unwrap_or(0.).abs() % 180. - 90.).abs() < 1. { (h, w) } else { (w, h) })
+            })
+        }).unwrap_or((16., 9.));
+        let k = (384f64.powi(2) / (w * h).max(1.)).sqrt();
+        let size = (((w * k / 2.).round().max(8.) as u32) * 2, ((h * k / 2.).round().max(8.) as u32) * 2);
+        const READ: usize = 120;
+        let probes: Vec<f64> = shots
+            .iter()
+            .take(READ)
+            .flat_map(|s| [s.start + (s.end - s.start) / 3., s.start + 2. * (s.end - s.start) / 3.])
+            .collect();
+        let big = if probes.is_empty() { vec![] } else { self.source_frames(&r.request, &probes, size).unwrap_or_default() };
+        let read = big.len() == probes.len();
+        let texts = if read { crate::faces::text(&big) } else { vec![] };
+        let out = Structure {
+            step,
+            boundaries,
+            shots: shots
+                .into_iter()
+                .enumerate()
+                .map(|(i, shot)| {
+                    let here = read && i < READ;
+                    StructureShot {
+                        faces: here.then(|| crate::faces::detect(&big[2 * i..2 * i + 2])),
+                        // The text both frames show (a card holds still; a
+                        // caption over moving footage changes): the frame
+                        // with less of it.
+                        text: here.then(|| {
+                            let (a, b) = (&texts[2 * i], &texts[2 * i + 1]);
+                            let area = |v: &Vec<[f64; 4]>| v.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum::<f64>();
+                            if area(a) <= area(b) { a.clone() } else { b.clone() }
+                        }),
+                        shot,
+                    }
+                })
+                .collect(),
+        };
+        if let Ok(mut k) = KEPT.lock() {
+            if k.len() >= 16 {
+                k.remove(0);
+            }
+            k.push((key, out.clone()));
+        }
+        Ok(out)
+    }
     /// The picture's change between two source moments: small frames, the
     /// mean absolute difference of their 8×8 luma grids (0–1). A still shot
     /// (a ceiling, a slide) reads near 0; a face or subject that moved, more.
@@ -2817,6 +3263,36 @@ impl EngineHook for EngineJobs {
             })
             .collect())
     }
+    /// Each pair in full (w236): the change as `compare_frames` reads it,
+    /// the slide that best lines the two small pictures up (within 4 px of
+    /// 64×36), and each side's faces read at the source's aspect.
+    fn compare_pictures(
+        &self,
+        r: &pm_mcp::media_tools::CompareRequest,
+    ) -> Result<Vec<pm_mcp::media_tools::PictureCompare>> {
+        let changes = self.compare_frames(r)?;
+        let times: Vec<f64> = r.pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+        let small = self.source_frames(&r.request, &times, (64, 36))?;
+        let (w, h) = r.size.unwrap_or((16., 9.));
+        let k = (384f64.powi(2) / (w * h).max(1.)).sqrt();
+        let face_size = (((w * k / 2.).round().max(8.) as u32) * 2, ((h * k / 2.).round().max(8.) as u32) * 2);
+        let big = self.source_frames(&r.request, &times, face_size)?;
+        if small.len() != times.len() || big.len() != times.len() {
+            return Err(Error::invalid("Engine did not return every requested media frame"));
+        }
+        Ok(changes
+            .into_iter()
+            .enumerate()
+            .map(|(i, change)| pm_mcp::media_tools::PictureCompare {
+                change,
+                shift: Some(picture_shift(&small[2 * i], &small[2 * i + 1])),
+                faces: [
+                    crate::faces::detect(std::slice::from_ref(&big[2 * i])),
+                    crate::faces::detect(std::slice::from_ref(&big[2 * i + 1])),
+                ],
+            })
+            .collect())
+    }
     fn sample(&self, request: &FrameRequest) -> Result<Vec<Image>> {
         let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
         self.source_frames(&request.request, &times, (request.width, request.height))?
@@ -2829,11 +3305,35 @@ impl EngineHook for EngineJobs {
         let frames = self.source_frames(&request.request, &times, (request.width, request.height))?;
         Ok(crate::insets::detect(&frames))
     }
+    fn layout(&self, request: &FrameRequest) -> Result<pm_mcp::media_tools::Layout> {
+        let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
+        let frames = self.source_frames(&request.request, &times, (request.width, request.height))?;
+        let frames_out = frames
+            .iter()
+            .map(|(pixels, w, h)| pm_mcp::media_tools::FrameLayout {
+                faces: crate::faces::in_one(pixels, *w, *h),
+                bodies: crate::faces::bodies_in_one(pixels, *w, *h),
+                text: crate::overlays::text_lines(pixels, *w, *h),
+            })
+            .collect();
+        Ok(pm_mcp::media_tools::Layout { frames: frames_out, graphics: crate::overlays::graphics(&frames) })
+    }
+    fn luma(&self, request: &FrameRequest, regions: &[[f64; 4]]) -> Result<Vec<Vec<[f64; 4]>>> {
+        let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
+        let frames =
+            self.source_frames(&request.request, &times, (request.width, request.height))?;
+        Ok(crate::backdrop::regions(&frames, regions))
+    }
+    fn faces(&self, request: &FrameRequest) -> Result<Vec<[f64; 4]>> {
+        let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
+        let frames = self.source_frames(&request.request, &times, (request.width, request.height))?;
+        Ok(crate::faces::detect(&frames))
+    }
     fn sheet(&self, request: &SheetRequest) -> Result<Image> {
         let times: Vec<f64> = request.cells.iter().map(|c| c.source).collect();
         let size = (request.plan.cell_width, request.plan.cell_height);
         let cells = self.source_frames(&request.request, &times, size)?;
-        sheet(&cells, &request.plan)
+        sheet(&cells, &request.plan, &cell_labels(request))
     }
     /// Each cell is a full engine job, so a long sheet returns a finished prefix.
     fn composition_sheet(&self, request: &SheetRequest) -> Result<SheetOutput> {
@@ -2866,9 +3366,70 @@ impl EngineHook for EngineJobs {
             Some(request.plan.columns).filter(|_| cells.len() == request.cells.len()),
         );
         Ok(SheetOutput {
-            image: sheet(&cells, &plan)?,
+            image: sheet(&cells, &plan, &cell_labels(request))?,
             completed: cells.len(),
         })
+    }
+    /// Where b sounds against a: cross-correlation of their loudness
+    /// contours (`pm_audio::align`), at 1 ms.
+    fn align(&self, request: &pm_mcp::media_tools::AlignRequest) -> Result<Value> {
+        let contour = |l: &pm_mcp::media_tools::Listen| -> Result<(Vec<f32>, f64)> {
+            let (path, streams, timing) = heard(self, &l.request)?;
+            let levels = pm_audio::waveform::clip_levels(&path, &streams, timing, 1000.)
+                .map_err(|_| Error::invalid("This media has no audio."))?;
+            let at = |t: f64| ((t.max(0.) * levels.rate) as usize).min(levels.rms.len());
+            let rms = levels.rms[at(l.start)..at(l.end)].iter().map(|[x, y]| (x + y) / 2.).collect();
+            Ok((rms, levels.rate))
+        };
+        let ((a, rate), (b, b_rate)) = (contour(&request.a)?, contour(&request.b)?);
+        // Both at a's rate (rates differ by a hair across sample rates).
+        let b: Vec<f32> = if (b_rate - rate).abs() > 1e-6 {
+            (0..((b.len() as f64) * rate / b_rate) as usize)
+                .map(|i| b[((i as f64 * b_rate / rate) as usize).min(b.len() - 1)])
+                .collect()
+        } else {
+            b
+        };
+        let Some(found) = pm_audio::align::align(&a, &b, rate, request.search) else {
+            return Err(Error::invalid("The two recordings share too little sound to line up (each needs a few seconds of it)."));
+        };
+        let r = |v: f64, d: i32| (v * 10f64.powi(d)).round() / 10f64.powi(d);
+        // Offsets between the windows, back to the full sources' seconds.
+        let shift = request.b.start - request.a.start;
+        Ok(json!({
+            "offset": r(found.offset + shift, 4),
+            "confidence": r(found.confidence, 2),
+            "correlation": r(found.correlation, 3),
+            "runnerUp": found.runner_up.map(|(o, c)| json!({"offset": r(o + shift, 2), "correlation": r(c, 3)})),
+            "driftPpm": found.drift_ppm.map(|d| r(d, 1)),
+            "overlap": [r(found.overlap.0 + request.a.start, 3), r(found.overlap.1 + request.a.start, 3)],
+            "windows": found.windows.iter().map(|(t, o, c)| json!([r(t + request.a.start, 2), r(o + shift, 4), r(*c, 3)])).collect::<Vec<_>>(),
+        }))
+    }
+    /// Tempo, beats, bars and onsets of what the source plays
+    /// (`pm_audio::beats`), from its sound at about 11 kHz.
+    fn beats(&self, request: &pm_mcp::media_tools::BeatsRequest) -> Result<Value> {
+        let l = &request.listen;
+        if l.end - l.start > 1200. {
+            return Err(Error::invalid("Beats read at most 20 minutes at a time: pass start and end."));
+        }
+        let (path, streams, timing) = heard(self, &l.request)?;
+        let (samples, rate) = pm_audio::waveform::clip_mono(&path, &streams, timing, l.start, l.end, 11025.)
+            .map_err(|_| Error::invalid("This media has no audio."))?;
+        let b = pm_audio::beats::beats(&samples, rate, request.tempo_hint);
+        let r = |v: f64, d: i32| (v * 10f64.powi(d)).round() / 10f64.powi(d);
+        let at = |t: f64| r(t + l.start, 3);
+        Ok(json!({
+            "tempo": r(b.tempo, 2),
+            "tempoConfidence": r(b.tempo_confidence, 2),
+            "alternatives": b.alternatives.iter().map(|(bpm, s)| json!({"tempo": bpm, "score": s})).collect::<Vec<_>>(),
+            "meter": b.meter,
+            "beats": b.beats.iter().map(|t| at(*t)).collect::<Vec<_>>(),
+            "beatStrength": b.beat_strength,
+            "downbeats": b.downbeats.iter().map(|t| at(*t)).collect::<Vec<_>>(),
+            "downbeatConfidence": r(b.downbeat_confidence, 2),
+            "onsets": b.onsets.iter().map(|(t, s)| json!([at(*t), r(*s, 2)])).collect::<Vec<_>>(),
+        }))
     }
     /// Loudness and silences of what the mix plays from the asset: its heard
     /// streams on its clip's timeline (`pm_audio::waveform::clip_envelope`).
@@ -2937,6 +3498,11 @@ impl EngineHook for EngineJobs {
         if measured.integrated.is_none() {
             loudness["note"] = json!("Every 400 ms block is under the −70 LUFS gate: silence.");
         }
+        if !request.spans.is_empty() {
+            let read = span_loudness(blocks, 0., envelope, rate, "peakDb", &request.spans);
+            loudness["spans"] = read["spans"].clone();
+            loudness["groups"] = read["groups"].clone();
+        }
         // The peak envelope itself, dBFS per 10 ms (the loudest bucket in
         // each), for edge placement.
         let levels = request.levels.then(|| {
@@ -3003,6 +3569,7 @@ impl EngineHook for EngineJobs {
                     peak_p95_db: None,
                     master_gain,
                     errors: vec![],
+                    spans: Value::Null,
                 });
             }
             let mut errors: Vec<(String, String)> = graph
@@ -3018,7 +3585,13 @@ impl EngineHook for EngineJobs {
                 cache.clone(),
             );
             let measured = pm_audio::loudness::measure_mix(&mut mixer, first, end).map_err(failed)?;
-            errors.extend(measured.errors);
+            errors.extend(measured.errors.iter().cloned());
+            let spans = if request.spans.is_empty() {
+                Value::Null
+            } else {
+                let peaks: Vec<f64> = measured.peaks.iter().map(|p| f64::from(*p)).collect();
+                span_loudness(&measured.blocks, first as f64 / f64::from(RATE), &peaks, 100., "truePeakDb", &request.spans)
+            };
             Ok(pm_mcp::media_tools::MixLoudness {
                 integrated_lufs: measured.integrated_lufs,
                 loudness_range_lu: measured.loudness_range_lu,
@@ -3028,6 +3601,7 @@ impl EngineHook for EngineJobs {
                 peak_p95_db: measured.peak_p95_db,
                 master_gain,
                 errors,
+                spans,
             })
         })();
         cache.shutdown();
@@ -3036,6 +3610,39 @@ impl EngineHook for EngineJobs {
 }
 
 pub(crate) type Rgba = (Vec<u8>, u32, u32);
+
+/// How far one small picture slid to the next: the whole-pixel slide (within
+/// 4 px) with the least mean luma difference over the overlap, as a share of
+/// the frame (w236). A still shot reads 0; a jump cut on a handheld or a
+/// lean, more.
+pub(crate) fn picture_shift(a: &Rgba, b: &Rgba) -> f64 {
+    let (w, h) = (a.1 as i64, a.2 as i64);
+    if w == 0 || h == 0 || (b.1, b.2) != (a.1, a.2) {
+        return 0.;
+    }
+    let luma = |p: &[u8], x: i64, y: i64| -> f64 {
+        let at = ((y * w + x) * 4) as usize;
+        p.get(at..at + 3).map_or(0., |c| 0.2126 * c[0] as f64 + 0.7152 * c[1] as f64 + 0.0722 * c[2] as f64)
+    };
+    let mut best = (f64::INFINITY, 0.);
+    for dy in -4i64..=4 {
+        for dx in -4i64..=4 {
+            let (mut sum, mut n) = (0f64, 0f64);
+            for y in dy.max(0)..(h + dy.min(0)) {
+                for x in dx.max(0)..(w + dx.min(0)) {
+                    sum += (luma(&a.0, x - dx, y - dy) - luma(&b.0, x, y)).abs();
+                    n += 1.;
+                }
+            }
+            let mad = sum / n.max(1.);
+            let far = ((dx as f64 / w as f64).powi(2) + (dy as f64 / h as f64).powi(2)).sqrt();
+            if mad < best.0 - 1e-9 || ((mad - best.0).abs() <= 1e-9 && far < best.1) {
+                best = (mad, far);
+            }
+        }
+    }
+    best.1
+}
 pub(crate) fn png(pixels: &[u8], width: u32, height: u32) -> AnyResult<Vec<u8>> {
     let mut bytes = vec![];
     let mut encoder = ::png::Encoder::new(&mut bytes, width, height);
@@ -3074,7 +3681,61 @@ pub(crate) fn image(pixels: &[u8], width: u32, height: u32) -> Result<Image> {
         mime_type: "image/png".into(),
     })
 }
-fn sheet(cells: &[Rgba], plan: &SheetPlan) -> Result<Image> {
+/// Each cell's time as its label ("12.40"), in the sheet's own time base.
+fn cell_labels(request: &SheetRequest) -> Vec<String> {
+    request.cells.iter().map(|c| format!("{:.2}", c.composition.unwrap_or(c.source))).collect()
+}
+/// Digits, a point and a colon, 3×5, one row of bits per line (top first).
+fn glyph(ch: char) -> Option<[u8; 5]> {
+    Some(match ch {
+        '0' => [7, 5, 5, 5, 7],
+        '1' => [2, 6, 2, 2, 7],
+        '2' => [7, 1, 7, 4, 7],
+        '3' => [7, 1, 7, 1, 7],
+        '4' => [5, 5, 7, 1, 1],
+        '5' => [7, 4, 7, 1, 7],
+        '6' => [7, 4, 7, 5, 7],
+        '7' => [7, 1, 1, 1, 1],
+        '8' => [7, 5, 7, 5, 7],
+        '9' => [7, 5, 7, 1, 7],
+        '.' => [0, 0, 0, 0, 2],
+        ':' => [0, 2, 0, 2, 0],
+        '-' => [0, 0, 7, 0, 0],
+        _ => return None,
+    })
+}
+/// `text` in white on a dark plate at (x, y) of an RGBA canvas `width`
+/// wide, each font pixel `k`×`k`.
+fn stamp(canvas: &mut [u8], width: u32, height: u32, x: u32, y: u32, text: &str, k: u32) {
+    let chars: Vec<[u8; 5]> = text.chars().filter_map(glyph).collect();
+    let (pw, ph) = ((chars.len() as u32 * 4 + 1) * k, 7 * k);
+    let mut put = |px: u32, py: u32, rgb: [u8; 3]| {
+        if px < width && py < height {
+            let i = ((py * width + px) * 4) as usize;
+            canvas[i..i + 3].copy_from_slice(&rgb);
+            canvas[i + 3] = 255;
+        }
+    };
+    for py in 0..ph {
+        for px in 0..pw {
+            put(x + px, y + py, [16, 16, 16]);
+        }
+    }
+    for (n, g) in chars.iter().enumerate() {
+        for (row, bits) in g.iter().enumerate() {
+            for col in 0..3u32 {
+                if bits & (4 >> col) != 0 {
+                    for dy in 0..k {
+                        for dx in 0..k {
+                            put(x + (1 + n as u32 * 4 + col) * k + dx, y + (1 + row as u32) * k + dy, [255, 255, 255]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+fn sheet(cells: &[Rgba], plan: &SheetPlan, labels: &[String]) -> Result<Image> {
     let (cell_w, cell_h) = (plan.cell_width, plan.cell_height);
     let (width, height) = (cell_w * plan.columns as u32, cell_h * plan.rows as u32);
     let mut canvas = vec![0u8; (width * height * 4) as usize];
@@ -3087,6 +3748,11 @@ fn sheet(cells: &[Rgba], plan: &SheetPlan) -> Result<Image> {
             let source = line * cell_w as usize * 4;
             canvas[start..start + cell_w as usize * 4]
                 .copy_from_slice(&fitted[source..source + cell_w as usize * 4]);
+        }
+        // Its time in the cell's corner (w252: no cell said when it was).
+        if let Some(label) = labels.get(index) {
+            let k = (cell_h / 60).clamp(1, 4);
+            stamp(&mut canvas, width, height, column as u32 * cell_w + k, row as u32 * cell_h + k, label, k);
         }
     }
     image(&canvas, width, height)
@@ -3212,6 +3878,12 @@ impl EngineJobs {
             .as_ref()
             .and_then(|asset| asset["id"].as_str())
             .ok_or_else(|| Error::invalid("Supply assetId or layerId."))?;
+        // A file read by path (pm.look/measure/probe { path }): not in the project.
+        if asset.starts_with("file:")
+            && let Some(path) = request.asset.as_ref().and_then(|a| a["path"].as_str())
+        {
+            return Ok(PathBuf::from(path));
+        }
         let published = self.published(&request.snapshot)?;
         crate::media::for_session(
             &published.snapshot,
@@ -3251,33 +3923,41 @@ impl EngineJobs {
         let interpretation = record.and_then(pm_render::footage::interpretation);
         let sequence = record.is_some_and(pm_render::footage::is_sequence);
         let mut renderer = pm_render::Renderer::headless().map_err(failed)?;
-        times
-            .iter()
-            .map(|seconds| {
-                let time = Ticks::saturating_from_i128(
-                    (seconds * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i128,
-                );
-                let mut pixels = renderer
-                    .source_rgba8_export(
-                        &path,
-                        time,
-                        Size::new(width, height),
-                        pm_protocol::snapshot::SourceFit::Stretch,
-                        interpretation.as_ref(),
-                        sequence,
-                    )
-                    .map_err(failed)?;
-                for px in pixels.chunks_exact_mut(4) {
-                    let a = u32::from(px[3]);
-                    if a > 0 && a < 255 {
-                        for c in &mut px[..3] {
-                            *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
-                        }
+        let size = Size::new(width, height);
+        let ticks = |seconds: f64| {
+            Ticks::saturating_from_i128((seconds * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i128)
+        };
+        let unpremultiply = |mut pixels: Vec<u8>| {
+            for px in pixels.chunks_exact_mut(4) {
+                let a = u32::from(px[3]);
+                if a > 0 && a < 255 {
+                    for c in &mut px[..3] {
+                        *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
                     }
                 }
-                Ok((pixels, width, height))
-            })
-            .collect()
+            }
+            (pixels, width, height)
+        };
+        // A batch of frames per readback (w255: the structure read waited on
+        // the GPU once per small frame, hundreds of times a clip); a batch
+        // that fails is read a frame at a time.
+        let fit = pm_protocol::snapshot::SourceFit::Stretch;
+        let mut out = Vec::with_capacity(times.len());
+        for chunk in times.chunks(pm_render::Renderer::source_batch_limit(size).max(1)) {
+            let at: Vec<Ticks> = chunk.iter().map(|t| ticks(*t)).collect();
+            match renderer.source_rgba8_batch(&path, &at, size, fit, interpretation.as_ref(), sequence) {
+                Ok(frames) if frames.len() == chunk.len() => out.extend(frames.into_iter().map(unpremultiply)),
+                _ => {
+                    for &time in &at {
+                        let pixels = renderer
+                            .source_rgba8_export(&path, time, size, fit, interpretation.as_ref(), sequence)
+                            .map_err(failed)?;
+                        out.push(unpremultiply(pixels));
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 }
 fn seconds(micros: Option<i64>) -> Option<f64> {
@@ -3291,6 +3971,25 @@ fn decibels(level: f64) -> f64 {
 mod tests {
     use super::*;
     use pm_engine_service::resources::ResourceSnapshot;
+
+    /// A picture slid 2 px right reads as a 2/64 slide; the same picture as 0 (w236).
+    #[test]
+    fn picture_shift_finds_the_slide_between_two_frames() {
+        let (w, h) = (64u32, 36u32);
+        let px = |dx: i64| -> Rgba {
+            let mut v = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h as i64 {
+                for x in 0..w as i64 {
+                    let at = ((y * w as i64 + x) * 4) as usize;
+                    let g = (((x - dx).rem_euclid(64) * 37 + y * 11) % 200) as u8;
+                    v[at..at + 3].copy_from_slice(&[g, g, g]);
+                }
+            }
+            (v, w, h)
+        };
+        assert_eq!(picture_shift(&px(0), &px(0)), 0.);
+        assert!((picture_shift(&px(0), &px(2)) - 2. / 64.).abs() < 1e-9);
+    }
 
     /// Every Export sheet option an agent gives reaches the export as the
     /// sheet sets it; absent ones keep today's defaults.
@@ -3342,7 +4041,7 @@ mod tests {
             (plain.quality.as_str(), plain.range.as_str()),
             ("high", "all")
         );
-        assert!(!plain.use_proxies && !plain.captions_burn);
+        assert!(!plain.use_proxies && plain.captions_burn);
         let prores = agent(json!({
             "format": "prores",
             "profile": "422hq",
@@ -3399,16 +4098,19 @@ mod tests {
         .unwrap_err();
         assert!(refused.message.contains("4444"), "{}", refused.message);
     }
-    /// An agent export takes a fresh name unless it asked to replace the
-    /// last export of its name.
+    /// An agent export takes the name it asked for while that file isn't
+    /// there (w242), a fresh name when it is, and replaces it only when it
+    /// asked to.
     #[test]
     fn an_agent_replaces_only_when_it_asks_to() {
-        assert_eq!(file_name("Film", "mp4", true), "Film.mp4");
-        let fresh = file_name("Film", "mp4", false);
-        assert!(
-            fresh.starts_with("Film-") && fresh.ends_with(".mp4"),
-            "{fresh}"
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let file_name = pm_mcp::services::export_file_name;
+        assert_eq!(file_name(dir.path(), "Film", "mp4", false), "Film.mp4");
+        std::fs::write(dir.path().join("Film.mp4"), b"x").unwrap();
+        assert_eq!(file_name(dir.path(), "Film", "mp4", true), "Film.mp4");
+        assert_eq!(file_name(dir.path(), "Film", "mp4", false), "Film 2.mp4");
+        // Names are kept as asked (w262: "Ep. 3 — final" came back as Ep__3___final).
+        assert_eq!(file_name(dir.path(), "Ep. 3 — final", "mp4", false), "Ep. 3 — final.mp4");
         let parse = |args| {
             pm_mcp::services::VideoOptions::parse(&args)
                 .unwrap()

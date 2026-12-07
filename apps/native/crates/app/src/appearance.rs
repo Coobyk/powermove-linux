@@ -79,10 +79,17 @@ fn apply_now(mode: Mode) {
     NSApplication::sharedApplication(mtm).setAppearance(appearance.as_deref());
 }
 
-/// GPUI's Linux backend currently follows the desktop appearance itself;
-/// there is no per-application override to defer.
+/// Linux: the app's own scheme override, which every window takes on the
+/// next `pm_shell::refresh_appearance` (Match System follows the desktop's
+/// colour scheme live again).
 #[cfg(not(target_os = "macos"))]
-pub fn apply_later(_: Mode) {}
+pub fn apply_later(mode: Mode) {
+    pm_shell::set_scheme_override(match mode {
+        Mode::System => None,
+        Mode::Light => Some(pm_design::Scheme::Light),
+        Mode::Dark => Some(pm_design::Scheme::Dark),
+    });
+}
 
 #[cfg(test)]
 mod tests {

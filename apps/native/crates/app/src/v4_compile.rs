@@ -308,21 +308,80 @@ pub struct Rich {
     pub runs: Arc<Vec<(std::ops::Range<usize>, u8)>>,
     pub links: Arc<Vec<(std::ops::Range<usize>, String)>>,
 }
+/// Validated destination for a clickable prose link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProseLink {
+    /// `http://`, `https://`, or `mailto:` URL (percent-encoded / normalized).
+    Web(String),
+    /// `file://` URL, absolute path (`/…`), or home-relative path (`~/…`).
+    /// Never passed to `NSWorkspace::openURL` directly; routed through
+    /// [`crate::platform::open_local_link`].
+    LocalFile(String),
+}
+
+pub fn classify_prose_link(href: &str) -> Option<ProseLink> {
+    let trimmed = href.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains(['\r', '\n']) {
+        return None;
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        return match parsed.scheme() {
+            "https" | "http" => parsed.host_str().map(|_| ProseLink::Web(parsed.to_string())),
+            "mailto" => (!parsed.path().is_empty()).then(|| ProseLink::Web(parsed.to_string())),
+            "file" => parsed
+                .to_file_path()
+                .ok()
+                .map(|_| ProseLink::LocalFile(trimmed.to_owned())),
+            _ => None,
+        };
+    }
+    if (trimmed.starts_with('/') && !trimmed.starts_with("//")) || trimmed.starts_with("~/") {
+        return Some(ProseLink::LocalFile(trimmed.to_owned()));
+    }
+    None
+}
+
 fn safe_prose_link(href: &str) -> bool {
-    url::Url::parse(href).is_ok_and(|u| matches!(u.scheme(), "https" | "http" | "mailto"))
+    classify_prose_link(href).is_some()
 }
 #[cfg(test)]
 #[::core::prelude::v1::test]
-fn prose_links_only_open_web_and_mail_addresses() {
-    assert!(safe_prose_link("https://example.com/help"));
-    assert!(safe_prose_link("mailto:help@example.com"));
+fn prose_links_classify_web_mail_and_local_paths_safely() {
+    assert_eq!(
+        classify_prose_link("https://example.com/help"),
+        Some(ProseLink::Web("https://example.com/help".into()))
+    );
+    assert_eq!(
+        classify_prose_link("https://example.com/my docs"),
+        Some(ProseLink::Web("https://example.com/my%20docs".into()))
+    );
+    assert_eq!(
+        classify_prose_link("mailto:help@example.com"),
+        Some(ProseLink::Web("mailto:help@example.com".into()))
+    );
+    assert_eq!(
+        classify_prose_link("file:///Users/test/export.mp4"),
+        Some(ProseLink::LocalFile("file:///Users/test/export.mp4".into()))
+    );
+    assert_eq!(
+        classify_prose_link("/Users/test/Application Support/clip.mp4"),
+        Some(ProseLink::LocalFile(
+            "/Users/test/Application Support/clip.mp4".into()
+        ))
+    );
+    assert_eq!(
+        classify_prose_link("~/Powermove/notes.md:42"),
+        Some(ProseLink::LocalFile("~/Powermove/notes.md:42".into()))
+    );
     for bad in [
-        "file:///private/file",
         "javascript:alert(1)",
+        "data:text/html,hi",
         "powermove://run",
+        "file://evil.example/share/file",
+        "//evil.example/share/file",
         "relative/path",
     ] {
-        assert!(!safe_prose_link(bad));
+        assert!(!safe_prose_link(bad), "expected {bad} to be rejected");
     }
 }
 impl Rich {
@@ -421,7 +480,11 @@ impl NumberFacts {
     }
 }
 impl Prepared {
-    pub fn new(surface: Arc<Surface>, table: &TokenTable) -> Self {
+    pub fn new(
+        surface: Arc<Surface>,
+        table: &TokenTable,
+        preserve_root_decoration: bool,
+    ) -> Self {
         let panel = Panel::prepare(
             surface.clone(),
             &table.tokens,
@@ -453,7 +516,14 @@ impl Prepared {
         let mut anchors = vec![];
         let mut has_keydown = false;
         for node in surface.nodes().values() {
-            let view = compile(&surface, node, &panel, table, axes.remove(&node.id));
+            let view = compile(
+                &surface,
+                node,
+                &panel,
+                table,
+                axes.remove(&node.id),
+                preserve_root_decoration,
+            );
             if let Some(semantic) = &view.semantic {
                 semantics.entry(semantic.to_string()).or_insert(node.id);
             }
@@ -579,13 +649,16 @@ fn compile(
     panel: &Panel,
     table: &TokenTable,
     ax: Option<Ax>,
+    preserve_root_decoration: bool,
 ) -> NodeView {
     let t = &table.tokens;
     let component = Component::of(node);
     let inline_rename = component == Some(Component::TextField)
         && node.props.get("metadata").and_then(|m| m.get("inlineRename")) == Some(&Value::Bool(true));
     let mut style = surface.computed_style(node.id).unwrap_or_default();
-    native_panel_root(&mut style, node.id == 0 || node.parent == Some(0));
+    if !preserve_root_decoration {
+        native_panel_root(&mut style, node.id == 0 || node.parent == Some(0));
+    }
     let hidden = style.get("display").and_then(Value::as_str) == Some("none");
     let mut sheet = StyleRefinement::default().flex().flex_col().min_w(px(0.));
     // `data-pm-variant="code"`: a command, a path, a tool's output, in the

@@ -27,7 +27,11 @@ pub mod agent;
 fn feel_now() -> f64 {
     feel_now()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn feel_now() -> f64 {
+    gpui_linux::feel::now()
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn feel_now() -> f64 {
     0.
 }
@@ -35,7 +39,11 @@ fn feel_now() -> f64 {
 fn feel_note_now(kind: &str) {
     gpui_macos::feel::note_now(kind);
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn feel_note_now(kind: &'static str) {
+    gpui_linux::feel::note_now(kind);
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn feel_note_now(_kind: &str) {}
 
 #[derive(Clone, Default)]
@@ -69,6 +77,9 @@ pub struct Outline {
     scroll_y: Cell<f32>,
     recorded_scroll_y: Cell<f32>,
     pub column: Cell<f32>,
+    /// The band the change bar docks in over the bottom bar: the rows stop
+    /// above it, as the tracks do.
+    dock: Cell<f32>,
     handle: ScrollHandle,
     rows: Cell<(usize, usize)>,
     scene: RefCell<Option<Arc<pm_panel_timeline::render::Scene>>>,
@@ -349,6 +360,15 @@ impl Outline {
             }
         }
         stepped
+    }
+    /// The change bar's band over the bottom bar (0 when none docks there).
+    pub fn set_dock(&self, dock: f32, cx: &mut App) {
+        if self.dock.replace(dock) == dock {
+            return;
+        }
+        if let Some(view) = self.view.borrow().as_ref().and_then(|v| v.upgrade()) {
+            view.update(cx, |_, cx| cx.notify());
+        }
     }
     pub fn scrolled(&self, scroll_y: f32, column: f32, rows: Option<(usize, usize)>, cx: &mut App) {
         let mounted = rows.unwrap_or((0, 0));
@@ -742,7 +762,14 @@ impl SurfaceView {
     ) -> Self {
         use raw_window_handle::HasWindowHandle;
         let table = Arc::new(TokenTable::new(tokens));
-        let prepared = Rc::new(Prepared::new(publication.surface.clone(), &table));
+        // Viewer overlays draw free-form extension content rather than a framed
+        // panel, so their root keeps its authored background and edges.
+        let preserve_root_decoration = publication.panel.ends_with(pm_builtins::VIEWER_OVERLAY);
+        let prepared = Rc::new(Prepared::new(
+            publication.surface.clone(),
+            &table,
+            preserve_root_decoration,
+        ));
         if publication.panel == "timeline" {
             *natives.outline.layout.borrow_mut() =
                 TimelineOutline::from_surface(&publication, &prepared);
@@ -1147,7 +1174,11 @@ impl SurfaceView {
                 .background_executor()
                 .spawn(async move {
                     let started = std::time::Instant::now();
-                    let prepared = Prepared::new(source.surface.clone(), &worker);
+                    let prepared = Prepared::new(
+                        source.surface.clone(),
+                        &worker,
+                        source.panel.ends_with(pm_builtins::VIEWER_OVERLAY),
+                    );
                     let outline = TimelineOutline::from_surface(&source, &prepared);
                     if crate::diag::enabled() {
                         crate::diag::line(serde_json::json!({"ui": "prepared",
@@ -1644,6 +1675,15 @@ impl SurfaceView {
             })
         });
         let messages = status_announcements(&mut self.statuses, current);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            if !messages.is_empty() {
+                gpui::a11y_announce(messages.join(". "));
+            }
+            return;
+        }
+        #[cfg(target_os = "macos")]
         if messages.is_empty() || !self.appkit {
             return;
         }
@@ -1664,8 +1704,6 @@ impl SurfaceView {
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = messages;
     }
     /// A control whose row is built for the first time (`v4_cull`).
     fn mount_deferred(
@@ -1894,7 +1932,7 @@ impl SurfaceView {
             control.update(cx, |v, _| v.host_text(&text, revision));
         }
         if let Some(placeholder) = placeholder {
-            control.read(cx).placeholder(&placeholder);
+            control.update(cx, |v, _| v.placeholder(&placeholder));
         }
         self.controls.insert(id, control);
     }
@@ -2837,6 +2875,11 @@ impl SurfaceView {
         }
         for field in self.fields.values() {
             field.read(cx).keep(window);
+        }
+        // The timeline surface's own slot (its change bar), when its cached
+        // paint was replayed.
+        if let Some(surface) = self.natives.outline.surface.borrow().as_ref().and_then(|s| s.upgrade()) {
+            surface.read(cx).keep_native_slots(cx);
         }
         if let Some((_, picker, _)) = &self.colour {
             if let Some(bounds) = self.colour_bounds.get() {
@@ -4527,6 +4570,12 @@ impl SurfaceView {
             }
             offset += content.len() + 1;
         }
+        let links = self
+            .prepared
+            .node(id)
+            .and_then(|n| n.rich.as_ref())
+            .map(|r| r.links.iter().map(|(range, _)| range.clone()).collect())
+            .unwrap_or_default();
         crate::v4_quote::Selectable {
             block: crate::v4_quote::Block {
                 owner,
@@ -4539,6 +4588,7 @@ impl SurfaceView {
             id,
             selection: self.quote_selection.clone(),
             color: gpui::rgb_to_hsla(rgb(self.table.tokens.colors.selected_fill)),
+            links,
         }
         .into_any_element()
     }
@@ -5554,6 +5604,7 @@ impl SurfaceView {
                             v.keyboard_focused_user_message = None;
                             cx.notify();
                         }
+                        let down_link = v.quote_link(id, event.position);
                         let at = v.quote_selection.borrow().hit(id, event.position);
                         if let Some(at) = at {
                             if let Some(focus) = v.focus.get(&id) {
@@ -5565,12 +5616,16 @@ impl SurfaceView {
                             selected.anchor = at;
                             selected.head = at;
                             selected.dragging = true;
+                            selected.down_position = Some(event.position);
+                            selected.down_link = down_link;
                             if event.click_count == 2 {
                                 let text = selected.text(id);
                                 let word = crate::v4_quote::word_range(&text, at);
                                 selected.anchor = word.start;
                                 selected.head = word.end;
                                 selected.dragging = false;
+                                selected.down_position = None;
+                                selected.down_link = None;
                             }
                             drop(selected);
                             v.publish_quote(id, cx);
@@ -5593,17 +5648,32 @@ impl SurfaceView {
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |v, event: &MouseUpEvent, _, cx| {
-                        let click = {
+                        let (click, down_link, small_slop) = {
                             let mut selection = v.quote_selection.borrow_mut();
+                            let down_pos = selection.down_position.take();
+                            let down_link = selection.down_link.take();
+                            let small_slop = down_pos.is_some_and(|p| {
+                                (event.position.x - p.x).abs() <= px(4.)
+                                    && (event.position.y - p.y).abs() <= px(4.)
+                            });
                             let click = selection.dragging
                                 && selection.owner == Some(id)
-                                && selection.range().is_empty()
-                                && selection.hit(id, event.position) == Some(selection.anchor);
+                                && ((selection.range().is_empty()
+                                    && selection.hit(id, event.position) == Some(selection.anchor))
+                                    || (down_link.is_some() && small_slop));
+                            if click {
+                                selection.head = selection.anchor;
+                            }
                             selection.dragging = false;
-                            click
+                            (click, down_link, small_slop)
                         };
-                        if click && let Some(href) = v.quote_link(id, event.position) {
-                            crate::platform::open_url(&href);
+                        if click {
+                            let up_link = v.quote_link(id, event.position);
+                            let href = up_link.or_else(|| small_slop.then_some(down_link).flatten());
+                            if let Some(href) = href {
+                                v.publish_quote(id, cx);
+                                open_prose_link(&href, cx);
+                            }
                         }
                         cx.notify();
                     }),
@@ -5614,6 +5684,8 @@ impl SurfaceView {
                             let mut selected = v.quote_selection.borrow_mut();
                             selected.head = selected.anchor;
                             selected.dragging = false;
+                            selected.down_position = None;
+                            selected.down_link = None;
                         }
                         v.publish_quote(id, cx);
                         cx.notify();
@@ -5622,7 +5694,10 @@ impl SurfaceView {
                 .on_mouse_up_out(
                     MouseButton::Left,
                     cx.listener(move |v, _, _, cx| {
-                        v.quote_selection.borrow_mut().dragging = false;
+                        let mut selected = v.quote_selection.borrow_mut();
+                        selected.dragging = false;
+                        selected.down_position = None;
+                        selected.down_link = None;
                         cx.notify();
                     }),
                 );
@@ -5845,7 +5920,7 @@ impl SurfaceView {
             .top_0()
             .left_0()
             .right_0()
-            .bottom_0()
+            .bottom(px(outline.dock.get()))
             .overflow_y_scroll()
             .track_scroll(&outline.handle)
             .scroll_layer_driven()
@@ -7048,9 +7123,9 @@ impl SurfaceView {
                 element = element.child(
                     InteractiveText::new(("prose-link", node.id), text).on_click(
                         links.iter().map(|(range, _)| range.clone()).collect(),
-                        move |index, _, _| {
+                        move |index, _, cx| {
                             if let Some((_, href)) = links.get(index) {
-                                crate::platform::open_url(href);
+                                open_prose_link(href, cx);
                             }
                         },
                     ),
@@ -7533,6 +7608,26 @@ pub(crate) fn status_announcements(
     *seen = Some(current);
     messages
 }
+/// Opens a validated prose link: web/mailto links go to the browser/mail app,
+/// while local paths and `file://` URLs are resolved off the main thread and
+/// opened safely as documents/folders (or revealed in Finder for executables).
+fn open_prose_link(href: &str, cx: &App) {
+    match crate::v4_compile::classify_prose_link(href) {
+        Some(crate::v4_compile::ProseLink::Web(url)) => {
+            crate::platform::open_url(&url);
+        }
+        Some(crate::v4_compile::ProseLink::LocalFile(raw)) => {
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = crate::platform::open_local_link(&raw) {
+                        eprintln!("Powermove: could not open link `{raw}`: {err}");
+                    }
+                })
+                .detach();
+        }
+        None => {}
+    }
+}
 /// A paragraph of styled runs: bold and italic as the system font draws
 /// them, code on a quiet fill, links in the accent's text ink.
 fn rich_text(
@@ -7558,7 +7653,13 @@ fn rich_text(
                 style.color = Some(ink(t.colors.text));
             }
             if bits & Rich::LINK != 0 {
-                style.color = Some(ink(t.colors.accent_text));
+                let link_ink = ink(t.colors.accent_text);
+                style.color = Some(link_ink);
+                style.underline = Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(link_ink),
+                    wavy: false,
+                });
             }
             let mut boundaries = vec![range.start, range.end];
             if let Some(selected) = &selected {

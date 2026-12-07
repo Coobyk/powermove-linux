@@ -213,8 +213,17 @@ fn decode(
         #[cfg(not(target_os = "macos"))]
         {
             // Linux has no ImageIO header service. Use facts already read for
-            // this stamp when available; otherwise leave the size unknown and
-            // serialize admission rather than decoding a still just to size it.
+            // this stamp when available, then the image crate's header;
+            // otherwise leave the size unknown and serialize admission rather
+            // than decoding a still just to size it.
+            let edge = key.3.normalized(known.as_ref()).edge;
+            let header = || {
+                match edge {
+                    Some(edge) => pm_media::image::imageio::preview_bytes_estimate(path, edge),
+                    None => pm_media::image::imageio::decoded_bytes_estimate(path),
+                }
+                .ok()
+            };
             known.as_ref().and_then(|r| r.as_ref().ok()).and_then(|facts| {
                 let sample = if facts.float {
                     4
@@ -224,7 +233,7 @@ fn decode(
                     1
                 };
                 let whole = facts.size.0.checked_mul(facts.size.1)?.checked_mul(4 * sample)?;
-                Some(match key.3.normalized(known.as_ref()).edge {
+                Some(match edge {
                     Some(edge) => {
                         let longest = facts.size.0.max(facts.size.1).max(1) as f64;
                         let ratio = (f64::from(edge) / longest).min(1.0);
@@ -233,6 +242,7 @@ fn decode(
                     None => whole,
                 })
             })
+            .or_else(header)
         }
     };
     let reserved = match estimate {
@@ -303,11 +313,16 @@ fn decode(
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = edge;
-                match whole {
-                    Some(whole) => Ok((whole, None)),
-                    None => pm_media::image::read_with(path, pool, rendition).map(|s| (s, None)),
-                }
+                let source = match whole {
+                    Some(whole) => Ok(whole),
+                    None => pm_media::image::read_with(path, pool, rendition),
+                };
+                source.map(|still| {
+                    match pm_media::image::imageio::preview_of(&still, pool, edge) {
+                        Ok(preview) => (preview, Some(edge)),
+                        Err(_) => (still, None),
+                    }
+                })
             }
         }
         (None, Some(whole)) => Ok((whole, None)),

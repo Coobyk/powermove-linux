@@ -120,6 +120,7 @@ x11rb = { version = "0.13.1", features = [
   "resource_manager",
   "sync",
   "dri3",
+  "shm",
 ], optional = true }
 xim = { version = "0.4.0-zed", package = "zed-xim", features = [
   "x11rb-xcb",

@@ -67,6 +67,7 @@ fn hop(
             "--silent",
             "--show-error",
             "--http1.1",
+            "--no-buffer",
             "--dump-header",
             "-",
         ])

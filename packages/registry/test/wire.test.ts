@@ -52,11 +52,14 @@ const req: Record<string, unknown> = {
   'Admin.SeedPublisher': { ...e, body: { handle: 'powermove', userId: 'user-1' } },
   'Auth.WebStart': { ...e, query: { provider: 'google', state: 'a'.repeat(16), challenge: 'abc_-123' } }, 'Auth.WebDone': { ...e, query: { state: 'abc' } }, 'Auth.WebExchange': { ...e, body: { state: 'abc', token: 'tok', verifier: 'ver' } },
   'Admin.Publishers': { ...e, query: { q: 'mara' } }, 'Admin.Publisher': { ...e, params: { publisherId: id } }, 'Admin.SetVerified': { ...e, params: { publisherId: id }, body: { verified: true } },
-  'Admin.Extensions': { ...e, query: { q: 'glass' } }, 'Admin.Extension': { ...e, params: { repoId: id } }, 'Admin.Grant': { ...e, body: { email: 'a@example.com' } }, 'Admin.Revoke': { ...e, params: { userId: 'user-1' } }, 'Admin.Log': { ...e, query: { limit: '50' } }
+  'Admin.Extensions': { ...e, query: { q: 'glass' } }, 'Admin.Extension': { ...e, params: { repoId: id } }, 'Admin.Grant': { ...e, body: { email: 'a@example.com' } }, 'Admin.Revoke': { ...e, params: { userId: 'user-1' } }, 'Admin.Log': { ...e, query: { limit: '50' } },
+  'Admin.User': { ...e, params: { userId: 'user-1' } }, 'Admin.AeroUnblock': { ...e, params: { userId: 'user-1' } }
 };
 const adminUser = { id: 'user-1', email: 'a@example.com', name: null };
 const adminPublisher = { publisher: owner, user: adminUser, claimedAt: date, verifiedAt: null, tombstonedAt: null, extensionCount: 1 };
 const adminExtension = { repoId: id, owner, slug: 'my-extension', name: 'Name', tagline: 'Tag', visibility: 'public', moderation: 'hidden', tombstoned: false, latestVersion: '1.0.0', installCount: 0, updatedAt: date };
+const account = { ...adminUser, emailVerified: true, createdAt: date, updatedAt: date, publisher: owner, adminGrantedAt: null, extensionCount: 1, installCount: 0, activeSessions: 1, lastSessionAt: date };
+const usage = { costUsd: 0, credits: 0, calls: 0, estimatedCalls: 0, estimatedUsd: 0, inputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 0, cacheHitRatio: 0 };
 const grant = { user: adminUser, grantedAt: date, grantedBy: null };
 const res: Record<string, unknown> = {
   'Auth.DesktopStart': '<html></html>', 'Auth.DesktopDone': '<html></html>', 'Auth.DesktopExchange': session, 'Auth.EmailSend': { ok: true }, 'Auth.EmailVerify': session, 'Auth.SignOut': { ok: true },
@@ -67,7 +70,11 @@ const res: Record<string, unknown> = {
   'Auth.WebStart': '<html></html>', 'Auth.WebDone': '', 'Auth.WebExchange': session,
   'Admin.Session': { user: adminUser }, 'Admin.Publishers': { items: [adminPublisher] }, 'Admin.Publisher': { ...adminPublisher, extensions: [adminExtension] }, 'Admin.SetVerified': adminPublisher,
   'Admin.Extensions': { items: [adminExtension] }, 'Admin.Extension': adminExtension, 'Admin.Admins': { items: [grant] }, 'Admin.Grant': grant, 'Admin.Revoke': undefined,
-  'Admin.Log': { items: [{ id, action: 'verify', reason: '', createdAt: date, actor: { id: 'user-1', label: 'a@example.com' }, target: { kind: 'publisher', id, label: '@my-handle' } }] }
+  'Admin.Log': { items: [{ id, action: 'verify', reason: '', createdAt: date, actor: { id: 'user-1', label: 'a@example.com' }, target: { kind: 'publisher', id, label: '@my-handle' } }] },
+  'Admin.Users': { items: [account], total: 1, offset: 0, limit: 50, counts: { users: 1, admins: 0, publishers: 1, verified: 1 } },
+  'Admin.User': { ...account, providers: ['google'], publisherDetails: adminPublisher, extensions: [adminExtension], sessions: [{ createdAt: date, updatedAt: date, expiresAt: date, userAgent: null }], library: [{ repoId: id, name: 'Name', handle: 'my-handle', slug: 'my-extension', version: '1.0.0', installedAt: date }] },
+  'Admin.AeroOverview': { generatedAt: date, today: usage, last30: usage, models: [{ ...usage, model: 'model' }], daily: [{ date: '2026-09-22', costUsd: 0, credits: 0, calls: 0 }], subscriptions: { active: 0, mrrCents: 0, new30: 0, cancelling: 0, pastDue: 0 }, topAccounts: [], estimated: [], blocked: [], ceiling: { todayUsd: 0, ceilingUsd: 250 }, reversals: [] },
+  'Admin.AeroUnblock': undefined
 };
 for (const [groupName, group] of Object.entries({ Auth: W.Auth, Me: W.Me, Objects: W.Objects, Store: W.Store, Installs: W.Installs, Publish: W.Publish, Admin: W.Admin })) for (const [routeName, schemas] of Object.entries(group)) {
   const name = `${groupName}.${routeName}`;
@@ -81,6 +88,7 @@ for (const [groupName, group] of Object.entries({ Auth: W.Auth, Me: W.Me, Object
 }
 test('every API error variant parses with its required fields', () => {
   const fields: Partial<Record<W.ApiErrorCode, object>> = {
+    human_verification_required: { ticket: 'ticket', scope: 'aero' },
     head_moved: { head: sha }, object_conflict: { sha }, gone: { reason: 'yanked' },
     too_large: { limit: 'envelope' }, object_missing: { shas: [sha] },
     scan_blocked: { findings: [{ path: 'index.ts', line: 1, kind: 'github_token' }] },

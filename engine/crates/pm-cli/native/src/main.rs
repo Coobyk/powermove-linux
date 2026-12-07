@@ -1,6 +1,5 @@
 use std::io::{self, Write};
 fn main() -> std::process::ExitCode {
-    #[cfg(target_os = "macos")]
     if std::env::args_os()
         .nth(1)
         .is_some_and(|s| s == "--engine-job")
@@ -13,7 +12,6 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
-    #[cfg(target_os = "macos")]
     if std::env::args_os()
         .nth(1)
         .is_some_and(|s| s == "render-frames")
@@ -52,7 +50,6 @@ fn write_result(result: pm_native_cli::Result<(serde_json::Value, u8)>) -> std::
     std::process::ExitCode::from(code)
 }
 
-#[cfg(target_os = "macos")]
 fn run_with_fonts() -> pm_native_cli::Result<(serde_json::Value, u8)> {
     use pm_render::text::host::RenderFonts;
     use pm_text::host::{FontBroker, FontService, serve};

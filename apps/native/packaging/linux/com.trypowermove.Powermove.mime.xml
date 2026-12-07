@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Powermove projects (.pmv): the type and extension Powermove.app declares
+     in its Info.plist (apps/native/packaging/package.py). -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/vnd.powermove.project">
+    <comment>Powermove Project</comment>
+    <glob pattern="*.pmv"/>
+    <icon name="application-vnd.powermove.project"/>
+  </mime-type>
+</mime-info>

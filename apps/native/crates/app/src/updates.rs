@@ -103,13 +103,10 @@ mod linux_impl {
     }
 
     pub fn check_now<W>(_profile: PathBuf, _window: W, _cx: &mut App) {
-        if crate::platform::command_available("zenity") {
-            let _ = std::process::Command::new("zenity")
-                .arg("--info")
-                .arg("--title=Updates aren’t available in this build")
-                .arg("--text=This Linux build does not update itself.")
-                .spawn();
-        }
+        crate::alert::note(
+            "Updates aren’t available in this build",
+            "This Linux build does not update itself.",
+        );
     }
 
     fn persist(key: &'static str, value: serde_json::Value, cx: &mut App) {

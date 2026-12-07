@@ -902,12 +902,26 @@ fn exact_time(at_ms: i64) -> String {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        // Portable, stable fallback: ISO-like local ordering without pulling in
-        // a date crate. The precise system short-date style is cosmetic here.
-        let secs = at_ms / 1000;
-        let days = secs.div_euclid(86_400);
-        let time = secs.rem_euclid(86_400);
-        format!("{days} days, {:02}:{:02}", time / 3600, (time / 60) % 60)
+        // The same short day and time in the person's zone ("Nov 14, 11:12 PM").
+        let secs = at_ms.div_euclid(1000) as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+            return String::new();
+        }
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let hour = match tm.tm_hour % 12 {
+            0 => 12,
+            h => h,
+        };
+        format!(
+            "{} {}, {hour}:{:02} {}",
+            MONTHS[tm.tm_mon.clamp(0, 11) as usize],
+            tm.tm_mday,
+            tm.tm_min,
+            if tm.tm_hour < 12 { "AM" } else { "PM" }
+        )
     }
 }
 /// The grid/list switch's segments: a symbol each, the name as its tip.

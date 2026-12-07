@@ -18,6 +18,9 @@ pub struct Speakers {
     pub levels_db: Vec<f64>,
     /// Seconds each speaker talks.
     pub talk_seconds: Vec<f64>,
+    /// Words said over another voice (the speaker changes with no pause
+    /// between): their times and speaker are a weak read.
+    pub overlapped: Vec<bool>,
 }
 impl Speakers {
     pub fn count(&self) -> usize {
@@ -58,6 +61,7 @@ pub fn speakers(words: &[Word], pcm: &[f32], rate: f64) -> Speakers {
         per_word: vec![None; words.len()],
         levels_db: vec![],
         talk_seconds: vec![],
+        overlapped: vec![false; words.len()],
     };
     if stretches.is_empty() {
         return none;
@@ -131,16 +135,156 @@ pub fn speakers(words: &[Word], pcm: &[f32], rate: f64) -> Speakers {
         })
         .collect();
     let talk_seconds = order.iter().map(|&l| (talk[l] * 100.).round() / 100.).collect();
-    reassign_by_level(words, pcm, rate, &mut per_word, &levels_db);
+    let contested = reassign_by_level(words, pcm, rate, &mut per_word, &levels_db);
+    reassign_by_pitch(words, pcm, rate, &mut per_word);
+    // Where the voice changes with no pause between, one talks over the
+    // other: both words either side are a weak read (w233: "Blood of Jesus"
+    // said over the guest got the guest's times and speaker).
+    let mut overlapped = contested;
+    for i in 1..words.len() {
+        if per_word[i].is_some() && per_word[i - 1].is_some() && per_word[i] != per_word[i - 1] && words[i].start - words[i - 1].end < OVERLAP_GAP {
+            overlapped[i - 1] = true;
+            overlapped[i] = true;
+        }
+    }
     Speakers {
         per_word,
         levels_db,
         talk_seconds,
+        overlapped,
     }
 }
-/// Every two groups differ the way two voices do: pitch by more than 10%,
-/// level by more than 4 dB, or the spectral envelope by more than a
-/// voice's own variation (cepstra, RMS over the twelve, in ln-energy units).
+/// Two voices this close (seconds) where the speaker changes overlap.
+const OVERLAP_GAP: f64 = 0.05;
+/// Speakers whose pitches differ by this (ln Hz, about 25%) can be told
+/// apart word by word.
+const PITCH_APART: f64 = 0.22;
+/// Each voice's pitch, word by word: a word much nearer another speaker's
+/// pitch than its own is theirs (w233: the guest's "So" at 98 Hz inside the
+/// interviewer's 200 Hz stretch; "I'm" and "I said…" in the other's turn):
+/// a word at a turn's edge, 35% or more from its own speaker's pitch and
+/// within 28% of another's.
+fn reassign_by_pitch(words: &[Word], pcm: &[f32], rate: f64, per_word: &mut [Option<u8>]) {
+    let k = per_word.iter().flatten().map(|&s| s as usize + 1).max().unwrap_or(0);
+    if k < 2 {
+        return;
+    }
+    let track = pitch_track(pcm, rate);
+    let frame = |t: f64| ((t * rate) / HOP as f64).max(0.) as usize;
+    let pitch: Vec<Option<(f64, usize)>> = words
+        .iter()
+        .map(|w| {
+            let mut v: Vec<f64> = track.get(frame(w.start)..frame(w.end).min(track.len()))?.iter().flatten().copied().collect();
+            if v.len() < 4 {
+                return None;
+            }
+            v.sort_by(f64::total_cmp);
+            Some((v[v.len() / 2], v.len()))
+        })
+        .collect();
+    let median_of = |s: usize| -> Option<f64> {
+        let mut v: Vec<f64> = per_word.iter().zip(&pitch).filter(|(x, _)| **x == Some(s as u8)).filter_map(|(_, p)| p.map(|p| p.0)).collect();
+        if v.len() < 5 {
+            return None;
+        }
+        v.sort_by(f64::total_cmp);
+        Some(v[v.len() / 2])
+    };
+    let medians: Vec<Option<f64>> = (0..k).map(median_of).collect();
+    let known: Vec<f64> = medians.iter().flatten().copied().collect();
+    if known.len() < 2 || known.iter().copied().fold(f64::MIN, f64::max) - known.iter().copied().fold(f64::MAX, f64::min) < PITCH_APART {
+        return;
+    }
+    // Each speaker's level, for telling a pitch read wrong by an octave (a
+    // loud voice read at half its pitch) from the other voice.
+    let level: Vec<Option<f64>> = words
+        .iter()
+        .map(|w| {
+            let (a, b) = (((w.start * rate) as usize).min(pcm.len()), ((w.end * rate) as usize).min(pcm.len()));
+            word_level(&pcm[a..b])
+        })
+        .collect();
+    let level_of = |s: usize| -> Option<f64> {
+        let mut v: Vec<f64> = per_word.iter().zip(&level).filter(|(x, _)| **x == Some(s as u8)).filter_map(|(_, l)| *l).collect();
+        if v.is_empty() {
+            return None;
+        }
+        v.sort_by(f64::total_cmp);
+        Some(v[v.len() / 2])
+    };
+    let levels: Vec<Option<f64>> = (0..k).map(level_of).collect();
+    // Only words at a turn's edge (within two words of where the speaker
+    // changes) move, and the edge walks on as they do: the stretch around
+    // them took them in. A word sitting at its own voice's level (within
+    // 3 dB) and far from the other's (6 dB) stays, whatever its pitch.
+    for _ in 0..1 {
+        let edge = |i: usize| (i.saturating_sub(2)..(i + 3).min(words.len())).any(|j| j > 0 && per_word[j] != per_word[j - 1]);
+        let moves: Vec<(usize, u8)> = (0..words.len())
+            .filter_map(|i| {
+                let s = per_word[i]? as usize;
+                let (p, n) = pitch[i]?;
+                let own = (p - medians[s]?).abs();
+                let (t, near) = medians.iter().enumerate().filter(|(t, _)| *t != s).filter_map(|(t, m)| Some((t, (p - (*m)?).abs()))).min_by(|a, b| a.1.total_cmp(&b.1))?;
+                let stays = match (level[i], levels[s], levels[t]) {
+                    (Some(l), Some(ls), Some(lt)) => (l - ls).abs() < 3. && (l - lt).abs() > 6.,
+                    _ => false,
+                };
+                (edge(i) && n >= 6 && own > 0.3 && near < 0.25 && own - near > 0.45 && !stays).then_some((i, t as u8))
+            })
+            .collect();
+        if moves.is_empty() {
+            break;
+        }
+        for (i, t) in moves {
+            per_word[i] = Some(t);
+        }
+    }
+}
+/// ln pitch (Hz) every [`HOP`], where the sound is voiced: the
+/// autocorrelation's strongest peak between 70 and 350 Hz, as the voice
+/// prints read it.
+fn pitch_track(pcm: &[f32], rate: f64) -> Vec<Option<f64>> {
+    let mut planner = RealFftPlanner::<f32>::new();
+    let forward = planner.plan_fft_forward(FFT);
+    let inverse = planner.plan_fft_inverse(FFT);
+    let mut input = forward.make_input_vec();
+    let mut spectrum = forward.make_output_vec();
+    let mut back = inverse.make_output_vec();
+    let (lo, hi) = ((rate / 350.) as usize, ((rate / 70.) as usize).min(FRAME - 1));
+    let mut out = vec![];
+    let mut at = 0;
+    while at + FRAME <= pcm.len() {
+        let chunk = &pcm[at..at + FRAME];
+        at += HOP;
+        let energy = chunk.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / FRAME as f64;
+        if energy < 1e-6 {
+            out.push(None);
+            continue;
+        }
+        input.iter_mut().for_each(|v| *v = 0.);
+        input[..FRAME].copy_from_slice(chunk);
+        if forward.process(&mut input, &mut spectrum).is_err() {
+            out.push(None);
+            continue;
+        }
+        for c in spectrum.iter_mut() {
+            *c = realfft::num_complex::Complex::new(c.norm_sqr(), 0.);
+        }
+        out.push(if inverse.process(&mut spectrum, &mut back).is_ok() && back[0] > 0. {
+            (lo..=hi)
+                .max_by(|a, b| back[*a].total_cmp(&back[*b]))
+                .filter(|&lag| back[lag] / back[0] > 0.45)
+                .map(|lag| (rate / lag as f64).ln())
+        } else {
+            None
+        });
+    }
+    out
+}
+/// Every two groups differ the way two voices do: pitch by more than
+/// [`PITCH_APART_LN`] and the spectral envelope by more than a voice's own
+/// variation (cepstra, RMS over the twelve, in ln-energy units) both, or
+/// the channel the sound comes through ([`CHANNEL_APART`]).
 fn audibly_apart(stretches: &[Stretch], labels: &[usize], k: usize) -> bool {
     let centre = |c: usize| -> Option<Vec<f64>> {
         let mine: Vec<&Stretch> = stretches.iter().zip(labels).filter(|(_, l)| **l == c).map(|(s, _)| s).collect();
@@ -162,30 +306,42 @@ fn audibly_apart(stretches: &[Stretch], labels: &[usize], k: usize) -> bool {
         for b in a + 1..k {
             let (x, y) = (&centres[a], &centres[b]);
             let pitch = (x[2 * CEPS] - y[2 * CEPS]).abs();
-            let level = (x[2 * CEPS + 1] - y[2 * CEPS + 1]).abs();
             let ceps = ((0..CEPS).map(|d| (x[d] - y[d]).powi(2)).sum::<f64>() / CEPS as f64).sqrt();
-            if !(pitch > 0.10 || level > 4. || ceps > ENVELOPE_APART) {
+            let channel = (x[2 * CEPS + 2] - y[2 * CEPS + 2]).abs();
+            // Two voices differ in pitch and in envelope both (w250: one
+            // voice's pitch read an octave off, or its envelope dulled off
+            // the microphone, split one speaker in two; a level step alone
+            // is one voice at another distance), or the sound comes through
+            // another channel (a radio downlink's band against a hall's).
+            if !((pitch > PITCH_APART_LN && ceps > ENVELOPE_APART) || channel > CHANNEL_APART) {
                 return false;
             }
         }
     }
     true
 }
+/// Two channels: the share of sound past a radio band's top differs by this
+/// much (ln energy, about 9 dB).
+const CHANNEL_APART: f64 = 2.;
 /// Cepstral distance (RMS over c1–c12) beyond one voice's stretch-to-stretch
 /// variation.
-const ENVELOPE_APART: f64 = 0.6;
+const ENVELOPE_APART: f64 = 0.9;
+/// Pitch apart (ln, about 13%).
+const PITCH_APART_LN: f64 = 0.12;
 /// When the voices sit far apart in level (two microphones, two distances),
 /// a word much louder than its speaker and near a louder voice's level is
 /// that voice's: an interjection said over the end of a turn joins the
 /// stretch around it, but its level gives it away. A word of 0.25 s or more moves alone; shorter ones in runs
-/// of two or more.
-fn reassign_by_level(words: &[Word], pcm: &[f32], rate: f64, per_word: &mut [Option<u8>], levels: &[f64]) {
+/// of two or more. Returns the words louder voice's level says are another
+/// voice's, moved or not (said over the turn: a weak read).
+fn reassign_by_level(words: &[Word], pcm: &[f32], rate: f64, per_word: &mut [Option<u8>], levels: &[f64]) -> Vec<bool> {
+    let mut contested = vec![false; words.len()];
     if levels.len() < 2 {
-        return;
+        return contested;
     }
     let spread = levels.iter().copied().fold(f64::MIN, f64::max) - levels.iter().copied().fold(f64::MAX, f64::min);
     if spread < 8. {
-        return;
+        return contested;
     }
     let toward: Vec<Option<u8>> = words
         .iter()
@@ -221,8 +377,12 @@ fn reassign_by_level(words: &[Word], pcm: &[f32], rate: f64, per_word: &mut [Opt
                 *x = Some(t);
             }
         }
+        for x in &mut contested[i..j] {
+            *x = true;
+        }
         i = j;
     }
+    contested
 }
 /// A word's speech level as the stretches' is read: the mean energy of its
 /// 25 ms frames within 15 dB of its loudest (dBFS).
@@ -248,13 +408,17 @@ fn distance(s: &Stretch, t: f64) -> f64 {
         0.
     }
 }
-/// Mean cepstra, their spread, pitch, level.
+/// What groups the stretches: the envelope's broad shape (c1–c6), pitch
+/// twice over, and the channel (past the top of a radio band). The finer
+/// cepstra, their spread and the level move with the words and the
+/// distance more than with the voice (w250: they split one speaker by the
+/// room's music beds and pulled two apart voices together).
 fn weight(d: usize) -> f64 {
     match d {
-        d if d < CEPS => 1.0,
-        d if d < 2 * CEPS => 0.5,
-        d if d == 2 * CEPS => 1.5,
-        _ => 1.5,
+        d if d < 6 => 1.0,
+        d if d == 2 * CEPS => 2.0,
+        d if d == 2 * CEPS + 2 => 1.0,
+        _ => 0.,
     }
 }
 
@@ -342,7 +506,7 @@ fn voice_print(
     let window: Vec<f32> = (0..FRAME)
         .map(|i| 0.5 - 0.5 * (2. * std::f32::consts::PI * i as f32 / (FRAME - 1) as f32).cos())
         .collect();
-    let mut frames: Vec<(f64, Vec<f64>, Option<f64>)> = vec![];
+    let mut frames: Vec<(f64, Vec<f64>, Option<f64>, [f64; 2])> = vec![];
     let mut input = forward.make_input_vec();
     let mut spectrum = forward.make_output_vec();
     let mut back = inverse.make_output_vec();
@@ -389,14 +553,24 @@ fn voice_print(
         } else {
             None
         };
-        frames.push((energy, ceps, pitch));
+        // The channel: how much of the sound reaches past a phone or radio
+        // band's top (3.6–7 kHz over 0.3–3.4 kHz) and under its bottom
+        // (60–250 Hz), ln-energy (w250: a downlink and a conference hall
+        // differ in the band the sound comes through, whoever speaks).
+        let band = |a: f64, b: f64| -> f64 {
+            let (x, y) = (((a / rate) * FFT as f64) as usize, (((b / rate) * FFT as f64) as usize).min(FFT / 2));
+            f64::from(power[x..y.max(x + 1)].iter().sum::<f32>()).max(1e-12)
+        };
+        let mid = band(300., 3400.);
+        let channel = [(band(3600., 7000f64.min(rate / 2. - 100.)) / mid).ln(), (band(60., 250.) / mid).ln()];
+        frames.push((energy, ceps, pitch, channel));
     }
     // The voice: frames within 15 dB of the stretch's loudest.
     let top = frames.iter().map(|f| f.0).fold(0f64, f64::max);
     if top <= 1e-10 {
         return None;
     }
-    let voiced: Vec<&(f64, Vec<f64>, Option<f64>)> =
+    let voiced: Vec<&(f64, Vec<f64>, Option<f64>, [f64; 2])> =
         frames.iter().filter(|f| f.0 >= top * 10f64.powf(-1.5)).collect();
     if voiced.len() < 3 {
         return None;
@@ -417,6 +591,9 @@ fn voice_print(
     print.extend(spread);
     print.push(pitch);
     print.push(level_db);
+    for c in 0..2 {
+        print.push(voiced.iter().map(|f| f.3[c]).sum::<f64>() / n);
+    }
     Some((print, level_db))
 }
 
@@ -579,5 +756,27 @@ mod tests {
         let s = speakers(&words, &pcm, RATE);
         assert_eq!(s.count(), 1, "{s:?}");
         assert!(s.per_word.iter().all(|x| *x == Some(0)));
+    }
+    /// w233: one person turning off the microphone for an aside (the same
+    /// pitch, 10 dB quieter, a duller envelope) is still one speaker.
+    #[test]
+    fn an_off_mic_aside_is_the_same_speaker() {
+        let mut pcm = vec![0f32; (30. * RATE) as usize];
+        let mut words = vec![];
+        let mut t = 0.3;
+        for i in 0..36 {
+            let (a, b) = (t, t + 0.45);
+            let aside = (12..20).contains(&i);
+            if aside {
+                voice(&mut pcm, a, b, 118., 1.6, 0.025);
+            } else {
+                voice(&mut pcm, a, b, 120., 1.2, 0.08);
+            }
+            words.push(w("word", a, b));
+            t = b + if i % 4 == 3 { 0.7 } else { 0.1 };
+        }
+        let s = speakers(&words, &pcm, RATE);
+        assert_eq!(s.count(), 1, "{s:?}");
+        assert!(s.overlapped.iter().all(|x| !x), "{s:?}");
     }
 }

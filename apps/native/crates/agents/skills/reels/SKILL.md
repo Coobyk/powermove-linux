@@ -5,42 +5,38 @@ description: Turn talking footage into vertical reels or shorts: a hook in the f
 
 # Reels and shorts
 
-A reel is one moment a stranger stops for, follows with no setup and watches to the end. It is a new edit, never the long one squeezed.
+A good reel is one moment a stranger stops for, follows with no setup and watches to the end. It is a new edit, never the long one squeezed.
 
-## Length and shape
-- 20–60 s unless the person names a length; never pad a strong 25 s moment to reach a number.
-- 9:16 in its own composition per reel, so the source edit stays as it was: `pm.compositions.variant({ name, width: 1080, height: 1920 })` reframes a copy, and `pm.compositions.with(id, fn)` edits it.
-- Asked for several: pick moments that don't overlap, best first.
-- Once the moments are chosen, `pm.reels.make(asset, [{ start, end, name, cuts }], { captions: { replace } })` makes every reel in one call: its own 9:16 composition, filled, tightened with the word cuts you name, captioned and levelled. It returns what it cut (`cut.ranges`, `cut.review`); check each reel as below, and `pm.compositions.remove(id)` drops one that doesn't work.
+## Choose the moment
+- Read the whole transcript first. `pm.media.query(asset, pattern)` finds a line by its words.
+- 20–60 s unless the person names a length. Never pad a strong 25 s moment.
+- **Hook:** in the first 2–3 s the viewer knows why to stay: a claim, a number, a question, a result. No greeting, no "so".
+- **One idea**, and it stands alone: no "as I said", no unnamed "this one".
+- **Payoff:** end on the answer or the punchline, not on the lead into the next topic.
+- Several reels: no overlap, best first.
 
-## Choosing the moment
-- Read the whole transcript first.
-- **Hook:** within 2–3 s the viewer knows why to stay: a bold claim, a number, a question, a result. No greeting, no "so", no "in this video".
-- **One idea**, start to finish. A second topic is a second reel.
-- **Standalone:** no "as I said", no unnamed "this one".
-- **Payoff:** end on the answer, the punchline or the result, never on the line that leads into the next topic.
-- Snap each range to whole sentences: `pm.media.snapToSentences([start, end], words)` starts on a sentence and ends on a complete thought. `pm.media.query(clip, pattern)` finds a line by its words.
+## Make them
+One call makes every reel:
+```ts
+const reels = await pm.reels.make(asset, [
+  { start: 31.2, end: 74.8, name: "Why renders were slow",
+    cuts: [{ from: 210, to: 210, kind: "filler", reason: "uh" }] },
+], { captions: { replace: { "power move": "Powermove" } } });
+```
+- Each reel gets its own 9:16 composition. It snaps to whole sentences, cuts the fillers you name and the restarts it finds, paces the pauses like the dialogue pass, hides jump cuts, adds captions and sets the loudness.
+- Name word cuts in `cuts`, as in the dialogue pass. `start: { word }` or `end: { word }` pins an edge to a word.
+- Act on what comes back: `warnings` (an opening that points back, a start mid-sentence), `extended`, and the `cut` it made with its held cuts. `{ full: true }` returns every range and join.
+- One caption look for the set: pass `captions: { style, size }` once. A saved house style wins over the default pop.
+- Remove a reel that doesn't work with `pm.compositions.remove(id)`.
+- By hand: `pm.compositions.variant({ name, width: 1080, height: 1920 })`, then edit it inside `pm.compositions.with(id, fn)`. After cutting by hand, `pm.punchIn.realternate()` lays the punch-ins again.
 
-## Cutting
-- Tighter than the long edit: every filler, restart, aside and breath goes; pauses inside the reel come down to about 0.05–0.10 s; keep a beat only before a reveal.
-- `pm.timeline.tighten(clip, { cuts, deadAir: 0.4, leave: { withinSentence: 0.05, betweenSentences: 0.10 }, punchIn: { scale: 110, focus } })` on each reel's clip, with the fillers and retakes from `pm.media.understand(asset, { dialogue: true })` as word cuts.
-- Every kept word plays whole: tight never means a clipped word.
-
-## Picture
-- The variant fills 9:16 (`pm.layers.reframe` on a clip placed later); then place the face: eyes about a third down.
-- Punch-ins across jump cuts (the punch-in skill): alternate about 100% and 110–115%, tighter on the hook and the punchline.
-- Something should change every 2–4 s: a cut, a punch-in, a caption, a graphic.
-
-## Captions
-- The add-captions skill, with these changes: 1–4 words at a time (`pm.captions.generate([], { fromEdit: true, style: "pop", maxWords: 3 })`, after the cuts), big and bold, a little below the middle, clear of the bottom fifth and the right edge (the apps' buttons sit there).
-- Captions keep clear of a picture-in-picture inset in the footage (a caller's face) on their own: the result's `insets` and `moved` say where; no cue runs across a cut.
-- Fix misheard names and words in the same call: `replace: { "heard": "said" }`.
-
-## Sound
-- Two voices (an interview): `pm.audio.evenSpeakers(clips)`, then `pm.audio.mixLoudness({ target: -14, maxTruePeakDb: -1 })`.
+## Picture and sound
+- Eyes about a third down. Something changes every 2–4 s: a cut, a punch-in, a caption.
+- Captions: 1–4 words a cue, big, a little below the middle, clear of the bottom fifth and the right edge.
+- Loudness about −14 LUFS, true peak −1 dBTP or lower.
 
 ## Check
-- Watch the first 3 s as a stranger: if they don't say why to stay, change the opening.
-- `pm.review()`: no cut in a word, no flash frames, no join with problems in `joins`; captions inside the safe zone on a frame.
-- `pm.look.frames` at the hook, each punch-in and the last frame.
-- Reply: one sentence per reel on what it is about, its length, and where it comes from in the source.
+- Watch the first 3 s as a stranger. If they don't say why to stay, change the opening.
+- `pm.review({ listen: true })` on each reel: no cut in a word, no flagged join, and no `caption-fit`, `sentence-start` or `back-reference` finding.
+- `pm.look.frames(times, { overlay: "captions" })` at the hook, a punch-in and the last frame: captions inside the safe zone and off the face.
+- Reply with one sentence per reel: what it is about, its length, and where it comes from in the source.

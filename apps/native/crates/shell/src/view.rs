@@ -27,6 +27,19 @@ fn autoreleasepool<T>(f: impl FnOnce(()) -> T) -> T {
 #[cfg(target_os = "macos")]
 use objc2::rc::autoreleasepool;
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn test_headless_renderer() -> Option<Box<dyn gpui::PlatformHeadlessRenderer>> {
+    Some(Box::new(
+        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+    ))
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_headless_renderer() -> Option<Box<dyn gpui::PlatformHeadlessRenderer>> {
+    gpui_wgpu::WgpuHeadlessRenderer::new()
+        .ok()
+        .map(|r| Box::new(r) as Box<dyn gpui::PlatformHeadlessRenderer>)
+}
+
 #[path = "still_drag.rs"]
 mod still_drag;
 
@@ -280,6 +293,18 @@ pub fn session_path() -> Option<PathBuf> {
 }
 impl Editor {
     pub fn new(tokens: Tokens, host: Option<Rc<RefCell<Host>>>, cx: &mut Context<Self>) -> Self {
+        #[cfg(not(target_os = "macos"))]
+        if let Some(host) = &host {
+            let changes = host.borrow().viewer_overlay().changes();
+            cx.spawn(async move |this, cx| {
+                while changes.recv().await.is_ok() {
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         let session_path = if host.is_none() { None } else { session_path() };
         let workspaces = Rc::new(workspace::Store::local());
         let record = workspaces.active(None);
@@ -449,16 +474,20 @@ impl Editor {
         self.show_record(self.workspaces.active(self.preferred.as_deref()));
     }
     pub fn follow_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::env::var_os("PM_NATIVE_APPEARANCE").is_none() {
-            let tokens = crate::theme::tokens(
-                match window.appearance() {
-                    WindowAppearance::Dark | WindowAppearance::VibrantDark => {
-                        pm_design::Scheme::Dark
-                    }
-                    _ => pm_design::Scheme::Light,
-                },
-                crate::native::settings(),
-            );
+        #[cfg(target_os = "macos")]
+        let forced = std::env::var_os("PM_NATIVE_APPEARANCE").is_some();
+        // Linux has no app-wide appearance to set: the profile's Appearance
+        // (or `PM_NATIVE_APPEARANCE`) stands in for the window's.
+        #[cfg(not(target_os = "macos"))]
+        let forced = false;
+        if !forced {
+            let system = match window.appearance() {
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => pm_design::Scheme::Dark,
+                _ => pm_design::Scheme::Light,
+            };
+            #[cfg(not(target_os = "macos"))]
+            let system = crate::linux::scheme_override().unwrap_or(system);
+            let tokens = crate::theme::tokens(system, crate::native::settings());
             // A window's appearance is reported more often than it changes:
             // the same look rebuilds nothing (PM-400).
             if tokens == self.tokens {
@@ -1272,6 +1301,8 @@ impl Editor {
                 // The frame that shows it closed: its feel line (`PM_FEEL_TRACE`).
                 #[cfg(target_os = "macos")]
                 gpui_macos::feel::note_now("panel.close");
+                #[cfg(target_os = "linux")]
+                gpui_linux::feel::note_now("panel.close");
                 self.layout.close_panel(rest).map(|_| {
                     self.parked.remove(rest);
                     if !layout::PANELS.contains(&rest) {
@@ -3292,10 +3323,26 @@ impl Render for Editor {
             .size_full()
             .child(scene)
             .children(self.drag_overlay(w, cx))
+            .children(self.linux_menu(w))
     }
 }
 
 impl Editor {
+    /// The open menu (context menu, main menu, picker, palette), drawn in
+    /// the window: Linux has no AppKit menu to hand it to.
+    #[cfg(target_os = "linux")]
+    fn linux_menu(&self, w: &Window) -> Option<AnyElement> {
+        crate::linux::menu_overlay::render(self.host.as_ref()?, w)
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn linux_menu(&self, _: &Window) -> Option<AnyElement> {
+        None
+    }
+    /// The editor's own focus: where keys go when no control has them.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn shell_focus(&self) -> FocusHandle {
+        self.focus.clone()
+    }
     fn render_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // Development builds: a frame as slow as asked, to check that input
         // keeps its order behind it (PM-465).
@@ -3704,6 +3751,26 @@ impl Editor {
                 .text_size(px(t.typography.body))
                 .text_color(rgb(c.text))
                 .track_focus(&self.focus)
+                .when(cfg!(not(target_os = "macos")), |d| {
+                    d.capture_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                        if this
+                            .host
+                            .as_ref()
+                            .is_some_and(|h| h.borrow().forward_native_key(true, &e.keystroke))
+                        {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_key_up(cx.listener(|this, e: &KeyUpEvent, _, cx| {
+                        if this
+                            .host
+                            .as_ref()
+                            .is_some_and(|h| h.borrow().forward_native_key(false, &e.keystroke))
+                        {
+                            cx.stop_propagation();
+                        }
+                    }))
+                })
                 .when(dragging, |d| d.cursor(CursorStyle::ClosedHand))
                 .when_some(resizing, |d, cursor| d.cursor(cursor))
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -3713,10 +3780,27 @@ impl Editor {
                 }))
                 .child(
                     canvas(
-                        move |_, _, _| (),
-                        move |b, _, window, _| {
+                        {
+                            #[cfg(not(target_os = "macos"))]
+                            let host = self.host.clone();
+                            move |_, window, _| {
+                                #[cfg(not(target_os = "macos"))]
+                                return host
+                                    .as_ref()
+                                    .map(|h| Host::native_page_hitboxes(h, window))
+                                    .unwrap_or_default();
+                                #[cfg(target_os = "macos")]
+                                {
+                                    let _ = window;
+                                    Vec::<()>::new()
+                                }
+                            }
+                        },
+                        move |b, page_hitboxes, window, _| {
                             let (width, height) =
                                 (f32::from(b.size.width), f32::from(b.size.height));
+                            #[cfg(target_os = "macos")]
+                            let _ = page_hitboxes;
                             let mut holes: Vec<Rect> =
                                 canvas_viewer.filter(|_| native).into_iter().collect();
                             let panels = paint_geometry.get().expect("panel layout before paint");
@@ -3746,10 +3830,130 @@ impl Editor {
                             // The ground also fills what those layers round off.
                             let fill = tint(ground, ground_alpha);
                             if let Some(r) = canvas_viewer.filter(|_| native) {
+                                #[cfg(not(target_os = "macos"))]
+                                if let Some(host) = &host {
+                                    let (surround, image, dest, retired, overlay, texture) = {
+                                        let h = host.borrow();
+                                        let texture = h.viewer_texture(window);
+                                        (
+                                            h.tokens.viewer_surround(),
+                                            h.viewer_raster(),
+                                            h.viewer_image_bounds(r),
+                                            h.take_retired_viewer_rasters(),
+                                            h.viewer_overlay(),
+                                            texture,
+                                        )
+                                    };
+                                    for old in retired {
+                                        let _ = window.drop_image(old);
+                                    }
+                                    let slot_bounds = Bounds::new(
+                                        point(px(r.x), px(r.y)),
+                                        gpui::size(px(r.w), px(r.h)),
+                                    );
+                                    window.paint_quad(
+                                        PaintQuad::new(slot_bounds).background(rgb(surround)),
+                                    );
+                                    overlay.set_view(
+                                        window.scale_factor(),
+                                        [f64::from(r.w), f64::from(r.h)],
+                                    );
+                                    let now = std::time::Instant::now();
+                                    let glow = overlay.glow();
+                                    if let Some(glow) = &glow
+                                        && crate::viewer_overlay::paint_glow(
+                                            window,
+                                            slot_bounds,
+                                            glow,
+                                            now,
+                                        )
+                                    {
+                                        window.request_animation_frame();
+                                    }
+                                    // Under a glow the picture keeps the
+                                    // surround behind it: a transparent
+                                    // composition never shows the glow.
+                                    if glow.is_some() && dest.w > 0. && dest.h > 0. {
+                                        window.with_content_mask(
+                                            Some(ContentMask {
+                                                bounds: slot_bounds,
+                                                ..Default::default()
+                                            }),
+                                            |window| {
+                                                window.paint_quad(
+                                                    PaintQuad::new(Bounds::new(
+                                                        point(px(dest.x), px(dest.y)),
+                                                        gpui::size(px(dest.w), px(dest.h)),
+                                                    ))
+                                                    .background(rgb(surround)),
+                                                )
+                                            },
+                                        );
+                                    }
+                                    if let Some(texture) = texture
+                                        && dest.w > 0.
+                                        && dest.h > 0.
+                                    {
+                                        let dest_bounds = Bounds::new(
+                                            point(px(dest.x), px(dest.y)),
+                                            gpui::size(px(dest.w), px(dest.h)),
+                                        );
+                                        window.with_content_mask(
+                                            Some(ContentMask {
+                                                bounds: slot_bounds,
+                                                ..Default::default()
+                                            }),
+                                            |window| window.paint_texture(dest_bounds, texture),
+                                        );
+                                    } else if let Some(image) = image
+                                        && dest.w > 0.
+                                        && dest.h > 0.
+                                    {
+                                        let dest_bounds = Bounds::new(
+                                            point(px(dest.x), px(dest.y)),
+                                            gpui::size(px(dest.w), px(dest.h)),
+                                        );
+                                        window.with_content_mask(
+                                            Some(ContentMask {
+                                                bounds: slot_bounds,
+                                                ..Default::default()
+                                            }),
+                                            |window| {
+                                                let _ = window.paint_image(
+                                                    dest_bounds,
+                                                    dest_bounds,
+                                                    Corners::default(),
+                                                    0.,
+                                                    image,
+                                                    0,
+                                                    false,
+                                                );
+                                            },
+                                        );
+                                    }
+                                    if let Some(scene) = overlay.scene() {
+                                        crate::viewer_overlay::paint_scene(
+                                            window,
+                                            &scene,
+                                            slot_bounds.origin,
+                                            slot_bounds,
+                                        );
+                                    }
+                                }
                                 fill_rounded_off(window, r, viewer_radius, viewer_corners, fill);
                             }
                             for (_, body) in &panels.bodies {
                                 fill_rounded_off(window, *body, body_radius, [true, true], fill);
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            if let Some(host) = &host {
+                                Host::paint_native_pages(
+                                    host,
+                                    window,
+                                    panels,
+                                    (width, height),
+                                    page_hitboxes,
+                                );
                             }
                             // Native/compat panel clips punch holes through `ground`
                             // so the views below show through. Paint the matching
@@ -5182,6 +5386,29 @@ impl Editor {
                 }
                 panel = panel.child(empty);
             }
+            // The viewer paints into a canvas, so it gets its own node for
+            // assistive technology (macOS: the viewer NSView's label).
+            #[cfg(target_os = "linux")]
+            if is_viewer
+                && let Some(label) = self
+                    .host
+                    .as_ref()
+                    .map(|h| h.borrow().viewer_label())
+                    .filter(|label| !label.is_empty())
+            {
+                panel = panel.child(
+                    div()
+                        .id("viewer-surface")
+                        .role(Role::Image)
+                        .accessibility_id("shell.viewer")
+                        .aria_label(label)
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .top(px(header_height)),
+                );
+            }
             if let Some(header) = stuck_header {
                 panel = panel.child(header);
             }
@@ -5990,11 +6217,7 @@ mod keyboard_tests {
                         gpui_parley::SystemFonts::Load,
                     )),
                     Arc::new(()),
-                    || {
-                        Some(Box::new(
-                            gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                        ))
-                    },
+                    test_headless_renderer,
                 );
                 let w = cx
                     .open_window(size(px(1440.), px(900.)), |_, cx| {
@@ -6111,11 +6334,7 @@ mod keyboard_tests {
                     gpui_parley::SystemFonts::Load,
                 )),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                test_headless_renderer,
             );
             let w = cx
                 .open_window(size(px(1440.), px(900.)), |_, cx| {
@@ -8860,11 +9079,7 @@ mod tests {
                         gpui_parley::SystemFonts::Load,
                     )),
                     std::sync::Arc::new(()),
-                    || {
-                        Some(Box::new(
-                            gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                        ))
-                    },
+                    test_headless_renderer,
                 );
                 let w = cx
                     .open_window(gpui::size(px(1440.), px(900.)), |_, cx| {
@@ -9725,11 +9940,7 @@ mod tests {
                     gpui_parley::SystemFonts::Load,
                 )),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                test_headless_renderer,
             );
             let window = cx
                 .open_window(gpui::size(px(1000.), px(660.)), |_, cx| {
@@ -9886,11 +10097,7 @@ mod dock_tab_capture_tests {
                     gpui_parley::SystemFonts::Load,
                 )),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                test_headless_renderer,
             );
             let tokens = Tokens::new(
                 scheme,
@@ -10035,11 +10242,7 @@ mod dock_tab_capture_tests {
                     gpui_parley::SystemFonts::Load,
                 )),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                test_headless_renderer,
             );
             let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
             let window = cx
@@ -10120,11 +10323,7 @@ mod library_capture_tests {
                             gpui_parley::SystemFonts::Load,
                         )),
                         Arc::new(()),
-                        || {
-                            Some(Box::new(
-                                gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                            ))
-                        },
+                        test_headless_renderer,
                     );
                     let tokens = Tokens::new(
                         scheme,

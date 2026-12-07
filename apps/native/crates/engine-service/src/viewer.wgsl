@@ -40,9 +40,9 @@ fn unpq(e: f32) -> f32 {
     let p = pow(max(e, 0.0), 32.0 / 2523.0);
     return 10000.0 * pow(max(p - 3424.0 / 4096.0, 0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p), 16384.0 / 2610.0);
 }
-fn eetf(n: f32, source: f32, target: f32) -> f32 {
+fn eetf(n: f32, source: f32, target_peak: f32) -> f32 {
     let pw = pq(source);
-    let m = pq(target) / pw;
+    let m = pq(target_peak) / pw;
     let e = clamp(pq(n) / pw, 0.0, 1.0);
     let k = 1.5 * m - 0.5;
     if m >= 1.0 || e < k {
@@ -54,7 +54,10 @@ fn eetf(n: f32, source: f32, target: f32) -> f32 {
     return unpq(((2.0 * t3 - 3.0 * t2 + 1.0) * k + (t3 - 2.0 * t2 + t) * (1.0 - k) + (-2.0 * t3 + 3.0 * t2) * m) * pw);
 }
 fn hlg(l: f32) -> f32 {
-    return select(0.17883277 * log(12.0 * l - 0.28466892) + 0.55991073, sqrt(3.0 * max(l, 0.0)), l <= 1.0 / 12.0);
+    if l <= 1.0 / 12.0 {
+        return sqrt(3.0 * max(l, 0.0));
+    }
+    return 0.17883277 * log(12.0 * l - 0.28466892) + 0.55991073;
 }
 fn mastering(p: vec3<f32>, output: vec4<f32>) -> vec3<f32> {
     if output.x == 0.0 || output.x == 3.0 {
@@ -72,7 +75,11 @@ fn mastering(p: vec3<f32>, output: vec4<f32>) -> vec3<f32> {
     c = max(c / vec3<f32>(output.z), vec3<f32>(0.0));
     let y = dot(c, vec3<f32>(0.2627, 0.6780, 0.0593));
     let gamma = 1.2 + 0.42 * log2(output.z / 1000.0) / log2(10.0);
-    c *= select(0.0, pow(y, 1.0 / gamma - 1.0), y > 0.0);
+    if y > 0.0 {
+        c *= pow(y, 1.0 / gamma - 1.0);
+    } else {
+        c = vec3<f32>(0.0);
+    }
     return vec3<f32>(hlg(c.r), hlg(c.g), hlg(c.b));
 }
 fn deliver(c0: vec4<f32>, output: vec4<f32>) -> vec4<f32> {
@@ -117,13 +124,18 @@ fn scaled(p: vec2<f32>, extent: vec2<f32>, output: vec4<f32>) -> vec4<f32> {
 @fragment
 fn fs(@builtin(position) p4: vec4<f32>) -> @location(0) vec4<f32> {
     let p = p4.xy;
-    var c = deliver(textureLoad(src, vec2<i32>(p), 0), u.output);
+    var c: vec4<f32>;
     if u.whole != 0u {
         c = scaled(u.canvas.xy + p, u.canvas.zw, u.output);
     } else if u.reduced != 0u {
         c = scaled(p, u.drawable, u.output);
+    } else {
+        c = texel(vec2<i32>(p), u.output);
     }
-    var v = select(vec3<f32>(0.0), c.rgb / vec3<f32>(c.a), c.a > 0.0);
+    var v = vec3<f32>(0.0);
+    if c.a > 0.0 {
+        v = c.rgb / vec3<f32>(c.a);
+    }
     if u.channels >= 1u && u.channels <= 3u {
         v = vec3<f32>(v[u.channels - 1u]);
         c.a = 1.0;
@@ -142,7 +154,10 @@ fn fs(@builtin(position) p4: vec4<f32>) -> @location(0) vec4<f32> {
             q = p / u.drawable * size;
         }
         let r = textureLoad(src, vec2<i32>(clamp(q, vec2<f32>(0.0), size - vec2<f32>(1.0))), 0);
-        let e = select(vec3<f32>(0.0), r.rgb / vec3<f32>(r.a), r.a > 0.0);
+        var e = vec3<f32>(0.0);
+        if r.a > 0.0 {
+            e = r.rgb / vec3<f32>(r.a);
+        }
         var l = vec3<f32>(dec(e.r), dec(e.g), dec(e.b));
         if u.range.y > 0.5 {
             l = vec3<f32>(
@@ -175,7 +190,11 @@ fn fs(@builtin(position) p4: vec4<f32>) -> @location(0) vec4<f32> {
             let o = u.lines[i].color;
             let alpha = o.a + c.a * (1.0 - o.a);
             let mixed = o.rgb * o.a + v * c.a * (1.0 - o.a);
-            return vec4<f32>(mastering(select(vec3<f32>(0.0), mixed / vec3<f32>(alpha), alpha > 0.0), u.output) * alpha, alpha);
+            var unpremul = vec3<f32>(0.0);
+            if alpha > 0.0 {
+                unpremul = mixed / vec3<f32>(alpha);
+            }
+            return vec4<f32>(mastering(unpremul, u.output) * alpha, alpha);
         }
     }
     return vec4<f32>(mastering(v, u.output) * c.a, c.a);

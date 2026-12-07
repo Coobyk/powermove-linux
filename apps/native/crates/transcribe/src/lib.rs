@@ -5,10 +5,17 @@
 pub mod align;
 pub mod cloud;
 pub mod found;
+pub mod ear;
+pub mod flac;
 pub mod listen;
+pub mod locate;
+pub mod music;
 pub mod perception;
 pub mod pipeline;
 pub mod runtime;
 pub mod store;
 pub mod speakers;
+pub mod spoken;
 pub mod vad;
+pub mod verify;
+pub mod voice;

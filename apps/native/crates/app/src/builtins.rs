@@ -3786,7 +3786,7 @@ impl Controller {
                             }
                             #[cfg(not(target_os = "macos"))]
                             {
-                                native.id == editor.id
+                                native.id() == editor.id()
                             }
                         })
                         .map(|_| current)
@@ -4756,6 +4756,9 @@ fn is_locked_status(message: &str) -> bool {
 }
 
 impl crate::timeline_surface::Delegate for ControllerDelegate {
+    fn review_action(&self, action: serde_json::Value, cx: &mut App) {
+        let _ = self.0.update(cx, |v, cx| v.review_action(&action, cx));
+    }
     fn timing_preview(&self, snapshot: Option<pm_kernel::Snapshot>, cx: &mut App) {
         let _ = self.0.update(cx, |v, _| {
             if let Some(viewer) = &v.viewer {
@@ -4966,7 +4969,26 @@ impl crate::timeline_surface::Delegate for ControllerDelegate {
         cx: &mut App,
         choose: Box<dyn FnOnce(Option<usize>, &mut App)>,
     ) {
-        crate::v4_native::menu(window, &items, cx, choose);
+        #[cfg(target_os = "macos")]
+        {
+            crate::v4_native::menu(window, &items, cx, choose);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let Some(controller) = self.0.upgrade() else {
+                return;
+            };
+            let at = window.mouse_position();
+            controller.update(cx, |v, cx| {
+                v.extension_rows_menu(
+                    vec![],
+                    &items,
+                    (f32::from(at.x), f32::from(at.y)),
+                    choose,
+                    cx,
+                )
+            });
+        }
     }
     fn painters_revision(&self, cx: &App) -> u64 {
         self.0
@@ -5035,7 +5057,7 @@ impl crate::timeline_surface::Delegate for ControllerDelegate {
         let Some(controller) = self.0.upgrade() else {
             return;
         };
-        if !controller.read(cx).extensions_listen() {
+        if cfg!(target_os = "macos") && !controller.read(cx).extensions_listen() {
             crate::v4_native::menu(window, &items, cx, choose);
             return;
         }

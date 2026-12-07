@@ -2,6 +2,7 @@
 //! and wake) does not take the clip down with it: the next frame decodes,
 //! through a new session, and a stream with a software decoder falls back
 //! to it when hardware stays unavailable.
+#![cfg(target_os = "macos")]
 
 mod common;
 

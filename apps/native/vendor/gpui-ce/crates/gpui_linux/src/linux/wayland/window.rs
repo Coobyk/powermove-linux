@@ -998,6 +998,7 @@ impl WaylandWindowStatePtr {
             self.frame_loop.set(FrameLoop::Parked);
             return;
         };
+        crate::feel::set_frame_start();
         request_frame_callback(RequestFrameOptions {
             force_render,
             require_presentation,
@@ -1586,6 +1587,7 @@ impl WaylandWindowStatePtr {
         if self.is_blocked() {
             return;
         }
+        crate::feel::note_platform_input(&input);
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
             let result = fun(input.clone());
@@ -2131,7 +2133,14 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
+        crate::feel::observed_frame();
+        let draw_started = if crate::feel::enabled() {
+            crate::feel::now()
+        } else {
+            0.
+        };
         if state.renderer.draw(scene) {
+            crate::feel::finish_frame("wayland", draw_started);
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {

@@ -3181,14 +3181,50 @@ mod tests {
     fn clip(dir: &Path, name: &str, args: &[&str]) -> PathBuf {
         let (ffmpeg, _) = ffmpeg().expect("FFmpeg");
         let out = dir.join(name);
-        let status = std::process::Command::new(&ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-y"])
-            .args(args)
-            .arg(&out)
-            .status()
-            .unwrap();
-        assert!(status.success(), "{name}");
-        out
+        let encoder = args
+            .windows(2)
+            .find(|pair| pair[0] == "-c:v")
+            .map(|pair| pair[1]);
+        let candidates: Vec<&str> = match encoder {
+            // VideoToolbox is macOS-only. prores_ks writes the same ProRes
+            // bitstreams these fixtures need on Linux.
+            #[cfg(not(target_os = "macos"))]
+            Some("prores_videotoolbox") => vec!["prores_ks"],
+            // The opaque fixture only needs a small valid movie; use the
+            // first encoder this FFmpeg/machine can actually open.
+            #[cfg(not(target_os = "macos"))]
+            Some("h264_videotoolbox") => vec!["libx264", "h264_nvenc", "mpeg4"],
+            _ => vec![],
+        };
+        let candidates: Vec<Option<&str>> = if candidates.is_empty() {
+            vec![None]
+        } else {
+            candidates.into_iter().map(Some).collect()
+        };
+        let mut last = None;
+        for replacement in candidates {
+            let owned: Vec<String> = args
+                .iter()
+                .map(|arg| {
+                    if Some(*arg) == encoder && replacement.is_some() {
+                        replacement.unwrap().to_string()
+                    } else {
+                        (*arg).to_string()
+                    }
+                })
+                .collect();
+            let status = std::process::Command::new(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(&owned)
+                .arg(&out)
+                .status()
+                .unwrap();
+            if status.success() {
+                return out;
+            }
+            last = Some(status);
+        }
+        panic!("{name}: fixture encoder failed ({last:?})");
     }
 
     /// Attach refuses a file that is not the same picture and sound.

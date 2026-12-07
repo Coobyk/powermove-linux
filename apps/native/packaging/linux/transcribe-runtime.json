@@ -1,0 +1,22 @@
+{
+  "note": "The transcribe.cpp runtime Linux bundles, from the project's own release (the same build as @transcribe-cpp/linux-*-cpu-vulkan on npm). Its version and header must match crates/transcribe/src/runtime.rs. cpu-vulkan picks the best CPU kernels at load time (sse4.2 to avx512/zen4, armv8.0 to armv9.2) and uses a Vulkan GPU when one initialises; cuda additionally needs the CUDA 12 runtime (libcudart.so.12, libcublas.so.12) and an NVIDIA driver, and otherwise falls back to Vulkan or the CPU.",
+  "version": "0.3.1",
+  "header_hash": "57b1af43650f195d",
+  "lanes": {
+    "x86_64-cpu-vulkan": {
+      "url": "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.3.1/transcribe-native-0.3.1-linux-x86_64-cpu-vulkan.tar.gz",
+      "sha256": "7656cd88b563d79af4e483400aebd149c50aad2c3b20ced1f5a06ce1e50f435a",
+      "size": 21633824
+    },
+    "aarch64-cpu-vulkan": {
+      "url": "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.3.1/transcribe-native-0.3.1-linux-aarch64-cpu-vulkan.tar.gz",
+      "sha256": "7039a916b990b7e9540ee25fb7fd6a05947b9691f74fc3aafd3fe5dc2a4899d7",
+      "size": 17788220
+    },
+    "x86_64-cuda": {
+      "url": "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.3.1/transcribe-native-0.3.1-linux-x86_64-cuda.tar.gz",
+      "sha256": "33dade2c55b1697a73ee18573f4f79c3942d17ffba28cb1a5d0352b58a4c871b",
+      "size": 201093631
+    }
+  }
+}

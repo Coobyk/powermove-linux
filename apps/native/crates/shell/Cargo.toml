@@ -16,6 +16,7 @@ pm-telemetry = { path = "../telemetry" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+raw-window-handle = "0.6"
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_macos = { package = "gpui_ce_macos", path = "../../vendor/gpui-ce/crates/gpui_macos", features = ["frame-capture"] }
 metal = "0.33"
@@ -25,10 +26,14 @@ objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 objc2-quartz-core = "0.3"
 block2 = "0.6"
-raw-window-handle = "0.6"
 core-graphics = "0.24"
 [target.'cfg(target_os = "linux")'.dependencies]
+pm-compat-host = { path = "../compat-host" }
 gpui_linux = { package = "gpui_ce_linux", path = "../../vendor/gpui-ce/crates/gpui_linux", features = ["frame-capture"] }
+# Sample from Screen: the desktop portal's colour picker.
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "screenshot"] }
+futures-lite = "2"
+gpui_wgpu = { package = "gpui_ce_wgpu", path = "../../vendor/gpui-ce/crates/gpui_wgpu" }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-core-graphics = "0.3"
@@ -40,6 +45,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gpui_linux = { package = "gpui_ce_linux", path = "../../vendor/gpui-ce/crates/gpui_linux", features = ["test-support"] }
 gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default-features = false, features = ["test-support"] }
+gpui_parley = { package = "gpui_ce_parley", path = "../../vendor/gpui-ce/crates/gpui_ce_parley" }
+gpui_wgpu = { package = "gpui_ce_wgpu", path = "../../vendor/gpui-ce/crates/gpui_wgpu" }
 
 [[test]]
 name = "child_windows"

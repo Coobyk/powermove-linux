@@ -204,7 +204,7 @@ fn real_hooks(busy: Box<dyn Fn() -> bool + Send + Sync>) -> Hooks {
         }),
         enabled: Box::new(|| {
             transcription::store()
-                .is_some_and(|s| s.transcribes_on_import() && s.active().is_some())
+                .is_some_and(|s| s.transcribes_on_import() && transcription::can_transcribe(true))
         }),
         on_battery: Box::new(on_battery),
     }
@@ -264,8 +264,80 @@ pub fn on_battery() -> bool {
             ok && std::ffi::CStr::from_ptr(buf.as_ptr()).to_bytes() == b"Battery Power"
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        power_supplies_on_battery(Path::new("/sys/class/power_supply"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     false
+}
+
+/// Linux: a system battery is discharging and no mains supply is online.
+/// A peripheral's battery (`scope` is `Device`) is not the computer's.
+#[cfg(target_os = "linux")]
+fn power_supplies_on_battery(root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    let read = |dir: &Path, name: &str| {
+        std::fs::read_to_string(dir.join(name))
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default()
+    };
+    let (mut discharging, mut mains) = (false, false);
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if read(&dir, "scope") == "Device" {
+            continue;
+        }
+        match read(&dir, "type").as_str() {
+            "Battery" => discharging |= read(&dir, "status") == "Discharging",
+            "Mains" | "USB" | "USB_C" | "USB_PD" | "Wireless" => {
+                mains |= read(&dir, "online") == "1"
+            }
+            _ => {}
+        }
+    }
+    discharging && !mains
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod power_tests {
+    use super::power_supplies_on_battery;
+
+    fn supply(root: &std::path::Path, name: &str, facts: &[(&str, &str)]) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in facts {
+            std::fs::write(dir.join(file), format!("{text}\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_discharging_battery_without_mains_is_battery_power() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!power_supplies_on_battery(root.path()));
+        supply(root.path(), "BAT0", &[("type", "Battery"), ("status", "Discharging")]);
+        supply(root.path(), "AC", &[("type", "Mains"), ("online", "0")]);
+        assert!(power_supplies_on_battery(root.path()));
+        // Plugged in, or charging: not on battery.
+        supply(root.path(), "AC", &[("type", "Mains"), ("online", "1")]);
+        assert!(!power_supplies_on_battery(root.path()));
+        supply(root.path(), "AC", &[("type", "Mains"), ("online", "0")]);
+        supply(root.path(), "BAT0", &[("type", "Battery"), ("status", "Charging")]);
+        assert!(!power_supplies_on_battery(root.path()));
+    }
+
+    #[test]
+    fn a_mouse_battery_is_not_the_computers() {
+        let root = tempfile::tempdir().unwrap();
+        supply(
+            root.path(),
+            "hidpp_battery_0",
+            &[("type", "Battery"), ("status", "Discharging"), ("scope", "Device")],
+        );
+        assert!(!power_supplies_on_battery(root.path()));
+    }
 }
 
 /// A file name part made only of safe characters.
@@ -486,20 +558,11 @@ impl Transcripts {
             std::fs::metadata(path)?;
             return Ok(format!("obj-{}", safe(name)));
         }
+        // The content bytes are part of the cache key. Metadata alone cannot
+        // memoize them: a fast same-length rewrite can keep the same mtime
+        // granularity and inode, and must still earn a new transcript.
         let stamp = stamp(path)?;
-        if let Some(content) = self.state().memo.get(&stamp) {
-            return Ok(content.clone());
-        }
-        let content = fingerprint(path, &stamp)?;
-        // Changed while it was read: not remembered.
-        if self::stamp(path).ok().as_ref() == Some(&stamp) {
-            let mut state = self.state();
-            if state.memo.len() > 50_000 {
-                state.memo.clear();
-            }
-            state.memo.insert(stamp, content.clone());
-        }
-        Ok(content)
+        fingerprint(path, &stamp)
     }
     fn file(&self, key: &str) -> PathBuf {
         self.root.join(format!("{key}.json"))

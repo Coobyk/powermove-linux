@@ -77,7 +77,7 @@ pub(crate) mod a11y;
 mod prompts;
 
 use a11y::A11y;
-pub use a11y::A11ySubtreeBuilder;
+pub use a11y::{A11ySubtreeBuilder, a11y_announce};
 pub use prompts::*;
 
 fn quantize_glyph_origin(origin: Point<ScaledPixels>) -> (Point<ScaledPixels>, Point<u8>) {
@@ -1306,6 +1306,20 @@ enum InputModality {
     Touch,
 }
 
+static LEFT_MOUSE_BUTTON_HELD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the left mouse button is down, as the last pointer event of any
+/// window reported it.
+pub fn left_mouse_button_held() -> bool {
+    LEFT_MOUSE_BUTTON_HELD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+thread_local! {
+    static SHOULD_CLOSE: RefCell<FxHashMap<WindowId, Rc<dyn Fn(&mut Window, &mut App) -> bool>>> =
+        RefCell::new(FxHashMap::default());
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1695,6 +1709,7 @@ impl Window {
             let (action_sender, action_receiver) =
                 async_channel::unbounded::<accesskit::ActionRequest>();
 
+            a11y::install_announce_refresh(cx);
             platform_window.a11y_init(crate::A11yCallbacks {
                 activation: {
                     let active_flag = a11y_active_flag.clone();
@@ -2511,6 +2526,7 @@ impl Window {
 
     /// Close this window.
     pub fn remove_window(&mut self) {
+        SHOULD_CLOSE.with(|handlers| handlers.borrow_mut().remove(&self.handle.window_id()));
         self.removed = true;
     }
 
@@ -2705,6 +2721,7 @@ impl Window {
                     keystroke: key_down_event.keystroke.clone(),
                     action: action.as_ref().map(|action| action.boxed_clone()),
                     context_stack: context_stack.clone(),
+                    is_held: key_down_event.is_held,
                 },
                 self,
                 cx,
@@ -2730,6 +2747,7 @@ impl Window {
                         keystroke: key_down_event.keystroke.clone(),
                         action: None,
                         context_stack: context_stack.clone(),
+                        is_held: key_down_event.is_held,
                     },
                     self,
                     cx,
@@ -3839,6 +3857,8 @@ impl Window {
         let should_send_a11y_update = a11y_active_start_of_frame && a11y_active_end_of_frame;
 
         if a11y_active_start_of_frame {
+            let speaks = self.is_window_active() || cx.windows().len() == 1;
+            self.a11y.push_announcement(speaks);
             // Harvest frame metadata for the debug dump while the live window
             // and frame are still in scope.
             let frame_info = crate::window::a11y::debug::FrameDebugInfo {
@@ -4669,6 +4689,15 @@ impl Window {
         let result = f(self);
         self.element_offset_stack.pop();
         result
+    }
+
+    /// Paints `paint` at `opacity` (a group: overlaps never double up).
+    pub fn with_opacity<R>(
+        &mut self,
+        opacity: Option<f32>,
+        paint: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.with_element_opacity(opacity, paint)
     }
 
     pub(crate) fn with_element_opacity<R>(
@@ -6528,16 +6557,27 @@ impl Window {
             // Track the mouse position with our own state, since accessing the platform
             // API for the mouse position can only occur on the main thread.
             PlatformInput::MouseMove(mouse_move) => {
+                // A move without the button corrects a release delivered elsewhere.
+                LEFT_MOUSE_BUTTON_HELD.store(
+                    mouse_move.pressed_button == Some(MouseButton::Left),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 self.mouse_position = mouse_move.position;
                 self.modifiers = mouse_move.modifiers;
                 PlatformInput::MouseMove(mouse_move)
             }
             PlatformInput::MouseDown(mouse_down) => {
+                if mouse_down.button == MouseButton::Left {
+                    LEFT_MOUSE_BUTTON_HELD.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
+                if mouse_up.button == MouseButton::Left {
+                    LEFT_MOUSE_BUTTON_HELD.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.mouse_position = mouse_up.position;
                 self.modifiers = mouse_up.modifiers;
                 PlatformInput::MouseUp(mouse_up)
@@ -7744,9 +7784,27 @@ impl Window {
         f: impl Fn(&mut Window, &mut App) -> bool + 'static,
     ) {
         let mut cx = self.to_async(cx);
+        let f: Rc<dyn Fn(&mut Window, &mut App) -> bool> = Rc::new(f);
+        SHOULD_CLOSE.with(|handlers| {
+            handlers
+                .borrow_mut()
+                .insert(self.handle.window_id(), f.clone())
+        });
         self.platform_window.on_should_close(Box::new(move || {
             cx.update(|window, cx| f(window, cx)).unwrap_or(true)
         }))
+    }
+
+    /// Closes the window as its close button does: the callback registered
+    /// with [`Self::on_window_should_close`] decides whether it goes.
+    pub fn perform_close(&mut self, cx: &mut App) {
+        let handler = SHOULD_CLOSE.with(|handlers| {
+            handlers.borrow().get(&self.handle.window_id()).cloned()
+        });
+        if handler.is_none_or(|f| f(self, cx)) {
+            SHOULD_CLOSE.with(|handlers| handlers.borrow_mut().remove(&self.handle.window_id()));
+            self.remove_window();
+        }
     }
 
     /// Register an action listener on this node for the next frame. The type of action

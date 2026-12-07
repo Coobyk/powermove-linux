@@ -233,6 +233,74 @@ mod linux_impl {
                         let Some(viewer) = v.viewer.clone() else {
                             return;
                         };
+                        if let Some(slot) = v.host.borrow().viewer_rect.get()
+                            && slot.w >= 2.
+                            && slot.h >= 2.
+                        {
+                            let bounds = v.host.borrow().viewer_image_bounds(slot);
+                            let w = bounds.w.round().clamp(2., 4096.) as u32;
+                            let h = bounds.h.round().clamp(2., 4096.) as u32;
+                            let desired = pm_engine_service::Output {
+                                width: w,
+                                height: h,
+                                display: 0,
+                                headroom: 1.,
+                                crop: None,
+                            };
+                            if v.viewer_output != Some(desired) {
+                                v.viewer_output = Some(desired);
+                                let _ = viewer.configure(desired);
+                            }
+                        }
+                        #[cfg(target_os = "linux")]
+                        if let Some(layer) = v.viewer_layer.clone() {
+                            let shared = {
+                                let host = v.host.borrow();
+                                match host.viewer_share_identity() {
+                                    Some(Some((device_uuid, driver_uuid))) => {
+                                        layer.offer_shared(Some(pm_engine_service::DeviceIdentity {
+                                            device_uuid,
+                                            driver_uuid,
+                                        }))
+                                    }
+                                    Some(None) => layer.offer_shared(None),
+                                    None => {}
+                                }
+                                if let Some(reason) = host.take_viewer_share_failure() {
+                                    layer.refuse_shared(reason);
+                                }
+                                layer.note_consumer_copy(host.take_viewer_share_copied());
+                                layer.take_shared_frame().map(|frame| {
+                                    v.viewer_layer_generation = frame.generation;
+                                    host.set_viewer_shared_frame(Box::new(super::SharedViewer(frame)));
+                                })
+                            };
+                            if shared.is_some() {
+                                if let Some(shell) = v.shell.as_ref().and_then(|s| s.upgrade()) {
+                                    shell.update(cx, |_, cx| cx.notify());
+                                }
+                                cx.notify();
+                            }
+                        }
+                        if let Some(layer) = v.viewer_layer.clone() {
+                            let generation = layer.generation();
+                            if generation != v.viewer_layer_generation
+                                && let Some(presented) = layer.take_frame()
+                            {
+                                v.viewer_layer_generation = presented.generation;
+                                let (width, height) = (presented.width, presented.height);
+                                // The slot's bytes move into the raster: no copy.
+                                v.host.borrow().set_viewer_raster(
+                                    width,
+                                    height,
+                                    presented.into_bytes(),
+                                );
+                                if let Some(shell) = v.shell.as_ref().and_then(|s| s.upgrade()) {
+                                    shell.update(cx, |_, cx| cx.notify());
+                                }
+                                cx.notify();
+                            }
+                        }
                         let (status, viewer_stamp) =
                             viewer.tick_and_status(Some((target, 1. / hz)));
                         if status.frame.as_ref().is_some_and(|f| {
@@ -368,3 +436,32 @@ mod linux_impl {
 }
 #[cfg(not(target_os = "macos"))]
 pub use linux_impl::*;
+
+/// An engine frame in exported video memory, handed to the shell's viewer.
+#[cfg(target_os = "linux")]
+struct SharedViewer(pm_engine_service::SharedFrame);
+
+#[cfg(target_os = "linux")]
+impl pm_shell::viewer_share::SharedViewerFrame for SharedViewer {
+    fn width(&self) -> u32 {
+        self.0.width
+    }
+    fn height(&self) -> u32 {
+        self.0.height
+    }
+    fn row_bytes(&self) -> u32 {
+        self.0.row_bytes
+    }
+    fn buffer_id(&self) -> u64 {
+        self.0.buffer_id()
+    }
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+    fn allocation_size(&self) -> u64 {
+        self.0.allocation_size()
+    }
+    fn export_fd(&self) -> Result<std::os::fd::OwnedFd, String> {
+        self.0.export_fd()
+    }
+}

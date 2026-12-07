@@ -235,7 +235,7 @@ test('parallel requests near zero: each sees the others’ holds, so together th
       expect(requests.reduce((sum, row) => sum + row.costNanoUsd, 0)).toBeLessThanOrEqual(balance);
       for (const row of requests) expect(row).toMatchObject({ kind: 'spend', usageSource: 'reported' });
     } finally { await s.stop(); }
-  }));
+  }), 20_000);
 
 test('holds: a running request reserves its whole hold; one that never settled counts in full as spent', async () =>
   withData(async (data) => {

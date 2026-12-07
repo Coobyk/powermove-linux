@@ -1,0 +1,15 @@
+[package]
+name = "pm-vision"
+description = "Faces and people's upper bodies in a frame off macOS: YuNet and NanoDet-Plus on tract, the stand-in for Apple's Vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+sha2 = "0.10"
+tract-onnx = { version = "0.23", default-features = false }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+tempfile = "3"

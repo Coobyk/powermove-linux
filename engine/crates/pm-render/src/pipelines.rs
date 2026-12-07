@@ -133,7 +133,7 @@ pub struct Pipelines {
     solid_add: [Arc<LazyRenderPipeline>; 3],
     background: [Arc<LazyRenderPipeline>; 3],
     flip: [Arc<LazyRenderPipeline>; 3],
-    source: [wgpu::ComputePipeline; 3],
+    source: [Arc<LazyComputePipeline>; 3],
     /// Level 2 sampling (`crate::sampling`).
     pub(crate) resample: crate::sampling::gpu::Resampler,
 }
@@ -524,28 +524,43 @@ impl Pipelines {
             ),
         ]
         .map(|(_, name, bits, layout)| {
-            let code = format!(
-                "{}\n{}\n{}\n{}\n{}",
-                pm_color::wgsl::COLOR,
-                pm_color::tonemap::wgsl(),
-                pm_color::cst::tone_wgsl(),
-                pm_color::camera_log::wgsl(),
-                include_str!("shaders/source.wgsl")
-                    .replace("OUT_FORMAT", name)
-                    .replace("OUT_BITS", bits)
-            );
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("pm-render source"),
-                source: wgpu::ShaderSource::Wgsl(code.into()),
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("pm-render source"),
-                layout: Some(&layout_with(&[layout])),
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+            // NVIDIA's compiler can spend minutes on these large colour
+            // conversion kernels. Build them on first use, as the compositing
+            // pipelines already do, so startup and simple compositions do not
+            // pay for media paths they never draw.
+            let device_owned: wgpu::Device = device.clone();
+            let layout_owned: wgpu::BindGroupLayout = layout.clone();
+            Arc::new(LazyComputePipeline::new(move || {
+                let code = format!(
+                    "{}\n{}\n{}\n{}\n{}",
+                    pm_color::wgsl::COLOR,
+                    pm_color::tonemap::wgsl(),
+                    pm_color::cst::tone_wgsl(),
+                    pm_color::camera_log::wgsl(),
+                    include_str!("shaders/source.wgsl")
+                        .replace("OUT_FORMAT", name)
+                        .replace("OUT_BITS", bits)
+                );
+                let module = device_owned.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("pm-render source"),
+                    source: wgpu::ShaderSource::Wgsl(code.into()),
+                });
+                let pipeline_layout = device_owned.create_pipeline_layout(
+                    &wgpu::PipelineLayoutDescriptor {
+                        label: Some("pm-render source"),
+                        bind_group_layouts: &[Some(&layout_owned)],
+                        immediate_size: 0,
+                    },
+                );
+                device_owned.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("pm-render source"),
+                    layout: Some(&pipeline_layout),
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            }))
         });
         // The depth and id surface.
         let id_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -737,7 +752,12 @@ impl Pipelines {
     }
 
     pub fn source(&self, format: wgpu::TextureFormat) -> &wgpu::ComputePipeline {
-        &self.source[format_index(format)]
+        self.source[format_index(format)].get()
+    }
+
+    #[cfg(test)]
+    fn initialized_source_pipelines(&self) -> usize {
+        self.source.iter().filter(|pipeline| pipeline.is_built()).count()
     }
 
     /// The source pass bind group layout for its output storage format.
@@ -823,6 +843,7 @@ mod tests {
         let pipelines = Pipelines::new(&gpu.device);
         let construction = start.elapsed();
         assert_eq!(pipelines.initialized_2d_pipelines(), 0);
+        assert_eq!(pipelines.initialized_source_pipelines(), 0);
 
         let start = Instant::now();
         let first = pipelines.solid(wgpu::TextureFormat::Rgba16Float);
@@ -883,6 +904,7 @@ mod tests {
                 + pipelines.ops.built_count()
                 + pipelines.ops.path_masks.built_count()
                 + pipelines.resample.built_count()
+                + pipelines.initialized_source_pipelines()
                 + text.built_count()
         };
         assert_eq!(built(), 0, "constructors compiled a deferred pipeline");

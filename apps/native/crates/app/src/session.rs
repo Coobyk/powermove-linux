@@ -262,6 +262,12 @@ pub struct Controller {
     /// first real frame (`playback::Placeholder`); taken when its viewer is
     /// bound.
     pub(crate) viewer_poster: Option<std::path::PathBuf>,
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) viewer_layer: Option<pm_engine_service::NativeLayer>,
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) viewer_layer_generation: u64,
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) viewer_output: Option<pm_engine_service::Output>,
     /// The picture the viewer shows, kept as the last frame once it holds
     /// still (`poster::still`).
     pub(crate) last_frame_watch: crate::poster::StillWatch,
@@ -329,6 +335,8 @@ pub struct Controller {
     pub captions: crate::captions_panel::State,
     /// A cut heard Before, while it plays (Review Cuts).
     pub cut_preview: crate::cut_review::Preview,
+    /// What the latest agent turn changed, shown on the timeline.
+    pub review: crate::see_changes::State,
     pub transcript: crate::transcript_panel::State,
     pub shader: crate::shader_panel::State,
     pub takes: crate::takes_panel::State,
@@ -1624,6 +1632,8 @@ impl Controller {
         // The profile's Appearance and Download Updates Automatically, from launch on.
         crate::appearance::follow(&kernel.state());
         crate::updates::follow(&kernel.state(), cx);
+        #[cfg(not(target_os = "macos"))]
+        pm_shell::refresh_appearance(cx);
         let events = kernel.subscribe();
         let (tx, rx) = async_channel::unbounded();
         let drag_feed = DragFeed::default();
@@ -1681,6 +1691,8 @@ impl Controller {
                                         force_panels = true;
                                         crate::appearance::follow(&v.kernel.state());
                                         crate::updates::follow(&v.kernel.state(), cx);
+                                        #[cfg(not(target_os = "macos"))]
+                                        pm_shell::refresh_appearance(cx);
                                     }
                                 }
                                 _ => {}
@@ -1748,6 +1760,12 @@ impl Controller {
             ghost_picture: None,
             ghost_retired: Vec::new(),
             viewer_poster: None,
+            #[cfg(not(target_os = "macos"))]
+            viewer_layer: None,
+            #[cfg(not(target_os = "macos"))]
+            viewer_layer_generation: 0,
+            #[cfg(not(target_os = "macos"))]
+            viewer_output: None,
             last_frame_watch: Default::default(),
             opening_workspace: None,
             front_restore: false,
@@ -1782,6 +1800,7 @@ impl Controller {
             cloud: Default::default(),
             captions: Default::default(),
             cut_preview: Default::default(),
+            review: Default::default(),
             transcript: Default::default(),
             shader: Default::default(),
             takes: Default::default(),
@@ -2506,6 +2525,9 @@ impl Controller {
         }
         if timeline_changed && let Some(timeline) = &self.builtins.timeline {
             timeline.update(cx, |t, cx| t.published(cx));
+        }
+        if timeline_changed {
+            self.refresh_review(cx);
         }
         if (gizmos_changed || viewer_changed)
             && let Some(gizmos) = &self.builtins.gizmos
@@ -3955,6 +3977,8 @@ impl Controller {
             {
                 #[cfg(target_os = "macos")]
                 gpui_macos::child_window::raise_if_active(&self.host.borrow().window);
+                #[cfg(not(target_os = "macos"))]
+                crate::entry::raise_if_active(key, cx);
             }
             return;
         }
@@ -3966,6 +3990,11 @@ impl Controller {
             {
                 #[cfg(target_os = "macos")]
                 gpui_macos::child_window::raise_if_active(&editor.read(cx).host.borrow().window);
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = editor;
+                    crate::entry::raise_if_active(key, cx);
+                }
             }
         }
     }
@@ -4417,10 +4446,44 @@ impl Controller {
             .get("bg")
             .and_then(crate::node_string)
             .and_then(panels::parse_background);
+        #[cfg(not(target_os = "macos"))]
+        let linux_layer = {
+            let layer = pm_engine_service::NativeLayer::default();
+            if let Some(wake) = self.playback_wake.clone() {
+                layer.set_on_frame(Some(std::sync::Arc::new(move || {
+                    let _ = wake.try_send(());
+                })));
+            }
+            self.viewer_layer = Some(layer.clone());
+            self.viewer_layer_generation = 0;
+            self.viewer_output = None;
+            layer
+        };
+        #[cfg(not(target_os = "macos"))]
+        let initial_output = {
+            let rect = self.host.borrow().viewer_rect.get();
+            let (w, h) = match rect {
+                Some(r) if r.w >= 2. && r.h >= 2. => {
+                    (r.w.round().max(2.) as u32, r.h.round().max(2.) as u32)
+                }
+                _ => (
+                    (self.dimensions[0].round().clamp(2., 1920.) as u32).max(2),
+                    (self.dimensions[1].round().clamp(2., 1080.) as u32).max(2),
+                ),
+            };
+            pm_engine_service::Output {
+                width: w,
+                height: h,
+                display: 0,
+                headroom: 1.,
+                crop: None,
+            }
+        };
         let config = ViewerConfig {
             snapshot: p.snapshot.clone(),
             composition: comp,
             media,
+            #[cfg(target_os = "macos")]
             output: pm_engine_service::Output {
                 width: 640,
                 height: 360,
@@ -4428,7 +4491,12 @@ impl Controller {
                 headroom: 1.,
                 crop: None,
             },
+            #[cfg(not(target_os = "macos"))]
+            output: initial_output,
+            #[cfg(target_os = "macos")]
             layer: Some(self.host.borrow().viewer_layer()),
+            #[cfg(not(target_os = "macos"))]
+            layer: Some(linux_layer),
             rate: self.rate,
             end: Some((self.duration() * TICKS_PER_SECOND as f64) as i64),
             audio: true,
@@ -4528,8 +4596,11 @@ impl Controller {
                 // P-LAUNCH-TRACE: Home's list is its content.
                 static FIRST: std::sync::Once = std::sync::Once::new();
                 FIRST.call_once(|| {
-                    mark_launch("recent");
-                    arm_present("recent");
+                    #[cfg(target_os = "macos")]
+                    {
+                        gpui_macos::launch::mark("recent");
+                        gpui_macos::launch::arm_present("recent");
+                    }
                 });
             }
         })
@@ -5717,7 +5788,10 @@ impl Controller {
             // Home, keep the editor open.
             "closeProject" => {
                 if self.session.is_some() {
-                    note_feel("tab.close");
+                    #[cfg(target_os = "macos")]
+                    gpui_macos::feel::note_now("tab.close");
+                    #[cfg(target_os = "linux")]
+                    gpui_linux::feel::note_now("tab.close");
                     self.request_close(crate::lifecycle::Intent::Project, cx);
                 }
             }
@@ -5733,16 +5807,25 @@ impl Controller {
                     }
                 }
                 CloseTab::Project => {
-                    note_feel("tab.close");
+                    #[cfg(target_os = "macos")]
+                    gpui_macos::feel::note_now("tab.close");
+                    #[cfg(target_os = "linux")]
+                    gpui_linux::feel::note_now("tab.close");
                     self.request_close(crate::lifecycle::Intent::Project, cx)
                 }
                 CloseTab::Window => {
-                    note_feel("tab.close");
+                    #[cfg(target_os = "macos")]
+                    gpui_macos::feel::note_now("tab.close");
+                    #[cfg(target_os = "linux")]
+                    gpui_linux::feel::note_now("tab.close");
                     self.request_close(crate::lifecycle::Intent::Window, cx)
                 }
             },
             "closeWindow" => {
-                note_feel("tab.close");
+                #[cfg(target_os = "macos")]
+                    gpui_macos::feel::note_now("tab.close");
+                #[cfg(target_os = "linux")]
+                gpui_linux::feel::note_now("tab.close");
                 self.request_close(crate::lifecycle::Intent::Window, cx)
             }
             // The project name's menu.
@@ -5870,6 +5953,28 @@ impl Controller {
             "precompose" => {
                 let Some(published) = self.published.clone() else {
                     return false;
+                };
+                // A context menu names the selection it was opened on. Applying
+                // that right-click selection is asynchronous, so a fast click can
+                // otherwise pre-compose the layers selected before the menu.
+                let ids = cmd
+                    .args
+                    .first()
+                    .and_then(serde_json::Value::as_array)
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|ids| !ids.is_empty());
+                let published = match ids {
+                    Some(ids) => {
+                        let mut scoped = (*published).clone();
+                        scoped.selection = pm_kernel::Selection::from_parts(ids, vec![], None);
+                        std::sync::Arc::new(scoped)
+                    }
+                    None => published,
                 };
                 let Some(draft) = crate::layer_commands::precompose_draft(&published) else {
                     return false;
@@ -6163,6 +6268,11 @@ impl Controller {
             // Settings › Account (the billing return link, Aero's Subscribe).
             "accountSettings" => {
                 self.builtins.settings_page = Some("account".into());
+                self.show_builtin("settings", window, cx);
+            }
+            // Settings › Transcription (Cloud | Local).
+            "transcriptionSettings" => {
+                self.builtins.settings_page = Some("transcription".into());
                 self.show_builtin("settings", window, cx);
             }
             // Edit ▸ Keyboard Shortcuts… (After Effects' place for it).

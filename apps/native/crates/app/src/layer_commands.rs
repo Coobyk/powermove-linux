@@ -1035,7 +1035,7 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
     if facts.selected.iter().any(|l| l.kind == "group") {
         rows.push(plain("Ungroup Layers", "ungroupLayers"));
     }
-    rows.push(plain("Pre-compose…", "precompose"));
+    rows.push(row("Pre-compose…", "precompose", json!([facts.ids()]), editable));
     // Un-precompose: the pre-comp becomes a group of its layers.
     if let [only] = facts.selected.as_slice()
         && only.kind == "precomp"

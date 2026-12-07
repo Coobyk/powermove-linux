@@ -86,6 +86,8 @@ impl Controller {
                     "dark" => Mode::Dark,
                     _ => Mode::System,
                 });
+                #[cfg(not(target_os = "macos"))]
+                pm_shell::refresh_appearance(cx);
             }
             // Development builds: an event on a built-in panel's node, by
             // semantic id (`reviewPanel:<panel>:<event>:<semantic>`).
@@ -201,6 +203,8 @@ impl Controller {
             "cloudPortal" => crate::cloud::manage_billing(cx),
             "cloudCheckoutCancel" => crate::cloud::cancel_checkout(cx),
             "cloudExtraUsage" => crate::cloud::add_extra_usage(cx),
+            // Settings › Transcription's Buy Aerolite: Checkout for the plan offered.
+            "cloudSubscribeOffered" => crate::cloud::subscribe_offered(cx),
             "cloudBilling" => crate::cloud::refresh_billing(cx),
             command if command.starts_with("cloudCheckout.") => {
                 let plan = command.trim_start_matches("cloudCheckout.").to_owned();

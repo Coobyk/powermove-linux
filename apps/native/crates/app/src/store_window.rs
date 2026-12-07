@@ -2778,7 +2778,9 @@ impl StoreWindow {
     /// Each Library card that just runs gets its real NSSwitch (made here,
     /// before drawing; a card that goes takes its switch with it).
     fn ensure_switches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !pm_shell::text::available(window) {
+        // Linux NativeControl is a generic compact control rather than a
+        // platform switch; the drawn kit switch is the closer system match.
+        if cfg!(not(target_os = "macos")) || !pm_shell::text::available(window) {
             return;
         }
         let Load::Ready(items) = &self.library else {
@@ -2889,7 +2891,12 @@ impl StoreWindow {
                 let on = json!(self.running(&id));
                 let control = self.switches[&id].clone();
                 control.update(cx, |p, cx| p.update(&on, &[], false, cx));
-                control.into_any_element()
+                let selector = format!("store-switch-{id}");
+                div()
+                    .flex_none()
+                    .debug_selector(move || selector.clone())
+                    .child(control)
+                    .into_any_element()
             }
             None => {
                 let on = self.running(&id);

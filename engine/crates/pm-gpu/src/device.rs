@@ -50,37 +50,21 @@ pub fn optional_features() -> wgpu::Features {
 
 impl Gpu {
     /// A device on the platform's high-performance GPU adapter. Linux uses
-    /// Vulkan and deliberately falls back to its software adapter (typically
-    /// lavapipe/llvmpipe) when no hardware Vulkan device is available.
+    /// Vulkan, prefers hardware adapters that support the required features,
+    /// and deliberately falls back to its software adapter (typically
+    /// lavapipe/llvmpipe) with a diagnostic when no hardware Vulkan device is
+    /// available.
     pub fn new(label: &str) -> Result<Gpu, DeviceError> {
         let instance = gpu_instance();
-        let request = |force_fallback_adapter| {
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter,
-                ..Default::default()
-            }))
-        };
-        let adapter = match request(false) {
-            Ok(adapter)
-                if cfg!(not(target_os = "linux"))
-                    || adapter.get_info().device_type != wgpu::DeviceType::Cpu =>
-            {
-                adapter
-            }
-            first => {
-                let first_error = first.err().map(|e| e.to_string());
-                match request(true) {
-                    Ok(adapter) => adapter,
-                    Err(fallback) => {
-                        return Err(DeviceError::Adapter(match first_error {
-                            Some(first) => format!("{first}; fallback: {fallback}"),
-                            None => fallback.to_string(),
-                        }));
-                    }
-                }
-            }
-        };
+        #[cfg(target_os = "linux")]
+        let adapter = select_linux_vulkan_adapter(&instance)?;
+        #[cfg(not(target_os = "linux"))]
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .map_err(|e| DeviceError::Adapter(e.to_string()))?;
         Self::from_adapter(&adapter, label)
     }
 
@@ -194,10 +178,136 @@ impl Gpu {
         }
     }
 
+    /// Whether this device is backed by a hardware GPU rather than a software
+    /// rasterizer (such as Vulkan lavapipe/llvmpipe).
+    pub fn is_hardware_accelerated(&self) -> bool {
+        self.info.device_type != wgpu::DeviceType::Cpu
+    }
+
+    /// A concise human-readable description of the selected adapter.
+    pub fn adapter_summary(&self) -> String {
+        format_adapter_info(&self.info)
+    }
+
     /// Waits until every submitted command buffer has completed.
     pub fn wait_idle(&self) {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
+}
+
+fn format_adapter_info(info: &wgpu::AdapterInfo) -> String {
+    if info.driver.is_empty() {
+        format!("{} ({:?}, {:?})", info.name, info.device_type, info.backend)
+    } else if info.driver_info.is_empty() {
+        format!(
+            "{} ({:?}, {:?}, driver: {})",
+            info.name, info.device_type, info.backend, info.driver
+        )
+    } else {
+        format!(
+            "{} ({:?}, {:?}, driver: {} {})",
+            info.name, info.device_type, info.backend, info.driver, info.driver_info
+        )
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdapterCandidate {
+    device_type: wgpu::DeviceType,
+    has_required_features: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn adapter_type_rank(device_type: wgpu::DeviceType) -> u8 {
+    match device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Other => 3,
+        wgpu::DeviceType::Cpu => 4,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn select_adapter_index(candidates: &[AdapterCandidate]) -> Option<usize> {
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.has_required_features)
+        .min_by_key(|(idx, c)| (adapter_type_rank(c.device_type), *idx))
+        .map(|(idx, _)| idx)
+}
+
+#[cfg(target_os = "linux")]
+fn select_linux_vulkan_adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter, DeviceError> {
+    let required = required_features();
+    let mut adapters = pollster::block_on(instance.enumerate_adapters(backend()));
+    let descriptions: Vec<String> = adapters
+        .iter()
+        .map(|a| {
+            let info = a.get_info();
+            let has_req = a.features().contains(required);
+            if has_req {
+                format_adapter_info(&info)
+            } else {
+                format!(
+                    "{} [missing TEXTURE_FORMAT_16BIT_NORM]",
+                    format_adapter_info(&info)
+                )
+            }
+        })
+        .collect();
+    let candidates: Vec<AdapterCandidate> = adapters
+        .iter()
+        .map(|a| AdapterCandidate {
+            device_type: a.get_info().device_type,
+            has_required_features: a.features().contains(required),
+        })
+        .collect();
+
+    if let Some(idx) = select_adapter_index(&candidates) {
+        let adapter = adapters.swap_remove(idx);
+        let info = adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                let seen = if descriptions.is_empty() {
+                    "none".to_string()
+                } else {
+                    descriptions.join("; ")
+                };
+                eprintln!(
+                    "pm-gpu: no hardware Vulkan GPU with TEXTURE_FORMAT_16BIT_NORM available; \
+                     falling back to software Vulkan adapter {} (enumerated Vulkan adapters: {})",
+                    format_adapter_info(&info),
+                    seen
+                );
+            });
+        }
+        return Ok(adapter);
+    }
+
+    let request = |force_fallback_adapter| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter,
+            ..Default::default()
+        }))
+    };
+    if let Ok(adapter) = request(false).or_else(|_| request(true)) {
+        return Ok(adapter);
+    }
+
+    let detail = if descriptions.is_empty() {
+        "no Vulkan adapters enumerated; verify Vulkan GPU drivers / ICDs are installed".to_string()
+    } else {
+        format!(
+            "no Vulkan adapter supports TEXTURE_FORMAT_16BIT_NORM (enumerated: {})",
+            descriptions.join("; ")
+        )
+    };
+    Err(DeviceError::Adapter(detail))
 }
 
 /// The backend the engine uses on this platform.
@@ -342,6 +452,97 @@ pub fn metal_texture_allocation(texture: &wgpu::Texture) -> Option<MetalTextureA
 #[cfg(not(target_os = "macos"))]
 pub fn metal_texture_allocation(_texture: &wgpu::Texture) -> Option<MetalTextureAllocation> {
     None
+}
+
+#[cfg(test)]
+mod adapter_selection_tests {
+    use super::*;
+
+    #[test]
+    fn adapter_ranking_prefers_hardware_with_required_features_over_cpu() {
+        let candidates = [
+            AdapterCandidate {
+                device_type: wgpu::DeviceType::Cpu,
+                has_required_features: true,
+            },
+            AdapterCandidate {
+                device_type: wgpu::DeviceType::IntegratedGpu,
+                has_required_features: true,
+            },
+            AdapterCandidate {
+                device_type: wgpu::DeviceType::DiscreteGpu,
+                has_required_features: true,
+            },
+        ];
+        assert_eq!(select_adapter_index(&candidates), Some(2));
+    }
+
+    #[test]
+    fn adapter_ranking_skips_hardware_missing_required_features() {
+        let candidates = [
+            AdapterCandidate {
+                device_type: wgpu::DeviceType::DiscreteGpu,
+                has_required_features: false,
+            },
+            AdapterCandidate {
+                device_type: wgpu::DeviceType::IntegratedGpu,
+                has_required_features: true,
+            },
+            AdapterCandidate {
+                device_type: wgpu::DeviceType::Cpu,
+                has_required_features: true,
+            },
+        ];
+        assert_eq!(select_adapter_index(&candidates), Some(1));
+    }
+
+    #[test]
+    fn adapter_ranking_falls_back_to_cpu_when_no_hardware_is_capable() {
+        let candidates = [
+            AdapterCandidate {
+                device_type: wgpu::DeviceType::DiscreteGpu,
+                has_required_features: false,
+            },
+            AdapterCandidate {
+                device_type: wgpu::DeviceType::Cpu,
+                has_required_features: true,
+            },
+        ];
+        assert_eq!(select_adapter_index(&candidates), Some(1));
+    }
+
+    #[test]
+    fn adapter_ranking_returns_none_when_nothing_has_required_features() {
+        let candidates = [
+            AdapterCandidate {
+                device_type: wgpu::DeviceType::DiscreteGpu,
+                has_required_features: false,
+            },
+            AdapterCandidate {
+                device_type: wgpu::DeviceType::Cpu,
+                has_required_features: false,
+            },
+        ];
+        assert_eq!(select_adapter_index(&candidates), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_vulkan_device_creation_reports_adapter_info() {
+        let gpu = Gpu::new("linux vulkan device test").unwrap();
+        assert_eq!(gpu.info.backend, wgpu::Backend::Vulkan);
+        assert!(gpu.device.features().contains(required_features()));
+        assert!(!gpu.adapter_summary().is_empty());
+        match gpu.adapter_identity() {
+            AdapterIdentity::Software => assert!(!gpu.is_hardware_accelerated()),
+            AdapterIdentity::Vulkan { uuid, name } => {
+                assert!(gpu.is_hardware_accelerated());
+                assert_eq!(uuid.len(), 32);
+                assert!(!name.is_empty());
+            }
+            other => panic!("unexpected Linux adapter identity: {other:?}"),
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

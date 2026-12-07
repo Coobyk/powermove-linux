@@ -26,8 +26,16 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 /// Keys by address: `<bundle id> Model Provider` / the normalized endpoint.
 pub type Keys = Box<dyn Fn(&str) -> Box<dyn Vault> + Send>;
+#[cfg(target_os = "macos")]
 pub fn keychain() -> Keys {
     Box::new(|endpoint| Box::new(Keychain::named("Model Provider", endpoint)))
+}
+/// Linux keeps provider keys in the profile secret store.
+#[cfg(not(target_os = "macos"))]
+pub fn keychain_in(profile: PathBuf) -> Keys {
+    Box::new(move |endpoint| {
+        Box::new(Keychain::named_with_profile(&profile, "Model Provider", endpoint))
+    })
 }
 /// The provider's HTTP side and the saved connection, on a worker.
 pub struct Host {
@@ -219,7 +227,12 @@ impl pm_agents::compatible::ChatHost for Chat {
             .filter(|saved| !saved.model.is_empty() && !saved.base_url.is_empty())
     }
     fn key(&self, endpoint: &str) -> Option<String> {
+        #[cfg(target_os = "macos")]
         let bytes = Keychain::named("Model Provider", endpoint).read().ok()??;
+        #[cfg(not(target_os = "macos"))]
+        let bytes = Keychain::named_with_profile(&self.profile, "Model Provider", endpoint)
+            .read()
+            .ok()??;
         String::from_utf8(bytes).ok()
     }
     fn stream(
@@ -334,10 +347,11 @@ struct Provider {
 }
 impl Global for Provider {}
 fn host(profile: PathBuf) -> Host {
-    Host {
-        profile,
-        keys: keychain(),
-    }
+    #[cfg(target_os = "macos")]
+    let keys = keychain();
+    #[cfg(not(target_os = "macos"))]
+    let keys = keychain_in(profile.clone());
+    Host { profile, keys }
 }
 /// Reads the saved connection (off the main thread) for Settings.
 pub fn init(profile: PathBuf, cx: &mut App) {

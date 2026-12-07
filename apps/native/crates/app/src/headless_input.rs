@@ -86,7 +86,14 @@ extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut
     let pid = if info.is_null() {
         0
     } else {
-        unsafe { (*info).si_pid }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            (*info).si_pid()
+        }
+        #[cfg(not(target_os = "linux"))]
+        unsafe {
+            (*info).si_pid
+        }
     };
     SIGNAL.store(signal, Ordering::SeqCst);
     SENDER.store(pid, Ordering::SeqCst);

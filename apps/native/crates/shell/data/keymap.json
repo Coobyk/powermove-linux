@@ -3131,6 +3131,26 @@
     "loose": false
   },
   {
+    "id": "vector.toolBend",
+    "chord": "",
+    "command": "toolBend",
+    "args": [],
+    "priority": 86,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
+    "id": "vector.toolCut",
+    "chord": "",
+    "command": "toolCut",
+    "args": [],
+    "priority": 86,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
     "id": "vector.enter",
     "chord": "enter",
     "command": "vector.enter",

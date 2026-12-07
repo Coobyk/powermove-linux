@@ -153,8 +153,10 @@ else
     while read -r dep arrow dest rest; do
       [[ -z "${dep:-}" || "$dep" == linux-vdso* || "$dep" == /* ]] && continue
       if [[ "$arrow" != "=>" || "$dest" == "not" ]]; then fail "$rel dependency $dep is unresolved in ldd"; continue; fi
+      # ldd prints the runpath as written ($ORIGIN/../lib -> bin/../lib).
+      dest="$(realpath -m -- "$dest")"
       case "$dep" in
-        libav*.so*|libsw*.so*) [[ "$dest" == "$STAGE/lib/"* ]] || fail "$rel dependency $dep resolves outside lib/: $dest" ;;
+        libav*.so*|libsw*.so*) [[ "$dest" == "$(realpath -m -- "$STAGE")/lib/"* ]] || fail "$rel dependency $dep resolves outside lib/: $dest" ;;
       esac
     done < <(ldd "$bin" 2>/dev/null)
   done

@@ -172,11 +172,24 @@ impl TimelineClient {
         Ok(this)
     }
     pub fn sync(&mut self) -> Result<(), ClientError> {
-        let p = self
+        let published = self
             .kernel
             .published(&self.project)
             .ok_or(ClientError::Closed)?;
-        self.model.sync(&p);
+        // UI state is published independently of document revisions. During an
+        // MCP hold the project publication can lag the state transaction that
+        // wrote it; adopting that stale view would undo a disclosure the panel
+        // had just toggled. Only clone the publication while it lags.
+        let mut patched = None;
+        if let Some(ui) = self.kernel.state().ui.get(&self.project)
+            && *ui != published.ui_state
+        {
+            let mut next = published.as_ref().clone();
+            next.ui_state = ui.clone();
+            patched = Some(next);
+        }
+        let p = patched.as_ref().unwrap_or(published.as_ref());
+        self.model.sync(p);
         if self.preview.as_ref().is_some_and(|preview| {
             preview.drag.start.doc_id != p.snapshot.doc_id
                 || preview.drag.start.comp_id != p.snapshot.open_comp()
