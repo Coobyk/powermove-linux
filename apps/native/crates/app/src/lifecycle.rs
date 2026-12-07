@@ -377,7 +377,9 @@ fn hold_quit(blocker: Blocker, quitting: bool, cx: &mut App) {
 fn bring_forward(window: &crate::platform::NSWindow) {
     #[cfg(target_os = "macos")]
     let held = gpui_macos::child_window::would_hold();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    let held = gpui_linux::child_window::would_hold();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let held = false;
     if !held {
         pm_shell::bring_forward(window);
@@ -594,7 +596,9 @@ fn hide_for_quit(cx: &mut App) {
     let q = cx.global_mut::<QuitCoordinator>();
     #[cfg(target_os = "macos")]
     let sheet_hold = gpui_macos::child_window::would_hold();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    let sheet_hold = gpui_linux::child_window::would_hold();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let sheet_hold = false;
     if q.hidden || q.terminating || sheet_hold {
         return;
@@ -1215,6 +1219,10 @@ impl Controller {
     }
     #[cfg(not(target_os = "macos"))]
     fn show_window(&self) {
+        #[cfg(target_os = "linux")]
+        if gpui_linux::child_window::would_hold() {
+            return;
+        }
         pm_shell::show_in_tab_group(&self.host.borrow().window);
     }
 

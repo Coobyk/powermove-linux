@@ -395,6 +395,21 @@ mod linux_impl {
         pub fn sheet_with(&self, _: &NSWindow, _: impl FnOnce(&SheetAlert)) -> async_channel::Receiver<Option<A>> { self.ask() }
         fn ask(&self) -> async_channel::Receiver<Option<A>> {
             let (tx, rx) = async_channel::bounded(1);
+            // A development lane launch in the background: a question nobody can
+            // see takes its Escape choice at once (none: dismissed), so nothing,
+            // a quit least of all, waits on it. A normal launch always asks.
+            #[cfg(target_os = "linux")]
+            if gpui_linux::child_window::would_hold() {
+                let escape = self
+                    .buttons
+                    .iter()
+                    .find(|b| b.key == Key::Escape)
+                    .or_else(|| self.buttons.iter().find(|b| b.label == "Cancel"))
+                    .or_else(|| (self.buttons.len() == 1).then(|| &self.buttons[0]));
+                let _ = tx.try_send(escape.map(|b| b.action.clone()));
+                eprintln!("powermove: a question in the background answered itself (lane launch)");
+                return rx;
+            }
             let message = self.message.clone();
             let text = format!("{}\n\n{}", self.message, self.informative);
             let yes = self.buttons.iter().find(|b| b.default).or_else(|| self.buttons.first()).cloned();
