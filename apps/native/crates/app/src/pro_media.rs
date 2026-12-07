@@ -3178,12 +3178,28 @@ mod tests {
         assert!(!files[1].exists(), "the replaced generated file is retired");
     }
 
+    /// The fixtures are written for VideoToolbox; elsewhere the same streams
+    /// come from FFmpeg's software encoders.
+    fn portable(arg: &str) -> &str {
+        if cfg!(target_os = "macos") {
+            return arg;
+        }
+        match arg {
+            "prores_videotoolbox" => "prores_ks",
+            "ayuv64le" => "yuva444p10le",
+            "p216le" => "yuv422p10le",
+            "h264_videotoolbox" => "mpeg4",
+            "nv12" => "yuv420p",
+            other => other,
+        }
+    }
+
     fn clip(dir: &Path, name: &str, args: &[&str]) -> PathBuf {
         let (ffmpeg, _) = ffmpeg().expect("FFmpeg");
         let out = dir.join(name);
         let status = std::process::Command::new(&ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-y"])
-            .args(args)
+            .args(args.iter().map(|arg| portable(arg)))
             .arg(&out)
             .status()
             .unwrap();
