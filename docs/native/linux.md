@@ -288,7 +288,7 @@ These are the Linux counterparts of what macOS gets from LaunchServices, the
 Keychain, NSSound and UNUserNotificationCenter.
 
 - **`powermove://` links** (Google sign-in returns as
-  `powermove://auth?state=…&token=…`). The packaged `powermove.desktop` runs
+  `powermove://auth?state=…&token=…`). The packaged `com.trypowermove.Powermove.desktop` runs
   `powermove-native %U` and lists `x-scheme-handler/powermove` in `MimeType`.
   Any other package (Flatpak, deb, AppImage integration) needs the same two
   lines in its desktop entry. If no handler is registered, a release build or

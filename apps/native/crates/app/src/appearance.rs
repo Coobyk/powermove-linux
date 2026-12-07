@@ -79,8 +79,6 @@ fn apply_now(mode: Mode) {
     NSApplication::sharedApplication(mtm).setAppearance(appearance.as_deref());
 }
 
-/// GPUI's Linux backend currently follows the desktop appearance itself;
-/// there is no per-application override to defer.
 /// Linux: the app's own scheme override, which every window takes on the
 /// next `pm_shell::refresh_appearance` (Match System follows the desktop's
 /// colour scheme live again).
