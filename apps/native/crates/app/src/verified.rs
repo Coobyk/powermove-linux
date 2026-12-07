@@ -626,7 +626,8 @@ pub fn check(path: &Path, plan: &Plan, size: (u32, u32), fps: f64, burned: bool)
     let mut heard_error: Option<String> = None;
     // The caption frames are read while the sound is heard: neither waits
     // on the other.
-    let frames = if burned && !plan.cues.is_empty() { frame_plan(&plan.cues, fps) } else { vec![] };
+    let unread = if burned && !plan.cues.is_empty() { crate::captions_seen::unreadable() } else { None };
+    let frames = if burned && !plan.cues.is_empty() && unread.is_none() { frame_plan(&plan.cues, fps) } else { vec![] };
     let (pcm, read) = std::thread::scope(|scope| {
         let reading = (!frames.is_empty()).then(|| {
             let times: Vec<f64> = frames.iter().map(|f| f.0).collect();
@@ -727,7 +728,10 @@ pub fn check(path: &Path, plan: &Plan, size: (u32, u32), fps: f64, burned: bool)
         }
     }
     kept.sort_by(|a, b| a["time"].as_f64().unwrap_or(0.).total_cmp(&b["time"].as_f64().unwrap_or(0.)));
-    let captions = json!({"cues": plan.cues.len(), "framesRead": frames_read, "seen": seen, "checked": frames_read, "findings": kept, "ok": !kept.iter().any(|f| f["rank"] == "blocking")});
+    let mut captions = json!({"cues": plan.cues.len(), "framesRead": frames_read, "seen": seen, "checked": frames_read, "findings": kept, "ok": !kept.iter().any(|f| f["rank"] == "blocking")});
+    if let Some(why) = unread {
+        captions["why"] = json!(why);
+    }
     let mut findings: Vec<Value> = words["findings"].as_array().cloned().unwrap_or_default();
     findings.extend(kept.iter().cloned());
     findings.sort_by_key(|f| if f["rank"] == "blocking" { 0 } else { 1 });

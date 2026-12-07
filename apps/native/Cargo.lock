@@ -7503,6 +7503,7 @@ dependencies = [
  "pm-media",
  "pm-model",
  "pm-native-migrate",
+ "pm-ocr",
  "pm-panel-agentpanel",
  "pm-panel-inspector",
  "pm-panel-media",
