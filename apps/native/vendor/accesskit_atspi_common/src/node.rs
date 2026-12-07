@@ -372,7 +372,9 @@ impl NodeWrapper<'_> {
 
         if state.is_read_only_supported() && state.is_read_only_or_disabled() {
             atspi_state.insert(State::ReadOnly);
-        } else {
+        } else if !state.is_disabled() {
+            // Powermove: a disabled control is neither enabled nor sensitive,
+            // as GTK reports it, so Orca says it is unavailable.
             atspi_state.insert(State::Enabled | State::Sensitive);
         }
 

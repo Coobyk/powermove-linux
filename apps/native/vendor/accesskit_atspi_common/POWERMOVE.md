@@ -14,3 +14,11 @@ at the caret with `GetText(caret, caret + 1)`, so with the caret at the end of
 the text (or in an empty field) Orca's speech generation failed and it said
 nothing for the field. Offsets past the end now clamp to the end; negative
 offsets other than `-1` (to the end) still fail.
+
+## Patch: disabled controls are not enabled
+
+`src/node.rs` `NodeWrapper::state` only. Upstream reports `Enabled` and
+`Sensitive` for every node whose role has no read-only state, so a disabled
+button (a sheet's Create before its fields are valid) was announced as
+available. A disabled node without a read-only state now reports neither, as
+GTK does; read-only-capable roles keep upstream's `ReadOnly` mapping.
