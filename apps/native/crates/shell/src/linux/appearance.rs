@@ -93,6 +93,11 @@ fn restyle(cx: &mut App) {
     for handle in windows {
         if let Some(editor) = handle.downcast::<crate::view::Editor>() {
             let _ = editor.update(cx, |v, window, cx| v.follow_appearance(window, cx));
+        } else if let Some(settings) = handle.downcast::<super::Settings>() {
+            let _ = settings.update(cx, |v, _, cx| {
+                v.tokens = super::tokens();
+                cx.notify();
+            });
         }
     }
     cx.refresh_windows();

@@ -286,3 +286,33 @@ Keychain, NSSound and UNUserNotificationCenter.
   `enable-animations` setting is off, Linux's closest equivalent to macOS's
   Reduce Motion. Help › Replay Intro (`--replay-onboarding 1`) opens the same
   intro, with a Done button that closes it.
+
+## Quick Look, Sample from Screen and Appearance
+
+These stand in for AppKit services Linux has no cross-desktop equivalent of.
+
+- **Quick Look** (Space on the Project selection, a click on an attachment)
+  opens an in-app preview window (`pm_shell::quick_look_*`) instead of
+  `QLPreviewPanel`. It keeps the panel's behaviour: missing files are left
+  out, items keep the selection's order and the Project's names, the pressed
+  item is current, the arrow keys move between items and stop at the ends,
+  Space or Escape closes it, a click on the item showing closes it and a click
+  on a sibling jumps to it. Pictures and text files (the first 256 KB) draw in
+  place. Video, audio, PDF and other files show their kind and size; the
+  window's Open button hands any file to the desktop's default application.
+  Differences from macOS: no playback, page rendering or third-party Quick
+  Look generators, no full-screen or zoom, and the window is an ordinary
+  top-level window, not a floating panel.
+- **Sample from Screen** asks the XDG desktop portal
+  (`org.freedesktop.portal.Screenshot.PickColor`) for a colour, which GNOME and
+  KDE portals show as their own loupe. Without a portal it runs
+  the first of `hyprpicker`, `xcolor` or `gpick` found on `PATH`. Escape (or
+  no picker at all) returns no colour, as cancelling `NSColorSampler` does.
+  The loupe's look and magnification are the desktop's.
+- **Appearance** (Settings › General › Appearance): GPUI's Linux platform has
+  no per-application appearance, so Light and Dark are held by the shell and
+  override the desktop's colour scheme wherever a window's appearance becomes
+  a scheme. Changing it restyles every open editor and the Settings window at
+  once. Match System clears it and follows the desktop live again. Window
+  decorations drawn by the desktop (server-side title bars) and native file
+  dialogs keep the desktop's own scheme.
