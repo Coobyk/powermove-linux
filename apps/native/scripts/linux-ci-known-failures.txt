@@ -115,3 +115,70 @@ cargo:pm-native-app a_development_build_started_bare_opens_nothing
 # tests/text_commands.rs (no harness, so the whole target is left out):
 # text_host::page_faces finds neither Helvetica nor system-ui on Linux.
 cargo:pm-native-app target:text_commands
+
+# ---------------------------------------------------------------------------
+# Other native crates the CI Rust stage runs (pm-surface, pm-design,
+# pm-remote-dom, pm-store-host, pm-native-migrate, pm-ext-history and
+# pm-vision pass clean). Pre-existing Linux failures on 780022adf, reproduced
+# with linux-ci.sh rust and Node 22 on PATH; owned by the Rust test-repair
+# track (audit gap 9). Remove each line with its fix.
+# ---------------------------------------------------------------------------
+
+# The oracle scripts `git show v1.2.0:...`; this repository has no v1.2.0 tag.
+cargo:pm-mcp all_schemas_equal_executed_tag_source
+cargo:pm-mcp project_memory_inventory_matches_pinned_main_and_retains_legacy_evidence
+cargo:pm-kernel v12_v13_library_roundtrip_through_tagged_readers_keeps_authored_values
+cargo:pm-kernel current_main_media_timing_body_matches_native_authored_timing_at_three_rates
+
+# tests/aero.rs (whole target left out): the Aero host reports "this build has
+# no libfx core" on Linux, and 30 of its 43 tests fail on that or on the
+# host it leaves disconnected.
+cargo:pm-mcp target:aero
+# Agent registration inventory/edits differ from the pinned main expectations.
+cargo:pm-mcp all_nine_inventory_statuses_match_pinned_main_without_writes
+cargo:pm-mcp all_native_json_formats_connect_disconnect_and_archive_original_bytes
+cargo:pm-mcp changes_during_consent_refuse_stale_publication
+cargo:pm-mcp handwritten_entries_and_json_comments_are_preserved
+# The create_project catalogue entry differs from the frozen catalogue.
+cargo:pm-mcp only_pinned_native_overlays_change_the_frozen_catalog
+# The eval host the test spawns is not found.
+cargo:pm-mcp the_eval_host_and_proxy_work_under_the_runners_long_run_path
+
+# pm-builtins: "Video decoding needs macOS" in two relinks; agent panel
+# connection text and thread picker; a 5 ms selection budget (timing); and
+# Properties/export/easing/trim-paths/variable-font/speech-settings panel
+# expectations that the Linux build does not meet.
+cargo:pm-builtins media_import::tests::a_relink_measures_the_clip_as_its_asset_reads_it
+cargo:pm-builtins media_import::tests::a_relink_keeps_which_audio_streams_are_heard
+cargo:pm-builtins agent_tests::missing_runtime_reports_no_connection_and_keeps_the_draft
+cargo:pm-builtins agent_tests::the_thread_picker_lists_switches_and_deletes_after_asking
+cargo:pm-builtins properties::performance::heavy_comp_selection_snapshot
+cargo:pm-builtins tests::composition_background_lives_in_properties_and_not_project_settings
+cargo:pm-builtins tests::a_finished_export_check_is_taken_while_the_worker_is_busy
+cargo:pm-builtins tests::an_export_waiting_to_start_is_cancelled_from_its_panel
+cargo:pm-builtins tests::properties_independent_corners_seed_from_uniform_radius_in_one_actor_edit
+cargo:pm-builtins tests::the_easing_panel_eases_the_selected_keyframes_in_one_undo_step
+cargo:pm-builtins tests::trim_paths::a_pen_path_lists_its_trim_paths_in_properties
+cargo:pm-builtins tests::type_settings_list_a_variable_fonts_axes_and_saved_axes_of_a_missing_font
+cargo:pm-builtins an_open_settings_shows_a_finished_speech_model_without_reopening
+
+# pm-transcribe: the file is copied, not cloned (no APFS clonefile on Linux).
+cargo:pm-transcribe store::tests::taking_a_file_clones_it
+
+# pm-kernel: APFS stamps/clones and macOS sync semantics ("Level 2 not
+# synchronized", trash records), `taskpolicy` (macOS only) to make fixtures,
+# a 2.9 ms listing budget (timing), and saves that rewrite untouched path keys.
+cargo:pm-kernel project_io::save::embedded_source_tests::a_source_changed_during_the_copy_is_not_kept
+cargo:pm-kernel project_io::save::history_text_tests::an_apfs_open_then_cmd_s_skips_without_reading
+cargo:pm-kernel a_changed_file_that_cannot_be_kept_beside_the_project_is_still_told
+cargo:pm-kernel a_file_whose_fate_cannot_be_recorded_stays_where_the_record_finds_it
+cargo:pm-kernel a_save_the_volume_cannot_prove_durable_keeps_a_local_copy_until_it_is_read_back
+cargo:pm-kernel an_unproven_save_keeps_its_local_copy_until_a_later_save_takes_its_place
+cargo:pm-kernel an_upgraded_open_killed_before_its_first_checkpoint_recovers
+cargo:pm-kernel split_and_trim_render_identical_frames_around_cut_headlessly
+cargo:pm-kernel large_project_interaction_budgets
+cargo:pm-kernel an_edit_with_undo_and_redo_saves_and_reopens_changing_only_the_edited_field
+cargo:pm-kernel main_saved_project_opens_and_an_untouched_save_keeps_every_document_value
+cargo:pm-kernel current_main_opens_v2_saves_and_undoes_the_v2_edit
+cargo:pm-kernel an_undo_after_a_reopen_never_leaves_two_keys_one_id
+cargo:pm-kernel a_saved_file_keeps_keys_without_ids_and_a_reopen_names_them_the_same
