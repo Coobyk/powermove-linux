@@ -9,7 +9,7 @@ use gpui::{
     Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
     WindowDecorations, WindowKind, WindowParams, popup::PopupNotSupportedError, px,
 };
-use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+use gpui_wgpu::{CompositorGpuHint, CpuFramePresenter, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 
 use collections::FxHashSet;
 use gpui_util::{ResultExt, maybe};
@@ -20,7 +20,7 @@ use x11rb::{
     errors::ConnectionError,
     properties::{WmHints, WmSizeHints},
     protocol::{
-        randr,
+        randr, shm,
         sync,
         xinput::{self, ConnectionExt as _},
         xproto::{self, ClientMessageEvent, ConnectionExt, TranslateCoordinatesReply},
@@ -308,6 +308,7 @@ pub struct X11WindowState {
     pub handle: AnyWindowHandle,
     last_insets: [u32; 4],
     accesskit_adapter: Option<accesskit_unix::Adapter>,
+    shm_presenter: Option<ShmPresenter>,
 }
 
 impl X11WindowState {
@@ -878,6 +879,7 @@ impl X11WindowState {
                 last_insets: [0, 0, 0, 0],
                 edge_constraints: None,
                 accesskit_adapter: None,
+                shm_presenter: ShmPresenter::new(xcb, x_screen_index, x_window, visual.depth),
                 counter_id: sync_request_counter,
                 last_sync_counter: None,
             })
@@ -899,6 +901,273 @@ impl X11WindowState {
     }
 }
 
+use x11rb::protocol::shm::ConnectionExt as ShmConnectionExt;
+
+/// MIT-SHM presenter for scanout-less X servers (Xvfb, TigerVNC, Xephyr).
+///
+/// On such servers the Vulkan swapchain fallback inside the driver copies every
+/// frame through the X socket and paces itself by spinning on the clock. This
+/// presenter instead renders offscreen, reads the frame back once, and copies
+/// only the rows that actually changed into a shared memory segment the server
+/// reads directly — no socket transfer, no spin, and partial-window uploads
+/// when only part of the window is animating.
+struct ShmPresenter {
+    presenter: CpuFramePresenter,
+    gc: xproto::Gcontext,
+    depth: u8,
+    segment: Option<ShmSegment>,
+    /// True when the server may still be reading the segment from the previous
+    /// frame's puts. Before overwriting shared memory we sync with the server;
+    /// because that sync happens a full frame after the puts were issued, the
+    /// roundtrip normally returns immediately.
+    server_reading: bool,
+}
+
+struct ShmSegment {
+    xid: shm::Seg,
+    addr: NonNull<u8>,
+    len: usize,
+    width: u32,
+    height: u32,
+}
+
+impl ShmSegment {
+    fn create(xcb: &XCBConnection, width: u32, height: u32) -> Option<Self> {
+        let len = width as usize * 4 * height as usize;
+        // SAFETY: standard SysV shm allocation; the segment is marked for
+        // removal immediately so it is freed once every attachment detaches.
+        let (shmid, addr) = unsafe {
+            let shmid = libc::shmget(libc::IPC_PRIVATE, len, libc::IPC_CREAT | 0o600);
+            if shmid < 0 {
+                return None;
+            }
+            let addr = libc::shmat(shmid, std::ptr::null(), 0);
+            libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+            if addr as isize == -1 {
+                return None;
+            }
+            (shmid, addr)
+        };
+        let xid = xcb.generate_id().ok()?;
+        check_reply(
+            || "X11 ShmAttach failed.",
+            xcb.shm_attach(xid, shmid as u32, false),
+        )
+        .log_err()?;
+        xcb_flush(xcb);
+        Some(Self {
+            xid,
+            addr: NonNull::new(addr.cast())?,
+            len,
+            width,
+            height,
+        })
+    }
+
+    fn destroy(self, xcb: &XCBConnection) {
+        let _ = xcb.shm_detach(self.xid);
+        // SAFETY: addr comes from shmat above and is unmapped exactly once here.
+        unsafe {
+            libc::shmdt(self.addr.as_ptr().cast());
+        }
+    }
+}
+
+impl ShmPresenter {
+    /// Creates the presenter when the server can benefit from it: no GPU
+    /// scanout, MIT-SHM advertised, and a 32-bits-per-pixel pixmap format for
+    /// the window depth so GPU pixels map 1:1 onto X pixels.
+    fn new(xcb: &XCBConnection, screen_index: usize, x_window: xproto::Window, depth: u8) -> Option<Self> {
+        if !scanoutless_server(xcb, screen_index) {
+            return None;
+        }
+        let version = xcb.shm_query_version().ok()?.reply().log_err()?;
+        if !version.shared_pixmaps && version.major_version == 0 {
+            return None;
+        }
+        let bpp32 = xcb
+            .setup()
+            .pixmap_formats
+            .iter()
+            .any(|format| format.depth == depth && format.bits_per_pixel == 32);
+        if !bpp32 {
+            return None;
+        }
+        let gc = xcb.generate_id().ok()?;
+        check_reply(
+            || "X11 CreateGC for shm presentation failed.",
+            xcb.create_gc(gc, x_window, &xproto::CreateGCAux::new()),
+        )
+        .log_err()?;
+        xcb_flush(xcb);
+        log::info!("X11 window using MIT-SHM CPU presentation (scanout-less server)");
+        Some(Self {
+            presenter: CpuFramePresenter::new(),
+            gc,
+            depth,
+            segment: None,
+            server_reading: false,
+        })
+    }
+
+    fn destroy(&mut self, xcb: &XCBConnection) {
+        if let Some(segment) = self.segment.take() {
+            segment.destroy(xcb);
+        }
+        let _ = xcb.free_gc(self.gc);
+    }
+
+    /// Renders the scene offscreen and presents the changed rows through shared
+    /// memory. Returns false when rendering failed and the caller should use
+    /// the normal swapchain path for this frame instead.
+    fn present(
+        &mut self,
+        xcb: &XCBConnection,
+        x_window: xproto::Window,
+        renderer: &mut WgpuRenderer,
+        scene: &Scene,
+    ) -> bool {
+        let mut write_failed = false;
+        let mut presenter = std::mem::take(&mut self.presenter);
+        let drawn = presenter.draw(renderer, scene, |pixels, width, height, stride, format| {
+            if !self.write_frame(xcb, x_window, pixels, width, height, stride, format) {
+                write_failed = true;
+            }
+        });
+        self.presenter = presenter;
+        drawn && !write_failed
+    }
+
+    fn write_frame(
+        &mut self,
+        xcb: &XCBConnection,
+        x_window: xproto::Window,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: wgpu::TextureFormat,
+    ) -> bool {
+        let swap_rb = match format {
+            wgpu::TextureFormat::Bgra8Unorm
+            | wgpu::TextureFormat::Bgra8UnormSrgb => false,
+            wgpu::TextureFormat::Rgba8Unorm
+            | wgpu::TextureFormat::Rgba8UnormSrgb => true,
+            _ => return false,
+        };
+        let row_bytes = width as usize * 4;
+        let needed = row_bytes * height as usize;
+        let recreate = match self.segment.as_ref() {
+            Some(segment) => segment.width != width || segment.height != height || segment.len < needed,
+            None => true,
+        };
+        if recreate {
+            if let Some(segment) = self.segment.take() {
+                if self.server_reading {
+                    self.sync_server(xcb);
+                }
+                segment.destroy(xcb);
+            }
+            self.segment = match ShmSegment::create(xcb, width, height) {
+                Some(segment) => Some(segment),
+                None => return false,
+            };
+        }
+        let (shm_base, shm_xid) = {
+            let segment = self.segment.as_ref().expect("segment ensured above");
+            (segment.addr.as_ptr(), segment.xid)
+        };
+
+        // The server may still be reading the segment from last frame's puts.
+        // Issued a full frame ago, this roundtrip is normally already done.
+        if self.server_reading {
+            self.sync_server(xcb);
+        }
+        let mut bands: Vec<(u32, u32)> = Vec::new(); // (first_row, row_count)
+        let mut open_band: Option<(u32, u32)> = None;
+        for y in 0..height {
+            let src = &pixels[y as usize * stride as usize..y as usize * stride as usize + row_bytes];
+            // SAFETY: y < height and row_bytes*(y+1) <= len.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(shm_base.add(y as usize * row_bytes), row_bytes)
+            };
+            if src == dst {
+                if let Some((start, count)) = open_band.take() {
+                    bands.push((start, count));
+                }
+                continue;
+            }
+            if swap_rb {
+                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                }
+            } else {
+                dst.copy_from_slice(src);
+            }
+            match open_band.as_mut() {
+                Some((_, count)) => *count += 1,
+                None => open_band = Some((y, 1)),
+            }
+        }
+        if let Some((start, count)) = open_band.take() {
+            bands.push((start, count));
+        }
+        if bands.is_empty() {
+            return true;
+        }
+        // Merge bands separated by only a few clean rows: one larger upload is
+        // cheaper than many small requests.
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(bands.len());
+        for (start, count) in bands {
+            match merged.last_mut() {
+                Some((prev_start, prev_count)) if start - (*prev_start + *prev_count) <= 8 => {
+                    *prev_count = start + count - *prev_start;
+                }
+                _ => merged.push((start, count)),
+            }
+        }
+        for &(start, count) in merged.iter() {
+            // Height fits u16 for any real window; total sizes describe the full image.
+            let result = xcb.shm_put_image(
+                x_window,
+                self.gc,
+                width as u16,
+                height as u16,
+                0,
+                start as u16,
+                width as u16,
+                count.min(u16::MAX as u32) as u16,
+                0,
+                start as i16,
+                self.depth,
+                xproto::ImageFormat::Z_PIXMAP.into(),
+                false,
+                shm_xid,
+                (start * width * 4) as u32,
+            );
+            if result.is_err() {
+                return false;
+            }
+        }
+        xcb_flush(xcb);
+        self.server_reading = true;
+        true
+    }
+
+    fn sync_server(&mut self, xcb: &XCBConnection) {
+        // A roundtrip guarantees the server processed every prior request.
+        // Xorg-class servers copy shared memory into the framebuffer while
+        // dispatching PutImage, so once they answer, the segment is reusable.
+        if let Ok(cookie) = xcb.get_input_focus() {
+            let _ = cookie.reply();
+        }
+        self.server_reading = false;
+    }
+}
+
 pub(crate) struct X11Window(pub X11WindowStatePtr);
 
 impl Drop for X11Window {
@@ -907,6 +1176,10 @@ impl Drop for X11Window {
 
         if let Some(parent) = state.parent.as_ref() {
             parent.state.borrow_mut().children.remove(&self.0.x_window);
+        }
+
+        if let Some(shm) = state.shm_presenter.as_mut() {
+            shm.destroy(&self.0.xcb);
         }
 
         state.renderer.destroy();
@@ -1855,7 +2128,20 @@ impl PlatformWindow for X11Window {
         } else {
             0.
         };
-        inner.renderer.draw(scene);
+        let drawn_with_shm = {
+            let X11WindowState {
+                shm_presenter,
+                renderer,
+                ..
+            } = &mut *inner;
+            match shm_presenter.as_mut() {
+                Some(shm) => shm.present(&self.0.xcb, self.0.x_window, renderer, scene),
+                None => false,
+            }
+        };
+        if !drawn_with_shm {
+            inner.renderer.draw(scene);
+        }
         crate::feel::finish_frame("x11", draw_started);
 
         if inner.renderer.needs_redraw() {

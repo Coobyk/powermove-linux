@@ -31,7 +31,7 @@ mod surfaces;
 mod target;
 
 #[cfg(not(target_family = "wasm"))]
-pub use headless::WgpuHeadlessRenderer;
+pub use headless::{CpuFramePresenter, WgpuHeadlessRenderer};
 use pipelines::WgpuPipelines as ShaderPipelines;
 use resources::{GlobalBufferLayout, ResourceMetadata, WgpuResources};
 use settings::RenderingParameters;

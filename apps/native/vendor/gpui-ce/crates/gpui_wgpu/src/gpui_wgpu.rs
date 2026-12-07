@@ -8,7 +8,7 @@ pub use wgpu;
 pub use wgpu_atlas::*;
 pub use wgpu_context::*;
 #[cfg(not(target_family = "wasm"))]
-pub use wgpu_renderer::WgpuHeadlessRenderer;
+pub use wgpu_renderer::{CpuFramePresenter, WgpuHeadlessRenderer};
 pub use wgpu_renderer::{
     FontRasterizationSettings, GpuContext, SubpixelOrder, WgpuRenderer, WgpuSurfaceConfig,
 };

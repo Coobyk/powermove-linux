@@ -143,6 +143,87 @@ impl OffscreenTarget {
     }
 }
 
+/// CPU presentation for servers without GPU scanout (Xvfb-style virtual X11
+/// servers). Renders through the normal scene path into a cached offscreen
+/// texture, reads the frame back once, and hands the mapped rows to the caller,
+/// which copies them into shared memory or a socket image itself. This bypasses
+/// the window-system swapchain entirely: on scanout-less servers the driver's
+/// present fallback copies every frame through the X socket *and* paces itself
+/// by spinning on the clock, both of which this path avoids.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+pub struct CpuFramePresenter {
+    target: Option<OffscreenTarget>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl CpuFramePresenter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Renders `scene` and invokes `write` once with the mapped pixel rows.
+    ///
+    /// The rows are `width * 4` bytes within a padded stride of
+    /// `padded_bytes_per_row`, in the renderer target's texture format (BGRA or
+    /// RGBA, never srgb-converted twice: the bytes are exactly what the surface
+    /// path would have presented). Returns false when the frame could not be
+    /// rendered or read back, in which case `write` is never called.
+    pub fn draw(
+        &mut self,
+        renderer: &mut WgpuRenderer,
+        scene: &Scene,
+        write: impl FnOnce(&[u8], u32, u32, u32, wgpu::TextureFormat),
+    ) -> bool {
+        let size = renderer.viewport_size();
+        if size.width.0 <= 0 || size.height.0 <= 0 {
+            return false;
+        }
+        if self.target.as_ref().is_none_or(|target| target.size != size) {
+            self.target = Some(renderer.create_offscreen_target());
+        }
+        let target = self.target.as_ref().expect("target was just ensured");
+        let Some(submission) =
+            renderer.render_to_view_with_readback(scene, &target.view, target.readback_copy())
+        else {
+            return false;
+        };
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        target
+            .readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        if renderer
+            .resources()
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .is_err()
+            || !matches!(receiver.recv(), Ok(Ok(())))
+        {
+            return false;
+        }
+        let width = target.size.width.0 as u32;
+        let height = target.size.height.0 as u32;
+        let format = renderer.target.format();
+        let mapped = target.readback.slice(..).get_mapped_range();
+        write(
+            &mapped,
+            width,
+            height,
+            target.padded_bytes_per_row,
+            format,
+        );
+        drop(mapped);
+        target.readback.unmap();
+        true
+    }
+}
+
 /// Surface-free renderer used by GPUI visual tests and benchmarks.
 pub struct WgpuHeadlessRenderer {
     renderer: WgpuRenderer,
