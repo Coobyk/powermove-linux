@@ -22,10 +22,10 @@ mod linux {
         key: u64,
     }
     impl OpenSheet {
-        pub fn present((sheet, _descriptions): SheetParts, _owner: &crate::platform::NSWindow, first: Option<&str>) -> Self {
+        pub fn present((sheet, _descriptions): SheetParts, owner: &crate::platform::NSWindow, first: Option<&str>) -> Self {
             let (tx, actions) = async_channel::unbounded();
             let seeded = sheet.values.lock().unwrap().clone();
-            let key = presenter::present(sheet.clone(), first, tx);
+            let key = presenter::present(sheet.clone(), owner.id(), first, tx);
             Self { sheet, seeded, actions, key }
         }
         pub fn use_sheet_keys(&self) {}
@@ -57,7 +57,7 @@ mod linux {
         }
     }
 
-    pub use presenter::{install, refresh};
+    pub use presenter::{install, open_sheet, raise, refresh};
 
     /// `#RGB` or `#RRGGBB`. Anything else leaves a well unseeded.
     pub fn hex_colour(hex: &str) -> Option<u32> {

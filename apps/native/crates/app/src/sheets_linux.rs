@@ -33,6 +33,9 @@ enum Msg {
 thread_local! {
     static CHANNEL: (async_channel::Sender<Msg>, async_channel::Receiver<Msg>) = async_channel::unbounded();
     static WINDOWS: RefCell<BTreeMap<u64, WindowHandle<SheetView>>> = RefCell::default();
+    /// The editor window each sheet still asking belongs to, from the moment
+    /// it is asked for until it is closed: what holds a quit (`lifecycle`).
+    static OWNERS: RefCell<BTreeMap<u64, String>> = RefCell::default();
     static NEXT: Cell<u64> = const { Cell::new(1) };
     static REFRESH_QUEUED: Cell<bool> = const { Cell::new(false) };
 }
@@ -43,8 +46,9 @@ fn send(msg: Msg) {
     });
 }
 
-pub(super) fn present(sheet: Sheet, first: Option<&str>, tx: async_channel::Sender<String>) -> u64 {
+pub(super) fn present(sheet: Sheet, owner: &str, first: Option<&str>, tx: async_channel::Sender<String>) -> u64 {
     let key = NEXT.with(|next| next.replace(next.get() + 1));
+    OWNERS.with(|o| o.borrow_mut().insert(key, owner.to_owned()));
     send(Msg::Present {
         key,
         sheet,
@@ -55,7 +59,25 @@ pub(super) fn present(sheet: Sheet, first: Option<&str>, tx: async_channel::Send
 }
 
 pub(super) fn close(key: u64) {
+    OWNERS.with(|o| o.borrow_mut().remove(&key));
     send(Msg::Close(key));
+}
+
+/// The sheet a quit waits on, the one asked for last, and the id of the
+/// editor window it belongs to.
+pub fn open_sheet() -> Option<(u64, String)> {
+    OWNERS.with(|o| newest(&o.borrow()))
+}
+
+fn newest(owners: &BTreeMap<u64, String>) -> Option<(u64, String)> {
+    owners.last_key_value().map(|(key, owner)| (*key, owner.clone()))
+}
+
+/// Brings sheet `key`'s window forward, over its editor.
+pub fn raise(key: u64, cx: &mut App) {
+    if let Some(handle) = WINDOWS.with(|w| w.borrow().get(&key).copied()) {
+        let _ = handle.update(cx, |_, window, _| window.activate());
+    }
 }
 
 /// Re-reads every open sheet's shared values (a controller wrote one).
@@ -602,5 +624,28 @@ mod tests {
         let full = sheet_height(&sheet, &tokens, &layout);
         sheet.show_row("fps", false);
         assert!(sheet_height(&sheet, &tokens, &layout) < full);
+    }
+}
+
+#[cfg(test)]
+mod quit_blocker_tests {
+    use super::*;
+
+    fn sheet() -> Sheet {
+        Sheet::default()
+    }
+
+    #[test]
+    fn a_sheet_holds_from_when_it_is_asked_for_until_it_closes() {
+        assert_eq!(open_sheet(), None);
+        let (tx, _rx) = async_channel::unbounded();
+        let first = present(sheet(), "editor-1", None, tx.clone());
+        assert_eq!(open_sheet(), Some((first, "editor-1".into())));
+        let second = present(sheet(), "editor-2", None, tx);
+        assert_eq!(open_sheet(), Some((second, "editor-2".into())), "the newest is in front");
+        close(second);
+        assert_eq!(open_sheet(), Some((first, "editor-1".into())));
+        close(first);
+        assert_eq!(open_sheet(), None);
     }
 }
