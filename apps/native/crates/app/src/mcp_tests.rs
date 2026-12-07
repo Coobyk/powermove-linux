@@ -2699,7 +2699,7 @@ fn a_script_makes_a_video_from_dropped_off_footage() {
     let script = format!(
         r#"const added = await pm.media.add({path}, {{ place: false }});
 const music = await pm.media.add({tone}, {{ place: false }});
-const [footage] = await pm.media.understand(added.asset, {{ transcript: false }});
+const [footage] = await pm.media.understand(added.asset, {{ transcript: false, shots: true }});
 const half = footage.duration / 2;
 const clips = await pm.timeline.assemble([{{ media: added.asset, in: 0, out: half }}, {{ media: added.asset, in: half, out: footage.duration }}]);
 const cut = await pm.timeline.cut([[0.2, 0.4]]);
