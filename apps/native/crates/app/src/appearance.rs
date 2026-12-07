@@ -79,10 +79,23 @@ fn apply_now(mode: Mode) {
     NSApplication::sharedApplication(mtm).setAppearance(appearance.as_deref());
 }
 
-/// GPUI's Linux backend currently follows the desktop appearance itself;
-/// there is no per-application override to defer.
+/// Linux: GPUI has no per-application appearance, so the shell holds the
+/// profile's scheme and consults it wherever a window's reported desktop
+/// appearance becomes a scheme; a change restyles every open window on the
+/// app's next turn, as AppKit's appearance change does on macOS.
 #[cfg(not(target_os = "macos"))]
-pub fn apply_later(_: Mode) {}
+pub fn apply_later(mode: Mode) {
+    pm_shell::set_appearance_override(scheme(mode));
+}
+
+#[cfg(not(target_os = "macos"))]
+fn scheme(mode: Mode) -> Option<pm_design::Scheme> {
+    match mode {
+        Mode::System => None,
+        Mode::Light => Some(pm_design::Scheme::Light),
+        Mode::Dark => Some(pm_design::Scheme::Dark),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -102,5 +115,14 @@ mod tests {
                 .insert("themeMode".into(), pm_model::Value::from(value));
             assert_eq!(Mode::of(&state), mode, "{value}");
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_modes_are_the_shells_forced_scheme() {
+        use pm_design::Scheme;
+        assert_eq!(super::scheme(Mode::System), None);
+        assert_eq!(super::scheme(Mode::Light), Some(Scheme::Light));
+        assert_eq!(super::scheme(Mode::Dark), Some(Scheme::Dark));
     }
 }

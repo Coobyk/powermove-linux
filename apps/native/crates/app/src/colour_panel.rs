@@ -218,12 +218,11 @@ pub fn choose(
     rx
 }
 
-/// Linux has no cross-desktop screen-colour loupe with this contract.
+/// The desktop's screen-colour picker (the XDG portal's loupe, else a
+/// standalone picker). `None` when the person cancels with Escape.
 #[cfg(not(target_os = "macos"))]
 pub fn sample() -> async_channel::Receiver<Option<String>> {
-    let (tx, rx) = async_channel::bounded(1);
-    let _ = tx.try_send(None);
-    rx
+    pm_shell::sample_screen_colour()
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -334,7 +334,7 @@ impl Render for QuickLook {
                     .py(px(3.))
                     .rounded(px(5.))
                     .bg(rgb(c.fill))
-                    .hover(|s| s.bg(rgb(c.hover)))
+                    .hover_style(|s| s.bg(rgb(c.hover)))
                     .cursor_pointer()
                     .child("Open")
                     .on_click(move |_, _, _| crate::linux::open_with_system(&path)),
