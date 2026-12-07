@@ -6,6 +6,7 @@ use crate::surfaces::sheet_layout::{
     SheetLayout,
     native::{Row, Sheet},
 };
+use gpui::accesskit::{Live, Role, Toggled};
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, SharedString,
@@ -182,12 +183,13 @@ impl SheetView {
         let mut order = Vec::new();
         let mut subscriptions = Vec::new();
         let values = sheet.values.lock().unwrap().clone();
-        let mut add = |id: &str, placeholder: &str, kind: TextKind, unit: &str, secure: bool, cx: &mut Context<Self>| {
+        let mut add = |id: &str, label: &str, placeholder: &str, kind: TextKind, unit: &str, secure: bool, cx: &mut Context<Self>| {
             let value = values.get(id).cloned().unwrap_or_default();
             let t = tokens.clone();
             let field = cx.new(|cx| {
                 let mut field = TextField::new(kind, placeholder, &value, t, window, cx);
                 field.set_secure(secure);
+                field.set_label(label);
                 if !unit.is_empty() {
                     field.set_unit(Some(unit.to_owned().into()));
                 }
@@ -211,14 +213,14 @@ impl SheetView {
                     } else {
                         TextKind::FormNumber
                     };
-                    add(id, label, kind, unit, *secure, cx)
+                    add(id, label, label, kind, unit, *secure, cx)
                 }
                 Row::Pair { ids, unit, .. } => {
                     for (id, sub) in ids {
-                        add(id, sub, TextKind::FormNumber, unit, false, cx)
+                        add(id, sub, sub, TextKind::FormNumber, unit, false, cx)
                     }
                 }
-                Row::Swatch { id, .. } => add(id, "#RRGGBB", TextKind::Form, "", false, cx),
+                Row::Swatch { id, label } => add(id, label, "#RRGGBB", TextKind::Form, "", false, cx),
                 _ => {}
             }
         }
@@ -340,7 +342,7 @@ impl SheetView {
             .child(div().w(px(self.layout.value_column as f32)).child(control))
     }
 
-    fn popup(&self, id: &str, cx: &mut Context<Self>) -> gpui::Div {
+    fn popup(&self, id: &str, label: &str, cx: &mut Context<Self>) -> gpui::Div {
         let t = &self.tokens;
         let Some(control) = self.sheet.controls.get(id).cloned() else {
             return div();
@@ -354,6 +356,11 @@ impl SheetView {
         let mut column = div().flex().flex_col().child(
             div()
                 .id(SharedString::from(format!("popup-{id}")))
+                .role(Role::ComboBox)
+                .aria_label(SharedString::from(if label.is_empty() { title.clone() } else { label.to_owned() }))
+                .aria_value(SharedString::from(title.clone()))
+                .aria_expanded(open)
+                .aria_disabled(!enabled)
                 .h(field)
                 .px(px(t.metrics.gap))
                 .flex()
@@ -374,6 +381,9 @@ impl SheetView {
         );
         if open {
             let mut list = div()
+                .id(SharedString::from(format!("popup-{id}-list")))
+                .role(Role::ListBox)
+                .aria_label(SharedString::from(label.to_owned()))
                 .flex()
                 .flex_col()
                 .rounded(px(t.metrics.control_radius))
@@ -390,6 +400,9 @@ impl SheetView {
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("popup-{id}-{index}")))
+                        .role(Role::ListBoxOption)
+                        .aria_label(SharedString::from(item.clone()))
+                        .aria_selected(index == selected)
                         .h(field)
                         .px(px(t.metrics.gap))
                         .flex()
@@ -410,7 +423,7 @@ impl SheetView {
         column
     }
 
-    fn row(&self, row: &Row, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn row(&self, index: usize, row: &Row, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         if row.id().is_some_and(|id| self.sheet.hidden(id)) {
             return None;
         }
@@ -418,11 +431,17 @@ impl SheetView {
         let field = |id: &str| self.fields.get(id).cloned();
         Some(match row {
             Row::Line { text, size, rgb: ink } => div()
+                .id(("sheet-line", index))
+                .role(Role::Label)
+                .aria_label(SharedString::from(text.stringValue()))
                 .text_size(px(*size as f32))
                 .text_color(rgb(*ink))
                 .child(SharedString::from(text.stringValue()))
                 .into_any_element(),
             Row::Heading(text) => div()
+                .id(("sheet-heading", index))
+                .role(Role::Heading)
+                .aria_label(SharedString::from(text.clone()))
                 .pt(px(t.metrics.gap))
                 .text_color(rgb(t.colors.secondary))
                 .child(SharedString::from(text.clone()))
@@ -479,6 +498,10 @@ impl SheetView {
                     label,
                     div()
                         .id(SharedString::from(format!("toggle-{id}")))
+                        .role(Role::CheckBox)
+                        .aria_label(SharedString::from(label.clone()))
+                        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                        .aria_disabled(!enabled)
                         .size(px(self.layout.field as f32 * 0.8))
                         .rounded(px(t.metrics.control_radius))
                         .flex()
@@ -498,7 +521,7 @@ impl SheetView {
                 .into_any_element()
             }
             Row::Popup { id, label } => {
-                let popup = self.popup(id, cx);
+                let popup = self.popup(id, label, cx);
                 if label.is_empty() {
                     popup.into_any_element()
                 } else {
@@ -527,6 +550,9 @@ impl SheetView {
             footer = footer.child(
                 div()
                     .id(SharedString::from(format!("button-{id}")))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(spec.label.clone()))
+                    .aria_disabled(!enabled)
                     .h(px(self.layout.field as f32))
                     .px(px(t.metrics.gap * 2.))
                     .flex()
@@ -548,7 +574,7 @@ impl SheetView {
 impl Render for SheetView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.tokens.clone();
-        let rows: Vec<_> = self.sheet.rows.clone().iter().filter_map(|row| self.row(row, cx)).collect();
+        let rows: Vec<_> = self.sheet.rows.clone().iter().enumerate().filter_map(|(index, row)| self.row(index, row, cx)).collect();
         let (message, message_ink) = self.sheet.footer_message();
         div()
             .id("sheet")
@@ -569,6 +595,9 @@ impl Render for SheetView {
             .font_family(pm_design::TEXT_FONT)
             .child(
                 div()
+                    .id("sheet-title")
+                    .role(Role::Heading)
+                    .aria_label(SharedString::from(self.sheet.title.clone()))
                     .text_size(px(t.typography.title))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(SharedString::from(self.sheet.title.clone())),
@@ -576,7 +605,15 @@ impl Render for SheetView {
             .children(rows)
             .child(div().flex_1())
             .when(!message.is_empty(), |d| {
-                d.child(div().text_color(rgb(message_ink)).child(SharedString::from(message)))
+                d.child(
+                    div()
+                        .id("sheet-message")
+                        .role(Role::Status)
+                        .aria_live(Live::Polite)
+                        .aria_label(SharedString::from(message.clone()))
+                        .text_color(rgb(message_ink))
+                        .child(SharedString::from(message)),
+                )
             })
             .child(self.buttons(cx))
     }
