@@ -367,6 +367,7 @@ fn every_seeded_effect_adds_through_the_kernel_and_draws_in_the_viewer_path() {
     assert_eq!(seeded.len(), 48);
     let mut changed = Vec::new();
     let mut failed = Vec::new();
+    let mut drift = Vec::new();
     for entry in seeded {
         let p = kernel.published("synthetic").unwrap();
         let version = entry.definition.get("version").cloned();
@@ -403,7 +404,14 @@ fn every_seeded_effect_adds_through_the_kernel_and_draws_in_the_viewer_path() {
                 select: None,
             },
         );
-        if draw(&mut headless, &kernel) != plain {
+        let drawn = draw(&mut headless, &kernel);
+        let off = drawn
+            .iter()
+            .zip(plain.iter())
+            .flat_map(|(a, b)| a.iter().zip(b.iter()).map(|(x, y)| f64::from((x - y).abs())))
+            .fold(0f64, f64::max);
+        drift.push((entry.id.clone(), off));
+        if drawn != plain {
             changed.push(entry.id.clone());
         } else if let Some(failure) = headless.definition_failure() {
             failed.push(format!("{}: {failure}", entry.id));
@@ -439,11 +447,14 @@ fn every_seeded_effect_adds_through_the_kernel_and_draws_in_the_viewer_path() {
         );
     }
     // A neutral grade is an identity: the grading tools at their defaults
-    // leave the picture exactly as it was.
+    // leave the picture exactly as it was. Off macOS the software Vulkan
+    // rasterizer may round its half-float pass by one step (2^-11).
+    let tolerance = if cfg!(target_os = "macos") { 0. } else { 1. / 2048. };
     for id in ["colorWheels", "colorCurves"] {
+        let off = drift.iter().find(|(d, _)| d == id).map_or(0., |(_, off)| *off);
         assert!(
-            !changed.iter().any(|c| c == id),
-            "{id} changed the picture at its defaults"
+            off <= tolerance,
+            "{id} changed the picture at its defaults (by {off})"
         );
     }
 }

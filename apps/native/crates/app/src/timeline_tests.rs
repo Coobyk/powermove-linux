@@ -5706,7 +5706,12 @@ fn g6_pointer_split_in_both_modes_is_one_undo_and_stays_selected(cx: &mut TestAp
         assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.model().index.layers.len()), if all { 5 } else { 4 });
         assert_eq!(s.out_of("b"), if all { 1. } else { 2. });
         assert_eq!(s.out_of("c"), 2., "locked layer stays intact");
-        if all { assert!(s.recorder.reports.borrow().iter().any(|r| r.contains("Locked"))); }
+        if all {
+            assert!(
+                s.recorder.effects.borrow().iter().any(|e| matches!(e, HostEffect::LockedStrip { layer, .. } if layer == "c")),
+                "{mode}: the locked layer is flagged"
+            );
+        }
         if mode == "tracks" {
             s.surface.read_with(&s.vcx, |t, _| {
                 let model = t.model();
