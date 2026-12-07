@@ -401,6 +401,34 @@ fn text_position(
     None
 }
 
+/// Publishes `text` as AccessKit text runs under the builder's node, with
+/// the selection `(anchor, focus)` in characters, so AT-SPI clients get the
+/// Text interface (characters, words, caret and selection). Returns the runs'
+/// ids, to map a screen reader's text positions back.
+pub(crate) fn publish_text_runs(
+    builder: &mut gpui::A11ySubtreeBuilder,
+    text: &str,
+    selection: (usize, usize),
+) -> Vec<gpui::accesskit::NodeId> {
+    let runs = text_runs(text);
+    let ids: Vec<_> = (0..runs.len()).map(|i| builder.synthetic_node_id(i)).collect();
+    for (run, id) in runs.iter().zip(&ids) {
+        let mut node = gpui::accesskit::Node::new(Role::TextRun);
+        node.set_value(run.text.clone());
+        node.set_character_lengths(run.character_lengths.clone());
+        node.set_word_starts(run.word_starts.clone());
+        builder.push_child(*id, node);
+    }
+    if let (Some(anchor), Some(focus)) =
+        (text_position(&runs, &ids, selection.0), text_position(&runs, &ids, selection.1))
+    {
+        builder
+            .parent_node()
+            .set_text_selection(gpui::accesskit::TextSelection { anchor, focus });
+    }
+    ids
+}
+
 /// The character index of byte offset `byte` in `text`.
 fn utf8_char_index(text: &str, byte: usize) -> usize {
     text[..byte].chars().count()
@@ -832,7 +860,7 @@ impl Render for TextField {
             self.value.clone().into()
         };
         let (entity, input_focus) = (cx.entity(), self.focus.clone());
-        let runs = text_runs(&spoken);
+        let runs = spoken.to_string();
         let run_ids = self.run_ids.clone();
         let caret = {
             let at = utf8_char_index(&self.value, self.cursor.min(self.value.len()));
@@ -845,24 +873,7 @@ impl Render for TextField {
             .aria_value(spoken)
             .aria_placeholder(self.placeholder.clone())
             .a11y_synthetic_children(move |builder| {
-                // The text as AccessKit runs, so AT-SPI clients get the Text
-                // interface (characters, words, caret and selection).
-                let ids: Vec<_> = (0..runs.len()).map(|i| builder.synthetic_node_id(i)).collect();
-                for (run, id) in runs.iter().zip(&ids) {
-                    let mut node = gpui::accesskit::Node::new(Role::TextRun);
-                    node.set_value(run.text.clone());
-                    node.set_character_lengths(run.character_lengths.clone());
-                    node.set_word_starts(run.word_starts.clone());
-                    builder.push_child(*id, node);
-                }
-                *run_ids.borrow_mut() = ids.clone();
-                if let (Some(anchor), Some(focus)) =
-                    (text_position(&runs, &ids, caret.0), text_position(&runs, &ids, caret.1))
-                {
-                    builder
-                        .parent_node()
-                        .set_text_selection(gpui::accesskit::TextSelection { anchor, focus });
-                }
+                *run_ids.borrow_mut() = publish_text_runs(builder, &runs, caret);
             })
             .on_a11y_action(gpui::accesskit::Action::SetTextSelection, {
                 let entity = entity.clone();

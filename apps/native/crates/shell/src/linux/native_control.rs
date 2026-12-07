@@ -520,9 +520,14 @@ impl Render for NativeControl {
                 }
             }
             Kind::Search | Kind::Text => {
+                let text = self.value.as_str().unwrap_or_default().to_owned();
+                let end = text.chars().count();
                 base = base
                     .aria_placeholder(self.placeholder.clone())
-                    .aria_value(self.value.as_str().unwrap_or_default().to_owned())
+                    .aria_value(text.clone())
+                    .a11y_synthetic_children(move |builder| {
+                        crate::text::publish_text_runs(builder, &text, (end, end));
+                    })
             }
             Kind::Push | Kind::PopupTrigger | Kind::Well => {}
         }
