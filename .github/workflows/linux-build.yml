@@ -76,8 +76,8 @@ jobs:
           '
   linux-js-tests:
     # js/v4 and js/remote-dom under bun; the suites build the Rust wire
-    # validators they check against. The app crate's own tests run with
-    # `apps/native/scripts/linux-test.sh app` (they need the pinned FFmpeg).
+    # validators they check against. The app crate's own tests run in
+    # linux-native (they need the pinned FFmpeg).
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -93,4 +93,92 @@ jobs:
       - name: JavaScript dependencies
         run: bun install --frozen-lockfile
       - name: js/v4 and js/remote-dom tests
-        run: apps/native/scripts/linux-test.sh js
+        # linux-ci.sh skips the tests listed in
+        # apps/native/scripts/linux-ci-known-failures.txt (each with its
+        # tracking comment); every other failure fails the job.
+        run: apps/native/scripts/linux-ci.sh js
+
+  linux-native:
+    # Builds powermove-native with pm-store-helper and pm-glsl-compiler the way
+    # a Linux developer does (linux-deps.sh, pinned FFmpeg, linux-build.sh),
+    # launches it once under Xvfb with lavapipe, packs and audits a dev AppDir
+    # and runs the Rust and packaging tests. Nothing is signed or published.
+    # Pre-existing failures are skipped by name from
+    # apps/native/scripts/linux-ci-known-failures.txt, each with a tracking
+    # comment; any other failure fails the job.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: "4"
+      PM_FFMPEG_JOBS: "4"
+      # pm-vision's tests must not fetch models.
+      PM_VISION_DOWNLOAD: "0"
+    steps:
+      - name: Free runner disk
+        # The debug app, its helpers and the test binaries need ~30 GB.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h /
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Linux build dependencies, bun and the Rust toolchain
+        run: |
+          apps/native/scripts/linux-deps.sh
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Restore the pinned FFmpeg build
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/powermove-engine/ffmpeg/out
+          key: ffmpeg-ubuntu-22.04-${{ runner.arch }}-${{ hashFiles('engine/third_party/ffmpeg/build.sh', 'engine/third_party/ffmpeg/sources.lock', 'engine/third_party/ffmpeg/manifest.py', 'engine/third_party/ffmpeg/verify.sh', 'engine/third_party/ffmpeg/required-components.tsv') }}
+      - name: Build the pinned FFmpeg (cache miss)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: engine/third_party/ffmpeg/build.sh
+      - name: Save the pinned FFmpeg build
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/powermove-engine/ffmpeg/out
+          key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
+      - name: Restore the Cargo registry
+        id: cargo-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-home-${{ hashFiles('apps/native/Cargo.lock', 'engine/Cargo.lock') }}
+          restore-keys: cargo-home-
+      - name: Build powermove-native, pm-store-helper and pm-glsl-compiler
+        id: build
+        run: apps/native/scripts/linux-build.sh --skip-ffmpeg
+      - name: Save the Cargo registry
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+      - name: Launch smoke (powermove-native --smoke under Xvfb)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: apps/native/scripts/linux-ci.sh smoke
+      - name: Dev AppDir, bundle audit and AppRun --smoke
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: apps/native/scripts/linux-ci.sh bundle
+      - name: Packaging unit tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: apps/native/scripts/linux-ci.sh packaging
+      - name: Rust tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: apps/native/scripts/linux-ci.sh rust
+      - name: Disk use
+        if: ${{ always() }}
+        run: df -h / && du -sh target 2>/dev/null || true

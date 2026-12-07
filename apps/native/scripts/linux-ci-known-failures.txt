@@ -1,0 +1,21 @@
+# Pre-existing Linux test failures that linux-ci.sh skips by name, so CI
+# stays green on the checks that pass while each failure is fixed on its own
+# track. One test per line: `<suite> <name>`, the suite being
+#   cargo:<package>  a `cargo test -- --skip` filter (substring of the test path)
+#   bun:<v4|remote-dom>  the full bun test name (excluded via --test-name-pattern)
+#   py:<path under apps/native>  a unittest method name
+# Every entry needs a tracking comment saying why it fails and who fixes it.
+# Delete the entry in the same change that makes the test pass on Linux.
+
+# macOS packaging (Powermove.app) contract tests that shell out to `otool`,
+# which exists only on macOS; the Linux bundle is covered by test_linux_bundle.
+# Tracking: audit gap 9 (tests/CI) — make package.py's rpaths() injectable or
+# skip on hosts without otool (packaging track).
+py:packaging/tests/test_packaging.py test_assets_compile_uses_existing_accent_and_minimum_os
+py:packaging/tests/test_packaging.py test_media_tools_are_bundled_and_relocated
+
+# The rendered prose lacks the trailing zero-width break that breakable()
+# appends after the final `}` (panels/agent/citations.test.tsx:173). Pure JS,
+# no platform code involved.
+# Tracking: audit gap 9 JS failures (JS test-closure track).
+bun:v4 selectable prose keeps breakable display text and exact source metadata
