@@ -272,7 +272,7 @@ mod linux_impl {
                                 layer.note_consumer_copy(host.take_viewer_share_copied());
                                 layer.take_shared_frame().map(|frame| {
                                     v.viewer_layer_generation = frame.generation;
-                                    host.set_viewer_shared_frame(Box::new(SharedViewer(frame)));
+                                    host.set_viewer_shared_frame(Box::new(super::SharedViewer(frame)));
                                 })
                             };
                             if shared.is_some() {
