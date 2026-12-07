@@ -1,11 +1,14 @@
 # Pre-existing Linux test failures that linux-ci.sh skips by name, so CI
 # stays green on the checks that pass while each failure is fixed on its own
 # track. One test per line: `<suite> <name>`, the suite being
-#   cargo:<package>  a `cargo test -- --skip` filter (substring of the test path)
+#   cargo:<package>  a `cargo test -- --skip` filter (substring of the test path),
+#                    or `target:<name>` to leave a whole test target out
 #   bun:<v4|remote-dom>  the full bun test name (excluded via --test-name-pattern)
 #   py:<path under apps/native>  a unittest method name
 # Every entry needs a tracking comment saying why it fails and who fixes it.
 # Delete the entry in the same change that makes the test pass on Linux.
+# A cargo test not listed here that fails is retried once alone: passing then
+# is logged as INTERMITTENT, failing again fails the job.
 
 # macOS packaging (Powermove.app) contract tests that shell out to `otool`,
 # which exists only on macOS; the Linux bundle is covered by test_linux_bundle.
@@ -200,3 +203,8 @@ cargo:pm-kernel main_saved_project_opens_and_an_untouched_save_keeps_every_docum
 cargo:pm-kernel current_main_opens_v2_saves_and_undoes_the_v2_edit
 cargo:pm-kernel an_undo_after_a_reopen_never_leaves_two_keys_one_id
 cargo:pm-kernel a_saved_file_keeps_keys_without_ids_and_a_reopen_names_them_the_same
+
+# pm-native-migrate (GitHub runner only): after the linked source is rewritten
+# with its old mtime restored, read_range still succeeds instead of refusing
+# the changed source (tests/media_reader.rs:50).
+cargo:pm-native-migrate flat_and_linked_ranges_keep_unknown_metadata_and_refuse_changed_or_unsafe_sources

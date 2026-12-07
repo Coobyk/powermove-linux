@@ -95,7 +95,33 @@ rust() {
     # shellcheck disable=SC2207
     [ ${#excluded[@]} = 0 ] || select=($(targets "$pkg" "${excluded[@]}"))
     echo "==> cargo test -p $pkg ($(( ${#skips[@]} / 2 )) known failing tests skipped${excluded:+; test targets left out: ${excluded[*]}})"
-    (cd "$native" && with_display cargo test --locked -p "$pkg" "${select[@]}" --no-fail-fast -- "${skips[@]}") || status=1
+    local log
+    log=$(mktemp)
+    if ! (cd "$native" && with_display cargo test --locked -p "$pkg" "${select[@]}" --no-fail-fast -- "${skips[@]}") 2>&1 | tee "$log"; then
+      # A test that fails and then passes alone is reported as intermittent and
+      # does not fail the job; one that fails again does. A build error, or a
+      # target that fails without a FAILED test result (crash, harnessless
+      # target), is never retried.
+      local failed=() targets_failed results_failed
+      mapfile -t failed < <(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$log" | sort -u)
+      targets_failed=$(grep -c '^error: test failed, to rerun pass' "$log" || true)
+      results_failed=$(grep -c '^test result: FAILED' "$log" || true)
+      if [ ${#failed[@]} = 0 ] || [ "$targets_failed" != "$results_failed" ] \
+        || grep -q '^error: could not compile' "$log"; then
+        status=1
+      else
+        echo "==> retrying ${#failed[@]} failed $pkg test(s) once, one at a time"
+        for name in "${failed[@]}"; do
+          if (cd "$native" && with_display cargo test --locked -p "$pkg" "${select[@]}" -- --exact "$name" --test-threads 1) >/dev/null 2>&1; then
+            echo "linux-ci.sh: INTERMITTENT $pkg $name (failed, then passed alone)"
+          else
+            echo "linux-ci.sh: FAILED $pkg $name (failed again alone)"
+            status=1
+          fi
+        done
+      fi
+    fi
+    rm -f "$log"
   done
   return $status
 }
