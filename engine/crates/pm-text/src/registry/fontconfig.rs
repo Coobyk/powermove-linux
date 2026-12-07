@@ -95,7 +95,61 @@ fn load_database() -> fontdb::Database {
     for path in crate::system_fonts::process_registered_files() {
         let _ = db.load_font_file(path);
     }
+    use_installed_generics(&mut db);
     db
+}
+
+/// fontdb's generic families default to Arial, Times New Roman and Courier
+/// New, which a Linux system may not have: each generic becomes the family
+/// fontconfig picks for it, else the first installed of the usual ones.
+fn use_installed_generics(db: &mut fontdb::Database) {
+    use fontdb::Family;
+    let installed = |db: &fontdb::Database, name: &str| {
+        db.faces().any(|face| face.families.iter().any(|(n, _)| n == name))
+    };
+    let matched = |generic: &str| {
+        std::process::Command::new("fc-match")
+            .args(["-f", "%{family[0]}", generic])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+    };
+    let generics: [(Family<'_>, &str, &[&str]); 3] = [
+        (
+            Family::SansSerif,
+            "sans-serif",
+            &["Liberation Sans", "DejaVu Sans", "Noto Sans", "Cantarell", "Ubuntu"],
+        ),
+        (
+            Family::Serif,
+            "serif",
+            &["Liberation Serif", "DejaVu Serif", "Noto Serif"],
+        ),
+        (
+            Family::Monospace,
+            "monospace",
+            &["Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono", "Ubuntu Mono"],
+        ),
+    ];
+    for (generic, name, usual) in generics {
+        if installed(db, db.family_name(&generic)) {
+            continue;
+        }
+        let Some(family) = matched(name)
+            .filter(|f| installed(db, f))
+            .or_else(|| usual.iter().find(|f| installed(db, f)).map(|f| f.to_string()))
+        else {
+            continue;
+        };
+        match generic {
+            Family::SansSerif => db.set_sans_serif_family(family),
+            Family::Serif => db.set_serif_family(family),
+            _ => db.set_monospace_family(family),
+        }
+    }
 }
 
 impl FontconfigRegistry {
