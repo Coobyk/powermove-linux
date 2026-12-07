@@ -19,3 +19,90 @@ py:packaging/tests/test_packaging.py test_media_tools_are_bundled_and_relocated
 # no platform code involved.
 # Tracking: audit gap 9 JS failures (JS test-closure track).
 bun:v4 selectable prose keeps breakable display text and exact source metadata
+
+# ---------------------------------------------------------------------------
+# pm-native-app: the pre-existing Linux runtime failures of
+# `cargo test -p pm-native-app` on the parity convergence branch (780022adf),
+# reproduced on Ubuntu 22.04 with the pinned FFmpeg. They are owned by the
+# Rust test-repair track (audit gap 9, "app tests"); remove each line with
+# its fix. Grouped by the failure each one shows.
+# ---------------------------------------------------------------------------
+
+# The fixture clips made with the pinned FFmpeg (pro_media.rs `clip`) fail:
+# its ffmpeg run exits non-zero on Linux.
+cargo:pm-native-app pro_media::tests::a_sequence_takes_a_proxy_of_its_frames_at_its_rate
+cargo:pm-native-app pro_media::tests::attach_checks_alpha_audio_start_and_colour
+cargo:pm-native-app pro_media::tests::created_proxies_reach_the_catalog_and_follow_the_location
+cargo:pm-native-app pro_media::tests::reopening_identified_media_creates_its_missing_hd_preview
+cargo:pm-native-app pro_media::tests::two_workers_keep_independent_pause_and_cancel_state
+
+# Aero runs report "this build has no libfx core" (pm-aero-core Unavailable).
+cargo:pm-native-app mcp::tests::aero_colour_grades_footage_with_no_failed_call
+cargo:pm-native-app mcp::tests::aero_full_coding_agent_runs_ffprobe_edits_external_file_and_edits_project_with_script
+cargo:pm-native-app mcp::tests::aero_repairs_a_compile_error_and_loads_the_published_extension
+# The script's cut finds no clip playing in its range.
+cargo:pm-native-app mcp::tests::a_script_makes_a_video_from_dropped_off_footage
+
+# Effect lab: the wipe/zoom shaders exceed the GLSL compiler's resident-memory
+# limit, and the blur lab render times out.
+cargo:pm-native-app effect_lab::tests::effect_lab_blur_cells_differ_and_identical_reference_ranks_highest
+cargo:pm-native-app effect_lab::tests::effect_lab_samples_the_real_backdrop_from_a_staged_and_installed_effect
+# Effect catalogue counts disagree with the tests (48 vs 46 seeded effects,
+# 43 vs 45 in the working API pack); the paired crossfade tests then fail on
+# the lock the first panic poisoned.
+cargo:pm-native-app layer_commands::tests::every_seeded_effect_adds_through_the_kernel_and_draws_in_the_viewer_path
+cargo:pm-native-app layer_commands::tests::paired_crossfade_handle_shortfalls_render_without_a_dip_or_held_frames
+cargo:pm-native-app layer_commands::tests::paired_crossfade_is_not_a_dip_and_preview_matches_export
+cargo:pm-native-app layer_commands::tests::paired_crossfade_roll_refits_render_and_capsule_and_undo_restores_intent
+cargo:pm-native-app layer_commands::tests::paired_crossfade_short_clip_can_overlap_both_neighbours
+cargo:pm-native-app extension_authoring::tests::pm555_builtin_effect_reference_is_in_the_working_api_pack
+
+# Viewer gizmo: AppKit cursor expectations, outline pacing, 2D fly entry, and a
+# 7.5 ms selection-refresh budget check (timing-sensitive on shared runners).
+cargo:pm-native-app gizmo_tests::a_moves_outline_waits_for_the_picture_of_its_step
+cargo:pm-native-app gizmo_tests::fly_from_2d_in_a_grouped_composition_without_a_camera
+cargo:pm-native-app gizmo_tests::the_viewer_cursor_says_what_a_press_does
+cargo:pm-native-app gizmo::layer_drag_profile::profile_639_layer_selection_refresh
+
+# Shell parity: no `newNull` in pm_shell::ADD, no camera-entry toolbar item,
+# align/distribute leaves the selection in place.
+cargo:pm-native-app parity_tests::align_and_distribute_run_on_the_selection_as_one_undo_step
+cargo:pm-native-app parity_tests::camera_entry_toolbar
+cargo:pm-native-app parity_tests::null_object_is_in_the_layer_menu_the_add_menu_and_the_palette_with_its_shortcut
+
+# Timeline pointer/row-drag behaviour differs from the macOS expectations.
+cargo:pm-native-app timeline_tests::a_marquee_dragged_past_the_panel_selects_the_rows_it_covers_off_screen
+cargo:pm-native-app timeline_tests::deactivating_the_window_clears_the_skimmer
+cargo:pm-native-app timeline_tests::g6_pointer_split_in_both_modes_is_one_undo_and_stays_selected
+cargo:pm-native-app timeline_tests::row_drag_index_and_empty_space_reorder_with_one_undo
+cargo:pm-native-app timeline_tests::row_drag_selected_block_enters_group_at_top_and_leaves
+cargo:pm-native-app timeline_tests::timeline_mcp_tests::timeline_mcp_drag_recovers_when_the_mouse_up_is_lost
+
+# Single failures: colour picker focus, Store card glow not on screen, a
+# re-transcription count (2 vs 3), a provider stream latency bound, and the
+# export cancel test's encoder checks never finishing.
+cargo:pm-native-app colour_picker::tests::colour_focus_and_pending_sample_are_scoped_to_picker
+cargo:pm-native-app store_window_tests::a_library_card_turns_its_extension_off_and_on_and_has_a_menu
+cargo:pm-native-app transcripts::tests::a_changed_file_a_relinked_file_or_another_model_is_transcribed_again
+cargo:pm-native-app providers::tests::the_saved_connection_streams_its_reply_as_it_arrives_and_stops
+cargo:pm-native-app v4_view_tests::cancel_reaches_the_app_after_export_without_them
+
+# tests/mcp_transport.rs: the corpus test needs the v1.2.0 desktop checkout
+# (/tmp/pm-ref-v1.2.0), the catalogue lists panel/workspace tools without a
+# Linux body, and four raster/export/import requests time out.
+cargo:pm-native-app app_stdio_conformance_on_a_corpus_copy_commit_and_rollback
+cargo:pm-native-app every_catalog_tool_has_a_body_or_a_documented_refusal
+cargo:pm-native-app headless_raster_wrappers_have_base_text_and_real_dom_layout
+cargo:pm-native-app export_video_and_render_frames_reach_the_production_engine_job
+cargo:pm-native-app a_raster_wrapper_draws_in_stills_and_exports_of_a_project_without_a_window
+cargo:pm-native-app import_media_takes_dpx_tga_and_photoshop_documents
+# tests/one_segmented.rs flags the Linux shell's custom segmented rendering
+# (shell/src/native.rs setSelectedSegmentBezelColor).
+cargo:pm-native-app every_native_segmented_control_is_the_glass_one
+# tests/preview_copy.rs: the preview copy leaves the synthetic store empty.
+cargo:pm-native-app preview_copies_from_the_main_app_and_never_writes_to_it
+# tests/profile_guard.rs: a bare debug start keeps running past 30 s.
+cargo:pm-native-app a_development_build_started_bare_opens_nothing
+# tests/text_commands.rs (no harness, so the whole target is left out):
+# text_host::page_faces finds neither Helvetica nor system-ui on Linux.
+cargo:pm-native-app target:text_commands

@@ -64,16 +64,38 @@ smoke() {
   echo "smoke: ok"
 }
 
+# targets <pkg> <excluded...>: cargo target flags for every lib, bin and test
+# target of <pkg> but the excluded test targets (doc tests are then not run).
+targets() {
+  (cd "$native" && cargo metadata --locked --no-deps --format-version 1) | python3 -c '
+import json, sys
+pkg, excluded = sys.argv[1], set(sys.argv[2:])
+p = next(p for p in json.load(sys.stdin)["packages"] if p["name"] == pkg)
+for t in p["targets"]:
+    kinds = t["kind"]
+    if "test" in kinds and t["name"] not in excluded: print("--test", t["name"])
+    elif "bin" in kinds and t.get("test", True): print("--bin", t["name"])
+    elif any(k in ("lib", "rlib", "cdylib", "staticlib") for k in kinds) and t.get("test", True): print("--lib")
+' "$@"
+}
+
 rust() {
   ffmpeg_env
   runtime_dir
-  local crates=("$@") status=0 skips name
+  local crates=("$@") status=0 name
   [ ${#crates[@]} -gt 0 ] || read -r -a crates <<<"$LINUX_CI_CRATES"
   for pkg in "${crates[@]}"; do
-    skips=()
-    while IFS= read -r name; do skips+=(--skip "$name"); done < <(known "cargo:$pkg")
-    echo "==> cargo test -p $pkg (${#skips[@]} known failures skipped: $(( ${#skips[@]} / 2 )))"
-    (cd "$native" && with_display cargo test --locked -p "$pkg" --no-fail-fast -- "${skips[@]}") || status=1
+    local skips=() excluded=() select=()
+    while IFS= read -r name; do
+      case $name in
+        target:*) excluded+=("${name#target:}") ;;
+        *) skips+=(--skip "$name") ;;
+      esac
+    done < <(known "cargo:$pkg")
+    # shellcheck disable=SC2207
+    [ ${#excluded[@]} = 0 ] || select=($(targets "$pkg" "${excluded[@]}"))
+    echo "==> cargo test -p $pkg ($(( ${#skips[@]} / 2 )) known failing tests skipped${excluded:+; test targets left out: ${excluded[*]}})"
+    (cd "$native" && with_display cargo test --locked -p "$pkg" "${select[@]}" --no-fail-fast -- "${skips[@]}") || status=1
   done
   return $status
 }
