@@ -54,7 +54,8 @@ jobs:
             -p pm-transcribe \
             -p pm-aero-core \
             -p pm-aero-eval \
-            -p pm-vision
+            -p pm-vision \
+            -p pm-ocr
       - name: pm-vision unit tests (no model download)
         working-directory: apps/native
         env:
@@ -69,6 +70,15 @@ jobs:
           cargo test --locked -p pm-transcribe --lib
           PM_TRANSCRIBE_RUNTIME="$rt" cargo test --locked -p pm-transcribe --test speech \
             -- --ignored the_runtime_loads_and_refuses_a_missing_model
+      - name: pm-ocr reads captions back through Tesseract
+        working-directory: apps/native
+        env:
+          PM_OCR_REQUIRE: "1"
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng ffmpeg
+          tesseract --version
+          cargo test --locked --release -p pm-ocr
       - name: macos-haptics is a no-op off macOS
         run: |
           node -e '

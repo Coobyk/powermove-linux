@@ -152,6 +152,17 @@ pub(crate) fn same_word(a: &str, b: &str) -> bool {
     }
     row[b.len()] <= 1
 }
+/// Why text in frames can't be read on this machine (off macOS, no
+/// Tesseract with English); `None` when it can. Then the captions are not
+/// read back: a file is not failed for a reader that isn't there.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn unreadable() -> Option<&'static str> {
+    crate::text_reader_linux::unavailable()
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn unreadable() -> Option<&'static str> {
+    None
+}
 #[cfg(not(target_os = "macos"))]
 fn read(pixels: &[u8], w: u32, h: u32) -> Vec<(String, [f64; 4])> {
     crate::text_reader_linux::lines(pixels, w, h)
@@ -317,6 +328,9 @@ pub fn check(path: &std::path::Path, cues: &[Expected], size: (u32, u32)) -> Opt
     if cues.is_empty() || size.0 == 0 || size.1 == 0 {
         return None;
     }
+    if let Some(why) = unreadable() {
+        return Some(json!({"ok": true, "checked": 0, "seen": 0, "findings": [], "why": why}));
+    }
     // Recognition needs no more than about 1280 px on the long side.
     let k = (1280. / f64::from(size.0.max(size.1))).min(1.);
     let even = |v: u32| (((f64::from(v) * k) / 2.).round().max(8.) as u32) * 2;
@@ -351,8 +365,11 @@ pub fn check(path: &std::path::Path, cues: &[Expected], size: (u32, u32)) -> Opt
 }
 
 /// The note the person (and the agent) is told with the file when captions
-/// that should show are missing from it.
+/// that should show are missing from it, or could not be read back.
 pub fn note(result: &Value) -> Option<String> {
+    if let Some(why) = result["why"].as_str() {
+        return Some(format!("Captions in the file were not checked: {why}."));
+    }
     let findings = result["findings"].as_array()?;
     let first = findings.first()?;
     Some(format!(
@@ -393,6 +410,17 @@ mod tests {
         assert_eq!(spread.len(), SAMPLES);
         assert_eq!(spread[0].text, "cue 0");
         assert_eq!(spread[SAMPLES - 1].text, "cue 19");
+    }
+
+    #[test]
+    fn captions_not_read_back_are_said_unchecked_not_missing() {
+        let unread = json!({"ok": true, "checked": 0, "seen": 0, "findings": [],
+            "why": "there is no `tesseract` command (install tesseract-ocr)"});
+        assert_eq!(
+            note(&unread).as_deref(),
+            Some("Captions in the file were not checked: there is no `tesseract` command (install tesseract-ocr).")
+        );
+        assert_eq!(note(&json!({"ok": true, "checked": 2, "seen": 2, "findings": []})), None);
     }
 
     #[test]

@@ -155,9 +155,11 @@ notify-rust = "4"
 futures-lite = "2"
 x11rb = { version = "0.13.1", features = ["xinput", "xfixes"] }
 
-# Vision's face and upper-body requests off macOS.
+# Vision's face and upper-body requests off macOS, and its text through
+# Tesseract.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 pm-vision = { path = "../vision" }
+pm-ocr = { path = "../ocr" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 pm-compat-runner = { path = "../compat-runner", features = ["macos-sandbox"] }

@@ -60,7 +60,8 @@ without `--features macos-sandbox`: V8 comes from the upstream prebuilt archive
 - extension pages: `libwebkit2gtk-4.1-dev bubblewrap xdg-dbus-proxy`
 - bundling: `patchelf`
 - run time: `ffmpeg` (software H.264/HEVC export), `tesseract-ocr tesseract-ocr-eng`
-  (text detection in frames runs the `tesseract` command; without it nothing is found)
+  (text in frames: burned-in captions read back from an export, and text boxes
+  for overlay placement, run the `tesseract` command; see "Text in frames")
 
 Ubuntu 22.04's system FFmpeg (4.4) is too old for `pm-media`; the build uses
 Powermove's pinned LGPL FFmpeg instead. Its first build takes about 10 minutes
@@ -204,11 +205,34 @@ The host supplies (Ubuntu package names):
 - file dialogs: `zenity` or `kdialog`
 - `xdg-utils`; `xclip` (X11) or `wl-clipboard` (Wayland); `libnotify-bin` for
   notifications; `libsecret-tools` and a Secret Service keyring to remember sign-in
-- optional: `tesseract-ocr` and `tesseract-ocr-eng` for text detection in frames
+- `tesseract-ocr` and `tesseract-ocr-eng` for text in frames (see below)
 - optional: NVIDIA's `libnvidia-encode1` for NVENC export, system `ffmpeg` with
   libx264/libx265 for software H.264/HEVC export
 
 `AppRun --pm-doctor` reports which of these are missing.
+
+## Text in frames
+
+macOS reads text in frames with Vision. Off macOS, `pm-ocr` runs Tesseract
+(4.1 or newer, English data) as the `tesseract` command, found on `PATH` or at
+`PM_TESSERACT`. It reads burned-in captions back from an export (the captions
+check, `captions_seen.rs` and `verified.rs`) and finds text boxes that overlays
+and framing keep clear of (`overlays.rs`, `faces.rs`).
+
+Each frame is read as two black-on-white pages, its light ink and its dark ink,
+keeping only shapes with a sharp edge, so outlined, shadowed, boxed and plain
+captions read over moving footage and footage itself reads as nothing. A read
+that takes over 30 s is stopped. Boxes are `[x0, y0, x1, y1]` top-left fractions,
+as on macOS.
+
+Without Tesseract or its English data, nothing is found, `pm-ocr` says why once
+on stderr, and an export's captions are reported as not checked (`why` in the
+captions result) instead of as missing. `AppRun --pm-doctor` checks both.
+
+`cargo test -p pm-ocr` renders every caption preset over deterministic footage,
+a title and a tag, blank footage, and captions burned into an encoded video
+(system `ffmpeg`), and reads them back through the installed Tesseract. Tests
+skip when Tesseract is missing unless `PM_OCR_REQUIRE=1`.
 
 ## Face and body detection
 

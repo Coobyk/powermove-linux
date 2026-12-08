@@ -1441,7 +1441,13 @@ impl ExportChild for EngineJobs {
                 None => crate::captions_seen::check(&path, &burned, size),
             };
             match &verified {
-                Some(v) => notes.extend(crate::verified::note(v)),
+                Some(v) => {
+                    notes.extend(crate::verified::note(v));
+                    // Captions that could not be read back (no text reader here).
+                    if v["captions"]["why"].is_string() {
+                        notes.extend(crate::captions_seen::note(&v["captions"]));
+                    }
+                }
                 None => notes.extend(captions.as_ref().and_then(crate::captions_seen::note)),
             }
             Ok(pm_mcp::services::VideoDelivered {

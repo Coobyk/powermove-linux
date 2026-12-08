@@ -133,9 +133,9 @@ have notify-send && ok "notify-send" || warn "no notify-send (libnotify-bin): no
 have secret-tool && ok "secret-tool" || warn "no secret-tool (libsecret-tools): sign-in is not remembered in the keyring"
 have fc-list && ok "fontconfig (fc-list)" || warn "no fc-list (fontconfig): the font list is empty"
 if have tesseract; then
-  if tesseract --list-langs 2>/dev/null | grep -qx eng; then ok "tesseract with English data (text in frames)"
-  else warn "tesseract has no English data (tesseract-ocr-eng): text in frames is not detected"; fi
-else warn "no tesseract (tesseract-ocr): text in frames is not detected"; fi
+  if tesseract --list-langs 2>&1 | grep -qx eng; then ok "tesseract with English data (text in frames)"
+  else warn "tesseract has no English data (tesseract-ocr-eng): burned-in captions are not checked, text in frames is not detected"; fi
+else warn "no tesseract (tesseract-ocr): burned-in captions are not checked, text in frames is not detected"; fi
 have curl && ok "curl" || warn "no curl: agent runtimes cannot download"
 if [ -n "${APPIMAGE:-}" ]; then
   have fusermount || have fusermount3 || warn "no fusermount: run the AppImage with --appimage-extract-and-run"
