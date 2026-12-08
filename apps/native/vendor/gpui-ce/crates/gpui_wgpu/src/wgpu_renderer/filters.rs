@@ -2,7 +2,7 @@ use gpui::{Bounds, Corners, ScaledPixels, point, size};
 use gpui_render::shaders::interface as shader_interface;
 use gpui_render::{
     blur::{
-        BlurAxis, BlurKernel, FilterCompositeClip, FilterCompositeParameters,
+        BlurAxis, BlurKernel, DotUniforms, FilterCompositeClip, FilterCompositeParameters,
         GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS, ScissorRectangle, downsampled_dimension,
     },
     shaders::blur::BlurUniforms,
@@ -153,7 +153,7 @@ impl WgpuRenderer {
                 GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * parameters.blur_radius,
             ))
         };
-        let uniforms = BlurUniforms::composite(
+        let mut uniforms = BlurUniforms::composite(
             composite_bounds,
             parameters.content_mask,
             parameters.corner_radii,
@@ -163,6 +163,7 @@ impl WgpuRenderer {
             source_size,
             [self.target.width() as f32, self.target.height() as f32],
         );
+        parameters.dots.apply(&mut uniforms);
         let resources = self.resources();
         let pipeline = if uniforms.corner_smoothing > 0.0 {
             &resources.pipelines.smoothed_blur_composite
@@ -218,6 +219,7 @@ impl WgpuRenderer {
                     blur_radius: 0.0,
                     opacity: 1.0,
                     clip: FilterCompositeClip::ContentShape,
+                    dots: DotUniforms::default(),
                 },
                 full_size,
             );

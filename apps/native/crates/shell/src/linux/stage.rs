@@ -21,6 +21,7 @@ use cue::smooth;
 pub use cue::{CueSheet, Phase};
 use gpui::{prelude::*, *};
 use pm_design::{Elevation, Tokens};
+use pm_wave::bezier_ease;
 use std::{rc::Rc, time::Instant};
 
 /// A sound cue (`cue::Sound::id`) reached.
@@ -150,7 +151,8 @@ impl Stage {
         self.native
     }
     fn raw(&self) -> f64 {
-        self.clock.unwrap_or_else(|| self.opened.elapsed().as_secs_f64())
+        self.clock
+            .unwrap_or_else(|| self.opened.elapsed().as_secs_f64())
     }
     pub fn now(&self) -> f64 {
         self.raw() + self.offset
@@ -240,7 +242,13 @@ impl Stage {
     fn intro(&mut self, t: f64, area: Size<Pixels>, scale: f32) -> AnyElement {
         let motion = self.motion();
         let words_t = t.min(self.sheet.window);
-        let words_fade = 1. - self.reveal(t) as f32;
+        let words_fade = if motion && t >= self.sheet.window {
+            // The wordmark clears early, as the dots wake.
+            let u = self.generation_progress(t).1;
+            1. - bezier_ease([0.40, 0.0, 0.20, 1.0], (u / 0.28).clamp(0., 1.)) as f32
+        } else {
+            1. - self.reveal(t) as f32
+        };
         div()
             .id("stage-intro")
             .relative()
@@ -253,7 +261,14 @@ impl Stage {
                     .absolute()
                     .inset_0()
                     .opacity(words_fade)
-                    .child(intro::words(words_t, &self.sheet, area, &self.tokens, scale, motion)),
+                    .child(intro::words(
+                        words_t,
+                        &self.sheet,
+                        area,
+                        &self.tokens,
+                        scale,
+                        motion,
+                    )),
             )
             .into_any_element()
     }
@@ -261,7 +276,10 @@ impl Stage {
         let m = &self.tokens.metrics;
         let size = size(px(m.welcome_width), px(m.welcome_height));
         Bounds::new(
-            point((area.width - size.width) / 2., (area.height - size.height) / 2.),
+            point(
+                (area.width - size.width) / 2.,
+                (area.height - size.height) / 2.,
+            ),
             size,
         )
     }
@@ -299,6 +317,91 @@ impl Stage {
                     .child(ground),
             )
             .into_any_element()
+    }
+    /// Seconds since the window began and its share of the run (0 to 1).
+    fn generation_progress(&self, t: f64) -> (f32, f64) {
+        let run = (self.sheet.length() - self.sheet.window).max(0.01);
+        let elapsed = (t - self.sheet.window).max(0.);
+        (elapsed as f32, (elapsed / run).clamp(0., 1.))
+    }
+    /// The Welcome window generating as a panel does: an aurora wakes on its
+    /// ground while the card refines out of dots, then resolves crisp.
+    fn generation(&self, t: f64, rect: Bounds<Pixels>) -> AnyElement {
+        let (elapsed, u) = self.generation_progress(t);
+        let enter = smooth((u / 0.16).clamp(0., 1.)) as f32;
+        let shadow = smooth(((u - 0.10) / 0.45).clamp(0., 1.)) as f32;
+        let opening = (u / 0.34).clamp(0., 1.) as f32;
+        let detail = pm_design::dots::detail(
+            ((u - 0.06).max(0.) / 0.58).clamp(0., 1.) as f32 * pm_design::dots::REFINE_SECONDS,
+        );
+        let resolve = pm_design::dots::resolve(
+            ((u - 0.54).max(0.) / 0.42).clamp(0., 1.) as f32 * pm_design::dots::RESOLVE_SECONDS,
+        );
+        let aurora = (enter * (1. - resolve)).clamp(0., 1.);
+        let content_alpha = smooth(((u - 0.06) / 0.14).clamp(0., 1.)) as f32;
+        let (tokens, c) = (&self.tokens, &self.tokens.colors);
+        let place = |d: Div| {
+            d.absolute()
+                .left(rect.origin.x)
+                .top(rect.origin.y)
+                .w(rect.size.width)
+                .h(rect.size.height)
+        };
+        let mut stage = div().absolute().inset_0();
+        if shadow > 0.005 {
+            stage = stage.child(
+                place(div())
+                    .rounded(px(WINDOW_RADIUS))
+                    .map(|d| faded_shadow(d.elevated(tokens, Elevation::Raised), shadow)),
+            );
+        }
+        if enter <= 0.005 {
+            return stage.into_any_element();
+        }
+        let mut win = place(div())
+            .id("stage-window")
+            .debug_selector(|| "stage-window".into())
+            .corner(tokens, WINDOW_RADIUS)
+            .border_1()
+            .border_color(rgba((c.text << 8) | 0x16))
+            .overflow_hidden()
+            .opacity(enter)
+            .bg(rgb(crate::scale().colors.welcome_ground));
+        if resolve > 0.005 {
+            win = win.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(resolve)
+                    .child(crate::welcome_view::stage_ground()),
+            );
+        }
+        if aurora > 0.005 {
+            win = win.child(div().absolute().inset_0().filter(vec![Filter::DotAurora {
+                age: elapsed,
+                opening,
+                fade: aurora,
+                palette: pm_design::dots::aurora_palette(c.accent, c.text, c.muted),
+            }]));
+        }
+        if let Some(card) = &self.card
+            && content_alpha > 0.005
+        {
+            let mut content = div()
+                .absolute()
+                .inset_0()
+                .opacity(content_alpha)
+                .child(card.clone());
+            if resolve < 1. {
+                content = content.filter(vec![Filter::DotMatrix {
+                    detail,
+                    resolve,
+                    accent: c.accent,
+                }]);
+            }
+            win = win.child(content);
+        }
+        stage.child(win).into_any_element()
     }
     fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" {
@@ -339,7 +442,9 @@ impl Render for Stage {
             div()
                 .size_full()
                 .child(self.room(t, area, scale))
-                .when(self.native.is_none(), |d| d.child(self.window(rect, 1. - out)))
+                .when(self.native.is_none(), |d| {
+                    d.child(self.window(rect, 1. - out))
+                })
                 .into_any_element()
         } else if phase == Phase::Window || t >= live {
             if !self.live_sent && self.clock.is_none() {
@@ -355,14 +460,24 @@ impl Render for Stage {
             div()
                 .size_full()
                 .child(self.room(t, area, scale))
-                .child(div().absolute().inset_0().opacity(fade).child(self.window(rect, 1.)))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(fade)
+                        .child(self.window(rect, 1.)),
+                )
                 .into_any_element()
         } else if t >= self.sheet.window {
-            let u = self.reveal(t) as f32;
+            let window = if self.motion() {
+                self.generation(t, rect)
+            } else {
+                self.window(rect, self.reveal(t) as f32)
+            };
             div()
                 .size_full()
                 .child(self.intro(t, area, scale))
-                .child(self.window(rect, u))
+                .child(window)
                 .into_any_element()
         } else {
             self.intro(t, area, scale)
@@ -380,8 +495,19 @@ impl Render for Stage {
             .font_family(pm_design::TEXT_FONT)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .child(div().absolute().inset_0().bg(rgba((veil * 255.).round() as u32)))
-            .child(div().absolute().inset_0().opacity(stage_alpha).child(picture))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba((veil * 255.).round() as u32)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(stage_alpha)
+                    .child(picture),
+            )
             .child(
                 div()
                     .id("stage-scene-title")
@@ -476,4 +602,14 @@ pub fn snapshot_build(revision: u64) -> BuildSnapshot {
         ready: Some(0.),
         filter: None,
     }
+}
+
+/// `d`'s shadows at `k` of their strength.
+fn faded_shadow<T: Styled>(mut d: T, k: f32) -> T {
+    for s in d.style().box_shadow.iter_mut().flatten() {
+        if let Some(c) = s.color.as_solid() {
+            s.color = c.opacity(k).into();
+        }
+    }
+    d
 }
