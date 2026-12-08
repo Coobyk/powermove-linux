@@ -66,6 +66,7 @@ fn hop(
         .args([
             "--silent",
             "--show-error",
+            "--no-buffer",
             "--http1.1",
             "--no-buffer",
             "--dump-header",

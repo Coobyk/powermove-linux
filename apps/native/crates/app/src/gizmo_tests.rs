@@ -964,9 +964,11 @@ fn the_viewer_cursor_says_what_a_press_does(cx: &mut TestAppContext) {
     };
     assert_eq!(at(&mut s, center, Modifiers::none()), CursorStyle::Move);
     let top_right = crate::gizmo::rotate_cursor(toward(c[1]));
+    // AppKit draws the turn cursor; Linux has no custom cursors and turns
+    // with an open hand.
     assert!(
-        matches!(top_right, CursorStyle::Custom(_)),
-        "AppKit draws the turn cursor"
+        matches!(top_right, CursorStyle::Custom(_)) == cfg!(target_os = "macos"),
+        "the turn cursor is AppKit's only on macOS"
     );
     assert_eq!(at(&mut s, rotate, Modifiers::none()), top_right);
     // Outside the bottom-left corner the arc wraps that corner instead.
@@ -974,6 +976,7 @@ fn the_viewer_cursor_says_what_a_press_does(cx: &mut TestAppContext) {
     let out = f64::from(m.hit / 2. + m.rotate_reach / 2.) / 2f64.sqrt();
     let bottom_left = at(&mut s, [c[3][0] - out, c[3][1] + out], Modifiers::none());
     assert_eq!(bottom_left, crate::gizmo::rotate_cursor(toward(c[3])));
+    #[cfg(target_os = "macos")]
     assert_ne!(bottom_left, top_right);
     // Further out than the turn zone, nothing.
     let far = f64::from(m.hit + m.rotate_reach) + 4.;

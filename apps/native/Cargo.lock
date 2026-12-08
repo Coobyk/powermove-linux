@@ -7481,6 +7481,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "objc2-user-notifications",
  "oo7",
+ "pm-aero-core",
  "pm-agents",
  "pm-audio",
  "pm-builtins",

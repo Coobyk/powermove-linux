@@ -1902,6 +1902,8 @@ fn a_reopened_sheet_shows_what_was_published_while_it_was_closed(cx: &mut TestAp
 /// Cancel reaches the app however the export began: Export Video, the
 /// refusal naming offline clips, Export Without Them, then Cancel while it
 /// renders sends `export.cancel` (the sheet closed and the export ran on).
+// Export Video needs the native encoder checks, which run on macOS only.
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn cancel_reaches_the_app_after_export_without_them(cx: &mut TestAppContext) {
     let wait = |ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>| {

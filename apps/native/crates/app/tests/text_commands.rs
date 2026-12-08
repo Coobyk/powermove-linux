@@ -189,6 +189,8 @@ fn run(fonts: RenderFonts) {
     let families: Vec<&str> = faces.iter().map(|f| f.family.as_str()).collect();
     assert_eq!(families, ["Helvetica", "system-ui"]);
     assert!(faces.iter().all(|f| f.bytes.len() > 1000));
+    // A Mac has Helvetica itself; elsewhere both are the system's sans-serif.
+    #[cfg(target_os = "macos")]
     assert_ne!(faces[0].bytes, faces[1].bytes);
 }
 

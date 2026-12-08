@@ -1299,9 +1299,10 @@ fn align_and_distribute_run_on_the_selection_as_one_undo_step() {
     let off =
         crate::layer_commands::disabled(Some(&published), &desk.layers());
     assert!(off.contains("distributeLayers") && !off.contains("alignLayers"));
-    // Each selected anchor meets the leftmost selected anchor.
+    // The selection's anchors move together to the composition's left edge,
+    // keeping their spacing.
     desk.run("alignLayers", &[json!("left")], 0.);
-    assert_eq!((x(&desk, "a"), x(&desk, "b")), (100., 100.));
+    assert_eq!((x(&desk, "a"), x(&desk, "b")), (0., 50.));
     assert_eq!(desk.published().history.undo_label.as_deref(), Some("Align Left"));
     desk.undo();
     assert_eq!(desk.document(), before);
