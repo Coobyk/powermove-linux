@@ -280,7 +280,47 @@ Transcription into the same store, resumable and SHA-256 checked.
   `lspci -nn`) forces one.
 - `GPUI_X11_SCALE_FACTOR` overrides the X11 scale factor.
 - The FFmpeg build enables VAAPI when `libva-dev` is installed; `ffmpeg -hwaccels`
-  lists it. The engine's decoder does not use VAAPI yet; decode is in software.
+  lists it.
+
+### Hardware video decode
+
+Decode is in software unless `PM_MEDIA_HWDEC` is set: `auto` (or `1`) tries
+CUDA/NVDEC, then VAAPI; `cuda`/`nvdec` or `vaapi` picks one. Decoded GPU frames
+are copied back to system memory (into a reused page-locked buffer on CUDA;
+`PM_MEDIA_HWDEC_PIN=0` turns that off) and enter the same frame pool as
+software frames. There is no zero-copy GPU import yet.
+
+A stream falls back to software, with no visible difference, when:
+
+- it has alpha: the hardware decoders only produce the base layer;
+- the device refuses its size or profile. NVDEC needs a coded size of at least
+  144x144 for HEVC, so the 160x90 `engine/fixtures/hevc.{mp4,mov}` decode in
+  software (`Video height 96 not within range from 144 to 8192`);
+- no device opens. On an NVIDIA-only machine `/dev/dri/renderD128` exists but
+  libva has no driver for it, so `vaapi` fails to initialise and is skipped.
+  VAAPI export (`PM_EXPORT_VAAPI=0` disables its probe) is skipped the same way.
+
+Measured on a Tesla T4 (driver 580) against software decode on the same 8-vCPU
+VM, 300 frames sequential and 20 random seeks
+(`engine/crates/pm-media/examples/hwdec_bench.rs`):
+
+| Clip | Software fps | CUDA fps | Seek p50 sw / CUDA | Copy-back + convert per frame |
+|---|---|---|---|---|
+| H.264 1080p | 640 | 527 | 38 / 31 ms | 0.6 + 0.9 ms |
+| H.264 4K | 116 | 124 | 186 / 141 ms | 2.4 + 4.1 ms |
+| HEVC 1080p | 249 | 571 | 89 / 18 ms | 0.6 + 0.9 ms |
+| HEVC 4K | 61 | 115 | 228 / 81 ms | 2.4 + 3.7 ms |
+| HEVC 4K 10-bit | 51 | 67 | 317 / 149 ms | 4.6 + 6.9 ms |
+
+The first CUDA session in a process pays 170–300 ms to create the device; each
+later decoder takes 50–170 ms to its first frame (software: 15–190 ms).
+Closing an NVDEC decoder takes about 200 ms in the driver, so it is done on a
+background thread.
+
+Hardware decode stays opt-in: it loses on 1080p H.264, the most common
+source, every process pays the device warm-up, and the copy-back means the GPU
+saves CPU time only on HEVC. A per-codec default (HEVC on NVDEC) is the
+candidate once frames can stay on the GPU.
 
 ## Desktop integration
 

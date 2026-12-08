@@ -246,6 +246,7 @@ fn add_us(to: &AtomicU64, since: Instant) {
 mod hw {
     use super::ff;
     use std::collections::HashMap;
+    use std::ffi::{c_int, c_void};
     use std::ptr;
     use std::sync::{Mutex, OnceLock};
 
@@ -310,6 +311,197 @@ mod hw {
                 }
             }
             (ff::AV_PIX_FMT_NONE, None)
+        }
+    }
+
+    /// The CUDA driver calls that page-lock host memory, from the library
+    /// FFmpeg already loaded.
+    struct Cu {
+        push: unsafe extern "C" fn(*mut c_void) -> c_int,
+        pop: unsafe extern "C" fn(*mut *mut c_void) -> c_int,
+        register: unsafe extern "C" fn(*mut c_void, usize, u32) -> c_int,
+        unregister: unsafe extern "C" fn(*mut c_void) -> c_int,
+    }
+
+    fn cu() -> Option<&'static Cu> {
+        static CU: OnceLock<Option<Cu>> = OnceLock::new();
+        CU.get_or_init(|| unsafe {
+            if std::env::var("PM_MEDIA_HWDEC_PIN").as_deref() == Ok("0") {
+                return None;
+            }
+            let lib = libc::dlopen(c"libcuda.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if lib.is_null() {
+                return None;
+            }
+            let sym = |name: &std::ffi::CStr| {
+                let p = libc::dlsym(lib, name.as_ptr());
+                (!p.is_null()).then_some(p)
+            };
+            Some(Cu {
+                push: std::mem::transmute::<*mut c_void, _>(sym(c"cuCtxPushCurrent_v2")?),
+                pop: std::mem::transmute::<*mut c_void, _>(sym(c"cuCtxPopCurrent_v2")?),
+                register: std::mem::transmute::<*mut c_void, _>(sym(c"cuMemHostRegister_v2")?),
+                unregister: std::mem::transmute::<*mut c_void, _>(sym(c"cuMemHostUnregister")?),
+            })
+        })
+        .as_ref()
+    }
+
+    /// Host memory for one frame, page-locked for the CUDA context `ctx`
+    /// when that is not null.
+    struct Storage {
+        ctx: *mut c_void,
+    }
+
+    unsafe extern "C" fn free_storage(opaque: *mut c_void, data: *mut u8) {
+        unsafe {
+            let storage = Box::from_raw(opaque as *mut Storage);
+            if !storage.ctx.is_null()
+                && let Some(cu) = cu()
+                && (cu.push)(storage.ctx) == 0
+            {
+                (cu.unregister)(data as *mut c_void);
+                let mut popped = ptr::null_mut();
+                (cu.pop)(&mut popped);
+            }
+            libc::free(data as *mut c_void);
+        }
+    }
+
+    /// The system-memory frame GPU surfaces are copied into. FFmpeg would
+    /// allocate (and the kernel fault in) a fresh frame for every copy; this
+    /// one is reused while nothing else holds it, and CUDA copies into it by
+    /// DMA because it is page-locked.
+    pub struct Download {
+        storage: *mut ff::AVBufferRef,
+        key: (i32, i32, ff::AVPixelFormat),
+        linesize: [c_int; 4],
+    }
+
+    impl Default for Download {
+        fn default() -> Self {
+            Download {
+                storage: ptr::null_mut(),
+                key: (0, 0, ff::AV_PIX_FMT_NONE),
+                linesize: [0; 4],
+            }
+        }
+    }
+
+    impl Drop for Download {
+        fn drop(&mut self) {
+            unsafe { ff::av_buffer_unref(&mut self.storage) };
+        }
+    }
+
+    impl Download {
+        unsafe fn alloc(&mut self, frames: *const ff::AVHWFramesContext) -> c_int {
+            unsafe {
+                ff::av_buffer_unref(&mut self.storage);
+                let (w, h, fmt) = ((*frames).width, (*frames).height, (*frames).sw_format);
+                let mut lines = [0 as c_int; 4];
+                let r = ff::av_image_fill_linesizes(lines.as_mut_ptr(), fmt, w);
+                if r < 0 {
+                    return r;
+                }
+                for l in &mut lines {
+                    *l = (*l + 63) & !63;
+                }
+                let wide = lines.map(|l| l as isize);
+                let mut sizes = [0usize; 4];
+                let r = ff::av_image_fill_plane_sizes(sizes.as_mut_ptr(), fmt, h, wide.as_ptr());
+                if r < 0 {
+                    return r;
+                }
+                let page = 4096;
+                let size = sizes.iter().sum::<usize>().div_ceil(page) * page;
+                let mut data = ptr::null_mut();
+                if libc::posix_memalign(&mut data, page, size) != 0 {
+                    return ff::averror(libc::ENOMEM);
+                }
+                let device = (*frames).device_ctx;
+                let mut ctx = ptr::null_mut();
+                if (*device).type_ == ff::AV_HWDEVICE_TYPE_CUDA
+                    && let Some(cu) = cu()
+                {
+                    let cuda = *((*device).hwctx as *const *mut c_void);
+                    if (cu.push)(cuda) == 0 {
+                        // CU_MEMHOSTREGISTER_PORTABLE
+                        if (cu.register)(data, size, 1) == 0 {
+                            ctx = cuda;
+                        }
+                        let mut popped = ptr::null_mut();
+                        (cu.pop)(&mut popped);
+                    }
+                }
+                let opaque = Box::into_raw(Box::new(Storage { ctx })) as *mut c_void;
+                self.storage =
+                    ff::av_buffer_create(data as *mut u8, size, Some(free_storage), opaque, 0);
+                if self.storage.is_null() {
+                    free_storage(opaque, data as *mut u8);
+                    return ff::averror(libc::ENOMEM);
+                }
+                self.key = (w, h, fmt);
+                self.linesize = lines;
+                0
+            }
+        }
+
+        /// Replaces the GPU surface in `frame` with a copy in system memory.
+        pub unsafe fn transfer(&mut self, frame: *mut ff::AVFrame) -> c_int {
+            unsafe {
+                let held = (*frame).hw_frames_ctx;
+                if held.is_null() {
+                    return ff::averror(libc::EINVAL);
+                }
+                let frames = (*held).data as *const ff::AVHWFramesContext;
+                let key = ((*frames).width, (*frames).height, (*frames).sw_format);
+                if self.storage.is_null()
+                    || self.key != key
+                    || ff::av_buffer_is_writable(self.storage) == 0
+                {
+                    let r = self.alloc(frames);
+                    if r < 0 {
+                        return r;
+                    }
+                }
+                let mut sw = ff::av_frame_alloc();
+                if sw.is_null() {
+                    return ff::averror(libc::ENOMEM);
+                }
+                (*sw).format = key.2;
+                (*sw).width = key.0;
+                (*sw).height = key.1;
+                (*sw).buf[0] = ff::av_buffer_ref(self.storage);
+                let mut r = if (*sw).buf[0].is_null() {
+                    ff::averror(libc::ENOMEM)
+                } else {
+                    for (i, &l) in self.linesize.iter().enumerate() {
+                        (*sw).linesize[i] = l;
+                    }
+                    ff::av_image_fill_pointers(
+                        (*sw).data.as_mut_ptr(),
+                        key.2,
+                        key.1,
+                        (*self.storage).data,
+                        self.linesize.as_ptr(),
+                    )
+                };
+                if r >= 0 {
+                    r = ff::av_hwframe_transfer_data(sw, frame, 0);
+                }
+                if r >= 0 {
+                    r = ff::av_frame_copy_props(sw, frame);
+                }
+                if r >= 0 {
+                    (*sw).width = (*frame).width;
+                    (*sw).height = (*frame).height;
+                    ff::av_frame_unref(frame);
+                    ff::av_frame_move_ref(frame, sw);
+                }
+                ff::av_frame_free(&mut sw);
+                r.min(0)
+            }
         }
     }
 }
@@ -454,6 +646,10 @@ pub struct FfDecoder {
     pub hardware_frames: usize,
     hw_format: ff::AVPixelFormat,
     hw_device: Option<String>,
+    /// System-memory frame GPU surfaces are copied into, reused while its
+    /// buffer is not shared.
+    #[cfg(target_os = "linux")]
+    download: hw::Download,
     /// When a decoder with a device got its first packet; cleared by its
     /// first frame.
     first_packet: Option<Instant>,
@@ -571,6 +767,8 @@ impl FfDecoder {
                 hardware_frames: 0,
                 hw_format,
                 hw_device,
+                #[cfg(target_os = "linux")]
+                download: hw::Download::default(),
                 first_packet: None,
                 awaiting_first: hw_format != ff::AV_PIX_FMT_NONE,
                 last_fields: FieldFlags::default(),
@@ -677,25 +875,17 @@ impl FfDecoder {
                 }
                 if self.hw_format != ff::AV_PIX_FMT_NONE && (*self.frame).format == self.hw_format {
                     // A GPU surface: copy it to system memory once.
-                    let mut sw = ff::av_frame_alloc();
-                    if sw.is_null() {
-                        return Err(MediaError::OutOfMemory(0));
-                    }
                     let t = Instant::now();
-                    let mut r = ff::av_hwframe_transfer_data(sw, self.frame, 0);
+                    #[cfg(target_os = "linux")]
+                    let r = self.download.transfer(self.frame);
+                    #[cfg(not(target_os = "linux"))]
+                    let r: c_int = ff::averror(libc::ENOSYS);
                     add_us(&HW_STATS.download_us, t);
                     HW_STATS.frames.fetch_add(1, Ordering::Relaxed);
-                    if r >= 0 {
-                        r = ff::av_frame_copy_props(sw, self.frame);
-                    }
                     if r < 0 {
-                        ff::av_frame_free(&mut sw);
                         ff::av_frame_unref(self.frame);
                         check(r, "download hardware frame")?;
                     }
-                    ff::av_frame_unref(self.frame);
-                    ff::av_frame_move_ref(self.frame, sw);
-                    ff::av_frame_free(&mut sw);
                     self.hardware_frames += 1;
                 }
                 let flags = (*self.frame).flags as u32;
@@ -828,7 +1018,18 @@ impl FfDecoder {
     }
 }
 
-impl Drop for FfDecoder {
+/// What closing a decoder frees.
+struct Teardown {
+    ctx: *mut ff::AVCodecContext,
+    pkt: *mut ff::AVPacket,
+    frame: *mut ff::AVFrame,
+    #[cfg(target_os = "linux")]
+    _download: hw::Download,
+}
+
+unsafe impl Send for Teardown {}
+
+impl Drop for Teardown {
     fn drop(&mut self) {
         unsafe {
             let op = (*self.ctx).opaque as *mut Opaque;
@@ -837,6 +1038,63 @@ impl Drop for FfDecoder {
             ff::av_packet_free(&mut self.pkt);
             ff::av_frame_free(&mut self.frame);
         }
+    }
+}
+
+impl Drop for FfDecoder {
+    fn drop(&mut self) {
+        let teardown = Teardown {
+            ctx: std::mem::replace(&mut self.ctx, ptr::null_mut()),
+            pkt: std::mem::replace(&mut self.pkt, ptr::null_mut()),
+            frame: std::mem::replace(&mut self.frame, ptr::null_mut()),
+            #[cfg(target_os = "linux")]
+            _download: std::mem::take(&mut self.download),
+        };
+        // Destroying an NVDEC decoder blocks for about 200 ms (T4, driver
+        // 580), so a closing session would stall its caller: a hardware
+        // decoder is freed on a thread of its own instead.
+        #[cfg(target_os = "linux")]
+        if self.hw_device.is_some() {
+            use std::sync::atomic::AtomicUsize;
+            use std::sync::mpsc::{Sender, channel};
+            use std::sync::{Mutex, OnceLock};
+            static REAPER: OnceLock<Option<Mutex<Sender<Teardown>>>> = OnceLock::new();
+            static PENDING: AtomicUsize = AtomicUsize::new(0);
+            // At exit, before the CUDA driver's own handler (registered
+            // earlier, so run later) tears its contexts down.
+            extern "C" fn drain() {
+                let until = Instant::now() + std::time::Duration::from_secs(2);
+                while PENDING.load(Ordering::Acquire) > 0 && Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            let reaper = REAPER.get_or_init(|| {
+                let (tx, rx) = channel::<Teardown>();
+                std::thread::Builder::new()
+                    .name("pm-hwdec-close".into())
+                    .spawn(move || {
+                        for t in rx {
+                            drop(t);
+                            PENDING.fetch_sub(1, Ordering::Release);
+                        }
+                    })
+                    .ok()
+                    .map(|_| {
+                        unsafe { libc::atexit(drain) };
+                        Mutex::new(tx)
+                    })
+            });
+            let Some(reaper) = reaper else {
+                return drop(teardown);
+            };
+            PENDING.fetch_add(1, Ordering::AcqRel);
+            if let Err(back) = reaper.lock().unwrap().send(teardown) {
+                PENDING.fetch_sub(1, Ordering::AcqRel);
+                drop(back.0);
+            }
+            return;
+        }
+        drop(teardown);
     }
 }
 
@@ -850,6 +1108,41 @@ unsafe fn convert_to_planar(
     label: String,
 ) -> Result<DecodedFrame> {
     unsafe { convert_to_planar_with(pool, f, range, label, true) }
+}
+
+/// Splits a row of `width` P010 sample groups (one word each per output)
+/// into the LSB-aligned 16-bit rows `out`.
+unsafe fn split_p010(src: *const u8, out: &mut [*mut u8], width: usize) {
+    unsafe {
+        let n = out.len();
+        let aligned = src as usize % 2 == 0 && out.iter().all(|p| *p as usize % 2 == 0);
+        if aligned {
+            let src = std::slice::from_raw_parts(src as *const u16, width * n);
+            if let [y] = out {
+                let y = std::slice::from_raw_parts_mut(*y as *mut u16, width);
+                for (o, &v) in y.iter_mut().zip(src) {
+                    *o = u16::from_le(v) >> 6;
+                }
+            } else if let [cb, cr] = out {
+                let cb = std::slice::from_raw_parts_mut(*cb as *mut u16, width);
+                let cr = std::slice::from_raw_parts_mut(*cr as *mut u16, width);
+                for ((b, r), pair) in cb.iter_mut().zip(cr.iter_mut()).zip(src.chunks_exact(2)) {
+                    *b = u16::from_le(pair[0]) >> 6;
+                    *r = u16::from_le(pair[1]) >> 6;
+                }
+            }
+            return;
+        }
+        let src = src as *const u16;
+        for x in 0..width {
+            for (c, o) in out.iter().enumerate() {
+                let v = src.add(x * n + c).read_unaligned();
+                (*o as *mut u16)
+                    .add(x)
+                    .write_unaligned(u16::from_le(v) >> 6);
+            }
+        }
+    }
 }
 
 /// `direct` lets NV12 and P010 rows, which hardware decoders return for
@@ -951,32 +1244,36 @@ unsafe fn convert_to_planar_with(
         for (op, plane) in layout.planes.iter().enumerate() {
             for y in 0..plane.height {
                 if semi {
-                    // Plane 0 is luma; plane 1 interleaves Cb and Cr.
-                    let (sp, step, first) = match op {
-                        0 => (0, 1, 0),
-                        1 => (1, 2, 0),
-                        _ => (1, 2, 1),
-                    };
-                    let src = (*f).data[sp].offset(y as isize * (*f).linesize[sp] as isize);
+                    // Plane 0 is luma; plane 1 interleaves Cb and Cr, both
+                    // split from it in one pass while writing plane 1.
+                    if op == 2 {
+                        continue;
+                    }
+                    let src = (*f).data[op].offset(y as isize * (*f).linesize[op] as isize);
                     let dst = slot.ptr().add(plane.offset + y * plane.stride);
-                    if bps == 1 {
-                        if step == 1 {
+                    if op == 0 {
+                        if bps == 1 {
                             ptr::copy_nonoverlapping(src, dst, plane.width);
                         } else {
-                            let src = std::slice::from_raw_parts(src, plane.width * 2);
-                            let dst = std::slice::from_raw_parts_mut(dst, plane.width);
-                            for (o, pair) in dst.iter_mut().zip(src.chunks_exact(2)) {
-                                *o = pair[first];
-                            }
+                            // P010 keeps its 10 bits at the top of each word.
+                            split_p010(src, &mut [dst], plane.width);
+                        }
+                        continue;
+                    }
+                    let cr = &layout.planes[2];
+                    let dst_cr = slot.ptr().add(cr.offset + y * cr.stride);
+                    if bps == 1 {
+                        let src = std::slice::from_raw_parts(src, plane.width * 2);
+                        let cb = std::slice::from_raw_parts_mut(dst, plane.width);
+                        let crs = std::slice::from_raw_parts_mut(dst_cr, plane.width);
+                        for ((b, r), pair) in
+                            cb.iter_mut().zip(crs.iter_mut()).zip(src.chunks_exact(2))
+                        {
+                            *b = pair[0];
+                            *r = pair[1];
                         }
                     } else {
-                        // P010 keeps its 10 bits at the top of each word.
-                        let src = src as *const u16;
-                        let dst = dst as *mut u16;
-                        for x in 0..plane.width {
-                            let v = src.add(x * step + first).read_unaligned();
-                            dst.add(x).write_unaligned(u16::from_le(v) >> 6);
-                        }
+                        split_p010(src, &mut [dst, dst_cr], plane.width);
                     }
                     continue;
                 }
