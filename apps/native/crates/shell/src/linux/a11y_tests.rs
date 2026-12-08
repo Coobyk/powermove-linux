@@ -317,3 +317,22 @@ fn input_method_candidates_follow_the_caret(cx: &mut TestAppContext) {
         })
     });
 }
+
+#[gpui::test]
+fn search_controls_publish_their_text_as_runs(cx: &mut TestAppContext) {
+    let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+    let query = json!("road trip");
+    let (_search, cx) = cx.add_window_view(|window, cx| {
+        NativeControl::new(spec(Kind::Search, "Search projects", "", &query, vec![]), &tokens, window, cx)
+    });
+    cx.update(|window, _| window.simulate_a11y_activation());
+    let tree = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.a11y_tree().cloned().expect("a tree")
+    });
+    let (_, search) = node(&tree, "Search projects");
+    assert_eq!(search.role(), Role::SearchInput);
+    let runs = runs_of(&tree, search);
+    assert_eq!(runs.iter().map(|(_, r)| r.value().unwrap_or_default()).collect::<Vec<_>>(), ["road trip"]);
+    assert_eq!(search.text_selection().map(|s| s.focus.character_index), Some(9));
+}
