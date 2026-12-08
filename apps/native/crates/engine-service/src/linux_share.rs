@@ -73,8 +73,8 @@ impl SharedBuffer {
         let (raw_buffer, memory, allocation_size, fd_fn) = {
             // SAFETY: the raw device outlives every handle made here: wgpu
             // takes ownership of them below.
-            let hal = unsafe { device.as_hal::<wgpu_hal::api::Vulkan>() }
-                .ok_or("not a Vulkan device")?;
+            let hal =
+                unsafe { device.as_hal::<wgpu_hal::api::Vulkan>() }.ok_or("not a Vulkan device")?;
             if !hal
                 .enabled_device_extensions()
                 .contains(&ash::khr::external_memory_fd::NAME)
@@ -103,7 +103,8 @@ impl SharedBuffer {
             {
                 return Err("opaque-fd buffers are not exportable".into());
             }
-            let mut external_info = vk::ExternalMemoryBufferCreateInfo::default().handle_types(HANDLE);
+            let mut external_info =
+                vk::ExternalMemoryBufferCreateInfo::default().handle_types(HANDLE);
             let create = vk::BufferCreateInfo::default()
                 .size(size)
                 .usage(USAGE)
@@ -187,58 +188,5 @@ fn memory_type(types: &vk::PhysicalDeviceMemoryProperties, bits: u32) -> Option<
             && types.memory_types[i as usize]
                 .property_flags
                 .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-    })
-}
-
-/// Imports an exported frame's memory into another Vulkan wgpu device, for
-/// tests: the compositor has its own importer on its wgpu version.
-#[cfg(test)]
-pub(crate) fn import_for_test(
-    device: &wgpu::Device,
-    fd: OwnedFd,
-    size: u64,
-    allocation_size: u64,
-) -> Result<wgpu::Buffer, String> {
-    use std::os::fd::IntoRawFd;
-    let (buffer, memory) = {
-        let hal = unsafe { device.as_hal::<wgpu_hal::api::Vulkan>() }.ok_or("not Vulkan")?;
-        let raw = hal.raw_device();
-        let instance = hal.shared_instance().raw_instance();
-        let physical = hal.raw_physical_device();
-        let mut external_info = vk::ExternalMemoryBufferCreateInfo::default().handle_types(HANDLE);
-        let create = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(USAGE)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .push_next(&mut external_info);
-        let buffer = unsafe { raw.create_buffer(&create, None) }.map_err(|e| e.to_string())?;
-        let requirements = unsafe { raw.get_buffer_memory_requirements(buffer) };
-        let types = unsafe { instance.get_physical_device_memory_properties(physical) };
-        let index = memory_type(&types, requirements.memory_type_bits).ok_or("no memory type")?;
-        let mut import = vk::ImportMemoryFdInfoKHR::default()
-            .handle_type(HANDLE)
-            .fd(fd.into_raw_fd());
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
-        let allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(allocation_size)
-            .memory_type_index(index)
-            .push_next(&mut import)
-            .push_next(&mut dedicated);
-        let memory = unsafe { raw.allocate_memory(&allocate, None) }.map_err(|e| e.to_string())?;
-        unsafe { raw.bind_buffer_memory(buffer, memory, 0) }.map_err(|e| e.to_string())?;
-        (buffer, memory)
-    };
-    let hal_buffer =
-        unsafe { wgpu_hal::vulkan::Buffer::from_raw_managed(buffer, memory, 0, allocation_size) };
-    Ok(unsafe {
-        device.create_buffer_from_hal::<wgpu_hal::api::Vulkan>(
-            hal_buffer,
-            &wgpu::BufferDescriptor {
-                label: Some("imported viewer frame"),
-                size,
-                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )
     })
 }

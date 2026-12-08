@@ -9145,34 +9145,81 @@ mod worker_tests {
         v.retire();
     }
 
-    /// The shared frame's pixels as the compositor's device sees them: its
-    /// memory imported into a second device and read back there.
+    /// A device of the compositor's wgpu (GPUI's version, not the engine's).
     #[cfg(target_os = "linux")]
-    fn linux_import_shared(consumer: &pm_gpu::Gpu, frame: &SharedFrame) -> Vec<u8> {
-        let imported = crate::linux_share::import_for_test(
-            &consumer.device,
-            frame.export_fd().expect("export the frame memory"),
-            frame.size(),
-            frame.allocation_size(),
-        )
-        .expect("import the frame memory on the consumer device");
-        let staging = consumer.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
+    fn linux_compositor_device() -> (gpui_wgpu::wgpu::Device, gpui_wgpu::wgpu::Queue) {
+        use gpui_wgpu::wgpu;
+        pollster::block_on(async {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                flags: wgpu::InstanceFlags::default(),
+                backend_options: wgpu::BackendOptions::default(),
+                memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+                display: None,
+            });
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default())
+                .await
+                .expect("a Vulkan adapter for the compositor");
+            adapter
+                .request_device(&wgpu::DeviceDescriptor::default())
+                .await
+                .expect("a compositor device")
+        })
+    }
+
+    /// The shared frame's pixels as the compositor sees them: imported and
+    /// copied into its texture by the compositor's own code, then read back.
+    #[cfg(target_os = "linux")]
+    fn linux_import_shared(
+        compositor: &(gpui_wgpu::wgpu::Device, gpui_wgpu::wgpu::Queue),
+        frames: &mut gpui_wgpu::external::ExternalFrames,
+        frame: SharedFrame,
+    ) -> Vec<u8> {
+        use gpui_wgpu::wgpu;
+        let (device, queue) = compositor;
+        let (width, height) = (frame.width, frame.height);
+        let layout = gpui_wgpu::external::ExternalFrame {
+            buffer_id: frame.buffer_id(),
             size: frame.size(),
+            allocation_size: frame.allocation_size(),
+            row_bytes: frame.row_bytes,
+            width,
+            height,
+        };
+        let frame = Arc::new(frame);
+        let held = frame.clone();
+        frames
+            .copy(device, queue, layout, || frame.export_fd(), move || drop(held))
+            .expect("the compositor imports and copies the frame");
+        let row = (width * 4).div_ceil(256) * 256;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row * height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = consumer.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(&imported, 0, &staging, 0, frame.size());
-        consumer.queue.submit(Some(encoder.finish()));
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            frames.texture().unwrap().as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        queue.submit(Some(encoder.finish()));
         staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
-        consumer.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let mapped = staging.slice(..).get_mapped_range().unwrap();
-        let row = frame.width as usize * 4;
-        (0..frame.height as usize)
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let mapped = staging.slice(..).get_mapped_range();
+        (0..height as usize)
             .flat_map(|y| {
-                let at = y * frame.row_bytes as usize;
-                mapped[at..at + row].to_vec()
+                let at = y * row as usize;
+                mapped[at..at + width as usize * 4].to_vec()
             })
             .collect()
     }
@@ -9207,9 +9254,13 @@ mod worker_tests {
             eprintln!("skipped: {:?} cannot export Vulkan memory", gpu.info.name);
             return;
         };
-        let consumer = pm_gpu::Gpu::new("linux-share-consumer").unwrap();
+        let compositor = linux_compositor_device();
         assert_eq!(
-            crate::linux_share::device_identity(&consumer.device),
+            gpui_wgpu::external::device_identity_of(&compositor.0)
+                .map(|(device_uuid, driver_uuid)| crate::linux_share::DeviceIdentity {
+                    device_uuid,
+                    driver_uuid,
+                }),
             Some(identity),
             "two devices on one adapter share an identity"
         );
@@ -9230,7 +9281,8 @@ mod worker_tests {
         let v = shapes_viewer(&service, Some(layer.clone()));
         let frame = linux_wait_shared(&layer, (expected.width, expected.height));
         assert!(frame.row_bytes as usize >= frame.width as usize * 4);
-        let pixels = linux_import_shared(&consumer, &frame);
+        let mut frames = gpui_wgpu::external::ExternalFrames::default();
+        let pixels = linux_import_shared(&compositor, &mut frames, frame);
         assert_eq!(pixels.len(), expected.bgra8.len());
         // Opaque pixels are identical; the rest are the readback's straight
         // colour premultiplied, as GPUI's texture surfaces sample.
@@ -9248,7 +9300,8 @@ mod worker_tests {
             }
         }
         assert!(opaque > 0, "the picture has opaque pixels");
-        drop(frame);
+        // The compositor's copy completing releases the slot.
+        compositor.0.poll(gpui_wgpu::wgpu::PollType::wait_indefinitely()).unwrap();
         linux_wait_landed(&layer, 1);
         let stats = layer.stats();
         assert_eq!(stats.copied_bytes, 0, "no CPU copy: {stats:?}");
@@ -9329,6 +9382,10 @@ mod worker_tests {
         drop(linux_wait_shared(&layer, (width, height)));
         linux_wait_landed(&layer, 1);
         let before = layer.stats();
+        let compositor = linux_compositor_device();
+        let mut imported = gpui_wgpu::external::ExternalFrames::default();
+        let mut exports = 0u64;
+        let frame_bytes = u64::from(width * height * 4);
         let started = std::time::Instant::now();
         let mut consumed = 0u64;
         for i in 0..frames {
@@ -9340,18 +9397,42 @@ mod worker_tests {
             wait_for(&v, "scrubbed frame", |s| {
                 s.frame.as_ref().is_some_and(|f| f.gpu_ok && f.time == target)
             });
+            // The compositor side of the handoff, as the viewer's paint does it.
             if let Some(frame) = layer.take_shared_frame() {
                 assert_eq!((frame.width, frame.height), (width, height));
+                let layout = gpui_wgpu::external::ExternalFrame {
+                    buffer_id: frame.buffer_id(),
+                    size: frame.size(),
+                    allocation_size: frame.allocation_size(),
+                    row_bytes: frame.row_bytes,
+                    width,
+                    height,
+                };
+                let frame = Arc::new(frame);
+                let held = frame.clone();
+                imported.copy(
+                    &compositor.0,
+                    &compositor.1,
+                    layout,
+                    || {
+                        exports += 1;
+                        frame.export_fd()
+                    },
+                    move || drop(held),
+                )
+                .expect("the compositor copies the frame");
+                layer.note_consumer_copy(frame_bytes);
                 consumed += 1;
             }
+            let _ = compositor.0.poll(gpui_wgpu::wgpu::PollType::Poll);
         }
+        compositor.0.poll(gpui_wgpu::wgpu::PollType::wait_indefinitely()).unwrap();
         linux_wait_landed(&layer, linux_landed(&before) + frames);
         let elapsed = started.elapsed();
         let after = layer.stats();
         let published = after.published - before.published;
-        let frame_bytes = u64::from(width * height * 4);
         println!(
-            "linux-present-shared-perf adapter={:?} size={width}x{height} frames={frames} elapsed_ms={} fps={:.1} published={published} dropped={} superseded={} consumed={consumed} latency_us_avg={} latency_us_max={} cpu_bytes_per_frame={} gpu_bytes_per_frame={} shared_buffers={} shared_resident_bytes={}",
+            "linux-present-shared-perf adapter={:?} size={width}x{height} frames={frames} elapsed_ms={} fps={:.1} published={published} dropped={} superseded={} consumed={consumed} latency_us_avg={} latency_us_max={} cpu_bytes_per_frame={} gpu_bytes_per_frame={} compositor_bytes_per_frame={} imports={exports} shared_buffers={} shared_resident_bytes={}",
             adapter.name,
             elapsed.as_millis(),
             frames as f64 / elapsed.as_secs_f64(),
@@ -9361,6 +9442,7 @@ mod worker_tests {
             after.max_latency_us,
             (after.copied_bytes - before.copied_bytes) / published.max(1),
             (after.gpu_copied_bytes - before.gpu_copied_bytes) / published.max(1),
+            (after.consumer_gpu_copied_bytes - before.consumer_gpu_copied_bytes) / consumed.max(1),
             after.shared_buffers_allocated,
             after.shared_resident_bytes,
         );
@@ -9375,6 +9457,13 @@ mod worker_tests {
             (after.gpu_copied_bytes - before.gpu_copied_bytes) / published,
             frame_bytes
         );
+        // And one on the compositor's, from buffers it imported once each.
+        assert!(consumed > 0);
+        assert_eq!(
+            (after.consumer_gpu_copied_bytes - before.consumer_gpu_copied_bytes) / consumed,
+            frame_bytes
+        );
+        assert!(exports <= after.shared_buffers_allocated, "{exports} imports");
         assert!(after.shared_buffers_allocated as usize <= NativeLayer::MAX_SHARED_SLOTS);
         assert!(
             after.shared_resident_bytes <= NativeLayer::MAX_SHARED_SLOTS as u64 * 2 * frame_bytes,

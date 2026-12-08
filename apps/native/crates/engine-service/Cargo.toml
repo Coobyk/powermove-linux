@@ -77,6 +77,11 @@ pm-panel-studio3d = { path = "../panel-studio3d" }
 # Which built-in effects read their layer's bounds (their shaders).
 pm-fx-defs = { path = "../../../../engine/crates/pm-fx-defs" }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The shared-present tests import frames the way the compositor (GPUI's wgpu) does.
+gpui_wgpu = { package = "gpui_ce_wgpu", path = "../../vendor/gpui-ce/crates/gpui_wgpu" }
+pollster = "0.4"
+
 [[test]]
 name = "fonts"
 harness = false

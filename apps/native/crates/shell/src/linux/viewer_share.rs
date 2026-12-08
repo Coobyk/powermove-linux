@@ -22,15 +22,10 @@ pub trait SharedViewerFrame: Send + Sync + 'static {
 /// The device a compositor window imports onto, once known.
 pub type DeviceIdentity = ([u8; 16], [u8; 16]);
 
-/// Buffers imported at once: the producer's ring is smaller, so an id
-/// leaving this cache is one the producer has already let go of.
-const IMPORTS: usize = 8;
-
 #[derive(Default)]
 pub(crate) struct ViewerGpu {
-    imports: Vec<(u64, gpui_wgpu::wgpu::Buffer)>,
+    frames: gpui_wgpu::external::ExternalFrames,
     texture: Option<Arc<gpui::NativeTexture>>,
-    raw: Option<gpui_wgpu::wgpu::Texture>,
 }
 
 impl ViewerGpu {
@@ -46,7 +41,7 @@ impl ViewerGpu {
 
     pub(crate) fn clear(&mut self) {
         self.texture = None;
-        self.raw = None;
+        self.frames.clear();
     }
 
     /// Copies `frame` into the viewer texture on GPUI's queue; returns the
@@ -56,92 +51,45 @@ impl ViewerGpu {
         window: &gpui::Window,
         frame: Box<dyn SharedViewerFrame>,
     ) -> Result<u64, String> {
-        use gpui_wgpu::wgpu;
         let context = gpui_wgpu::WgpuContextHandle::from_window(window)
             .ok_or("the window has no wgpu context")?;
         if context.device_lost() {
             return Err("the compositor device was lost".into());
         }
-        let (width, height) = (frame.width(), frame.height());
-        let rows = u64::from(frame.row_bytes()) * u64::from(height);
-        if width == 0 || height == 0 || frame.row_bytes() < width * 4 || rows > frame.size() {
-            return Err("the shared frame's layout does not fit its buffer".into());
-        }
-        let id = frame.buffer_id();
-        let buffer = match self.imports.iter().position(|(i, _)| *i == id) {
-            Some(at) => {
-                let entry = self.imports.remove(at);
-                self.imports.push(entry);
-                &self.imports.last().unwrap().1
-            }
-            None => {
-                let fd = frame.export_fd()?;
-                let buffer = gpui_wgpu::external::import_buffer(
-                    &context,
-                    fd,
-                    frame.size(),
-                    frame.allocation_size(),
-                )?;
-                if self.imports.len() >= IMPORTS {
-                    self.imports.remove(0);
-                }
-                self.imports.push((id, buffer));
-                &self.imports.last().unwrap().1
-            }
+        let frame: Arc<dyn SharedViewerFrame> = Arc::from(frame);
+        let layout = gpui_wgpu::external::ExternalFrame {
+            buffer_id: frame.buffer_id(),
+            size: frame.size(),
+            allocation_size: frame.allocation_size(),
+            row_bytes: frame.row_bytes(),
+            width: frame.width(),
+            height: frame.height(),
         };
-        let device = context.device();
-        if self
-            .raw
-            .as_ref()
-            .is_none_or(|t| (t.width(), t.height()) != (width, height))
-        {
-            let raw = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("viewer shared frame"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Bgra8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let native = gpui::NativeTexture::new(
-                Arc::new(raw.clone()),
-                gpui::size(
-                    gpui::DevicePixels(width as i32),
-                    gpui::DevicePixels(height as i32),
-                ),
-            )
-            .map_err(str::to_string)?;
-            self.raw = Some(raw);
-            self.texture = Some(native);
+        let held = frame.clone();
+        let replaced = self.frames.copy(
+            context.device(),
+            context.queue(),
+            layout,
+            || frame.export_fd(),
+            move || drop(held),
+        )?;
+        if replaced || self.texture.is_none() {
+            let raw = self
+                .frames
+                .texture()
+                .expect("copied into a texture")
+                .clone();
+            self.texture = Some(
+                gpui::NativeTexture::new(
+                    Arc::new(raw),
+                    gpui::size(
+                        gpui::DevicePixels(layout.width as i32),
+                        gpui::DevicePixels(layout.height as i32),
+                    ),
+                )
+                .map_err(str::to_string)?,
+            );
         }
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("viewer shared frame copy"),
-        });
-        encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
-                buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(frame.row_bytes()),
-                    rows_per_image: Some(height),
-                },
-            },
-            self.raw.as_ref().unwrap().as_image_copy(),
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        let queue = context.queue();
-        queue.submit(Some(encoder.finish()));
-        queue.on_submitted_work_done(move || drop(frame));
-        Ok(u64::from(width) * 4 * u64::from(height))
+        Ok(u64::from(layout.width) * 4 * u64::from(layout.height))
     }
 }
