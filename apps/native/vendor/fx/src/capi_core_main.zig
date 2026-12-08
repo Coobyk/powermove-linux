@@ -465,7 +465,8 @@ const pulse: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .c
 // Guarded host calls (P-PANIC): a panic on the host's thread unwinds here
 // ---------------------------------------------------------------------------
 
-/// Callee-saved state of a guarded call on aarch64: x19 to x30, sp, d8 to d15.
+/// Callee-saved state of a guarded call: aarch64 x19 to x30, sp and d8 to d15;
+/// x86-64 System V rbx, rbp, r12 to r15 and rsp in the same storage.
 const JumpBuffer = extern struct { regs: [21]u64 = @splat(0) };
 
 /// Calls `function(context)` and returns its result, or the code a later
@@ -473,50 +474,91 @@ const JumpBuffer = extern struct { regs: [21]u64 = @splat(0) };
 /// saved state is the caller's at this call, so unwinding resumes the caller
 /// exactly as a normal return would.
 fn guardedCallImpl() callconv(.naked) noreturn {
-    // x0 = function, x1 = context, x2 = buffer.
-    asm volatile (
-        \\ stp x19, x20, [x2, #0]
-        \\ stp x21, x22, [x2, #16]
-        \\ stp x23, x24, [x2, #32]
-        \\ stp x25, x26, [x2, #48]
-        \\ stp x27, x28, [x2, #64]
-        \\ stp x29, x30, [x2, #80]
-        \\ mov x9, sp
-        \\ str x9, [x2, #96]
-        \\ stp d8, d9, [x2, #104]
-        \\ stp d10, d11, [x2, #120]
-        \\ stp d12, d13, [x2, #136]
-        \\ stp d14, d15, [x2, #152]
-        \\ mov x19, x2
-        \\ mov x9, x0
-        \\ mov x0, x1
-        \\ blr x9
-        \\ ldr x30, [x19, #88]
-        \\ ldr x19, [x19, #0]
-        \\ ret
-    );
+    if (builtin.cpu.arch == .aarch64) {
+        // x0 = function, x1 = context, x2 = buffer.
+        asm volatile (
+            \\ stp x19, x20, [x2, #0]
+            \\ stp x21, x22, [x2, #16]
+            \\ stp x23, x24, [x2, #32]
+            \\ stp x25, x26, [x2, #48]
+            \\ stp x27, x28, [x2, #64]
+            \\ stp x29, x30, [x2, #80]
+            \\ mov x9, sp
+            \\ str x9, [x2, #96]
+            \\ stp d8, d9, [x2, #104]
+            \\ stp d10, d11, [x2, #120]
+            \\ stp d12, d13, [x2, #136]
+            \\ stp d14, d15, [x2, #152]
+            \\ mov x19, x2
+            \\ mov x9, x0
+            \\ mov x0, x1
+            \\ blr x9
+            \\ ldr x30, [x19, #88]
+            \\ ldr x19, [x19, #0]
+            \\ ret
+        );
+    } else if (builtin.cpu.arch == .x86_64) {
+        // rdi = function, rsi = context, rdx = buffer (System V).
+        asm volatile (
+            \\ movq %rbx, 0(%rdx)
+            \\ movq %rbp, 8(%rdx)
+            \\ movq %r12, 16(%rdx)
+            \\ movq %r13, 24(%rdx)
+            \\ movq %r14, 32(%rdx)
+            \\ movq %r15, 40(%rdx)
+            \\ movq %rsp, 48(%rdx)
+            \\ movq %rdx, %rbx
+            \\ movq %rdi, %rax
+            \\ movq %rsi, %rdi
+            \\ subq $8, %rsp
+            \\ call *%rax
+            \\ addq $8, %rsp
+            \\ movq 0(%rbx), %rbx
+            \\ ret
+        );
+    } else {
+        unreachable;
+    }
 }
 
 /// Resumes the guarded call that saved `buffer`, returning `code` from it.
 fn unwindImpl() callconv(.naked) noreturn {
-    // x0 = buffer, x1 = code.
-    asm volatile (
-        \\ mov x9, x0
-        \\ ldp x19, x20, [x9, #0]
-        \\ ldp x21, x22, [x9, #16]
-        \\ ldp x23, x24, [x9, #32]
-        \\ ldp x25, x26, [x9, #48]
-        \\ ldp x27, x28, [x9, #64]
-        \\ ldp x29, x30, [x9, #80]
-        \\ ldr x10, [x9, #96]
-        \\ mov sp, x10
-        \\ ldp d8, d9, [x9, #104]
-        \\ ldp d10, d11, [x9, #120]
-        \\ ldp d12, d13, [x9, #136]
-        \\ ldp d14, d15, [x9, #152]
-        \\ mov w0, w1
-        \\ ret
-    );
+    if (builtin.cpu.arch == .aarch64) {
+        // x0 = buffer, x1 = code.
+        asm volatile (
+            \\ mov x9, x0
+            \\ ldp x19, x20, [x9, #0]
+            \\ ldp x21, x22, [x9, #16]
+            \\ ldp x23, x24, [x9, #32]
+            \\ ldp x25, x26, [x9, #48]
+            \\ ldp x27, x28, [x9, #64]
+            \\ ldp x29, x30, [x9, #80]
+            \\ ldr x10, [x9, #96]
+            \\ mov sp, x10
+            \\ ldp d8, d9, [x9, #104]
+            \\ ldp d10, d11, [x9, #120]
+            \\ ldp d12, d13, [x9, #136]
+            \\ ldp d14, d15, [x9, #152]
+            \\ mov w0, w1
+            \\ ret
+        );
+    } else if (builtin.cpu.arch == .x86_64) {
+        // rdi = buffer, rsi = code (System V).
+        asm volatile (
+            \\ movq %rdi, %r10
+            \\ movq 0(%r10), %rbx
+            \\ movq 8(%r10), %rbp
+            \\ movq 16(%r10), %r12
+            \\ movq 24(%r10), %r13
+            \\ movq 32(%r10), %r14
+            \\ movq 40(%r10), %r15
+            \\ movq 48(%r10), %rsp
+            \\ movl %esi, %eax
+            \\ ret
+        );
+    } else {
+        unreachable;
+    }
 }
 
 const GuardedFn = *const fn (*anyopaque) callconv(.c) i32;
@@ -545,7 +587,7 @@ fn unwind(buffer: *JumpBuffer, code: i32) noreturn {
 }
 
 comptime {
-    if (builtin.cpu.arch != .aarch64) @compileError("the C ABI entry's panic guard is written for aarch64");
+    if (builtin.cpu.arch != .aarch64 and builtin.cpu.arch != .x86_64) @compileError("the C ABI entry's panic guard is written for aarch64 and x86-64");
 }
 
 const Guard = struct {

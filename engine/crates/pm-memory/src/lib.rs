@@ -302,6 +302,13 @@ pub fn pressure_relief() {
         }
         malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
     }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        malloc_trim(0);
+    }
 }
 
 #[cfg(target_os = "macos")]

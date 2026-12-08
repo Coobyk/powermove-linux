@@ -35,12 +35,11 @@ pub fn backend(name: &str) -> Result<Box<dyn Backend>> {
     if name == "test-double" {
         return Ok(Box::new(TestDouble));
     }
-    #[cfg(target_os = "macos")]
     if name == "native" {
         return Ok(Box::new(native::Native::default()));
     }
     Err(Error::unavailable(
-        "native rendering/export requires macOS Metal/VideoToolbox; --backend test-double is available for CI only",
+        "native rendering/export is unavailable; --backend test-double is available for CI only",
     ))
 }
 /// Frozen MCP time/width semantics; deduplicate after clamping and rounding.
@@ -213,11 +212,9 @@ impl Backend for TestDouble {
     }
 }
 
-#[cfg(target_os = "macos")]
 #[path = "native_backend.rs"]
 mod native;
 
-#[cfg(target_os = "macos")]
 pub fn native_with_fonts(
     name: &str,
     fonts: pm_render::text::host::RenderFonts,

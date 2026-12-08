@@ -18,13 +18,31 @@
 # -threads 4.
 set -euo pipefail
 
-OUT="${1:-${PM_MEDIA_CORPUS:-$HOME/Library/Caches/powermove-engine/media-corpus}}"
+if [[ "$(uname -s)" == Linux ]]; then CACHE="${XDG_CACHE_HOME:-$HOME/.cache}"; else CACHE="$HOME/Library/Caches"; fi
+OUT="${1:-${PM_MEDIA_CORPUS:-$CACHE/powermove-engine/media-corpus}}"
 FFMPEG="${FFMPEG:-/opt/homebrew/bin/ffmpeg}"
-[[ -x "$FFMPEG" ]] || { echo "error: needs Homebrew FFmpeg at $FFMPEG (brew install ffmpeg)" >&2; exit 1; }
+[[ -x "$FFMPEG" ]] || { echo "error: needs a full FFmpeg at $FFMPEG (brew install ffmpeg, or set FFMPEG=)" >&2; exit 1; }
 mkdir -p "$OUT.partial"
 cd "$OUT.partial"
 
 ff() { nice -n 15 "$FFMPEG" -hide_banner -loglevel error -y -threads 4 "$@"; }
+# Off macOS, FFmpeg's own encoders stand in for VideoToolbox and AudioToolbox
+# under the same file names (the AudioToolbox priming facts stay macOS-only).
+vt() {
+  [[ "$(uname -s)" == Darwin ]] && { ff "$@"; return; }
+  local a=()
+  while (($#)); do
+    case "$1" in
+      hevc_videotoolbox) a+=(libx265 -x265-params log-level=error) ;;
+      prores_videotoolbox) a+=(prores_ks) ;;
+      aac_at) a+=(aac) ;;
+      -realtime) shift ;;
+      *) a+=("$1") ;;
+    esac
+    shift
+  done
+  ff "${a[@]}"
+}
 src() { # rate size [pixfmt]
   printf 'testsrc2=size=%s:rate=%s,format=%s' "$2" "$1" "${3:-yuv420p}"
 }
@@ -43,13 +61,13 @@ ff -f lavfi -i "$(src 24 $SMALL)" -frames:v 150 -c:v libx265 -tag:v hvc1 \
   -x265-params "keyint=24:min-keyint=24:scenecut=0:open-gop=1:bframes=4:log-level=error" -pix_fmt yuv420p hevc-opengop.mp4
 ff -f lavfi -i "$(src $NTSC24 $SMALL yuv420p10le)" -frames:v 120 -c:v libx265 -tag:v hvc1 \
   -x265-params "keyint=24:min-keyint=24:scenecut=0:open-gop=1:bframes=4:log-level=error" -pix_fmt yuv420p10le hevc-main10.mov
-ff -f lavfi -i "$(src $NTSC30 $SMALL p010le)" -frames:v 120 -c:v hevc_videotoolbox \
+vt -f lavfi -i "$(src $NTSC30 $SMALL p010le)" -frames:v 120 -c:v hevc_videotoolbox \
   -profile:v main10 -realtime 0 -b:v 2M -g 30 -tag:v hvc1 hevc-main10-vt.mov
 ff -f lavfi -i "$(src 25 $SMALL yuv422p10le)" -frames:v 100 -c:v libx265 -tag:v hvc1 \
   -x265-params "keyint=25:min-keyint=25:scenecut=0:bframes=3:log-level=error" -pix_fmt yuv422p10le hevc-422-10.mov
 ff -f lavfi -i "$(src 25 $SMALL yuv422p10le)" -frames:v 100 -c:v libx264 -profile:v high422 \
   -x264-params "bframes=2:keyint=25:min-keyint=25:scenecut=0" -pix_fmt yuv422p10le h264-422-10.mov
-ff -f lavfi -i "$(src $NTSC24 $SMALL p210le)" -frames:v 72 -c:v prores_videotoolbox -profile:v hq prores422hq-vt.mov
+vt -f lavfi -i "$(src $NTSC24 $SMALL p210le)" -frames:v 72 -c:v prores_videotoolbox -profile:v hq prores422hq-vt.mov
 ff -f lavfi -i "testsrc2=size=$SMALL:rate=$NTSC24,format=yuva444p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='mod(X+N*4,256)'" \
   -frames:v 72 -c:v prores_videotoolbox -profile:v xq -pix_fmt ayuv64le prores4444xq-vt.mov 2>/dev/null \
   || ff -f lavfi -i "testsrc2=size=$SMALL:rate=$NTSC24,format=yuva444p12le" \
@@ -78,11 +96,11 @@ for r in "$NTSC24:23976" "$NTSC30:2997"; do
   ff -f lavfi -i "$(src "$rate" $SMALL)" -frames:v 150 -c:v libx264 -profile:v high \
     -x264-params "bframes=3:b-pyramid=normal:keyint=24:min-keyint=24:scenecut=0" -pix_fmt yuv420p \
     -video_track_timescale 600 "mov-600-$tag.mov"
-  ff -f lavfi -i "$(src "$rate" $SMALL p210le)" -frames:v 100 -c:v prores_videotoolbox \
+  vt -f lavfi -i "$(src "$rate" $SMALL p210le)" -frames:v 100 -c:v prores_videotoolbox \
     -profile:v standard -video_track_timescale 600 "mov-600-prores-$tag.mov"
 done
-ff -f lavfi -i "$(src $NTSC24 3840x2160 p210le)" -frames:v 48 -c:v prores_videotoolbox -profile:v hq uhd-prores422hq.mov
-ff -f lavfi -i "$(src $NTSC24 3840x2160 p010le)" -frames:v 48 -c:v hevc_videotoolbox \
+vt -f lavfi -i "$(src $NTSC24 3840x2160 p210le)" -frames:v 48 -c:v prores_videotoolbox -profile:v hq uhd-prores422hq.mov
+vt -f lavfi -i "$(src $NTSC24 3840x2160 p010le)" -frames:v 48 -c:v hevc_videotoolbox \
   -profile:v main10 -realtime 0 -b:v 40M -g 24 -tag:v hvc1 uhd-hevc-main10.mov
 
 # ── Formats S6 did not cover ─────────────────────────────────────────────────
@@ -150,9 +168,9 @@ ff -f lavfi -i "$W25" -frames:v 75 -c:v libx264 -x264-params "bframes=2:keyint=2
 # ── Audio (priming) ──────────────────────────────────────────────────────────
 
 ff -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 -c:a libmp3lame -b:a 192k sine-lame.mp3
-ff -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 -c:a aac_at -b:a 192k sine-aac-at.m4a
+vt -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 -c:a aac_at -b:a 192k sine-aac-at.m4a
 ff -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 -c:a aac -b:a 192k sine-aac-ff.m4a
-ff -f lavfi -i "$(src 30 $SMALL)" -f lavfi -i "sine=frequency=440:sample_rate=48000" -t 2 \
+vt -f lavfi -i "$(src 30 $SMALL)" -f lavfi -i "sine=frequency=440:sample_rate=48000" -t 2 \
   -c:v libx264 -pix_fmt yuv420p -c:a aac_at -b:a 128k h264-aac-at.mov
 
 cd /

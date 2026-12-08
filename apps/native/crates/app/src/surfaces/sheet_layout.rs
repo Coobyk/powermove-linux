@@ -985,40 +985,84 @@ pub mod native {
     pub struct NSView;
     #[derive(Clone, Debug, Default)]
     pub struct NSTextField {
-        value: std::sync::Mutex<String>,
+        value: std::sync::Arc<std::sync::Mutex<String>>,
+        /// A colour set after the row was built (`setTextColor`).
+        ink: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+        /// An editor's parse mark: a UTF-16 offset and its underline colour.
+        mark: std::sync::Arc<std::sync::Mutex<Option<(usize, u32)>>>,
     }
     impl NSTextField {
+        pub fn with_value(value: &str) -> Self {
+            let field = Self::default();
+            field.setStringValue(value);
+            field
+        }
         pub fn stringValue(&self) -> String {
             self.value.lock().unwrap().clone()
         }
         pub fn setStringValue(&self, value: &str) {
             *self.value.lock().unwrap() = value.to_owned();
+            crate::sheets::refresh();
+        }
+        pub fn ink(&self) -> Option<u32> {
+            *self.ink.lock().unwrap()
+        }
+        pub fn set_ink(&self, rgb: u32) {
+            *self.ink.lock().unwrap() = Some(rgb);
+            crate::sheets::refresh();
+        }
+        pub fn mark(&self) -> Option<(usize, u32)> {
+            *self.mark.lock().unwrap()
+        }
+        pub fn set_mark(&self, mark: Option<(usize, u32)>) {
+            *self.mark.lock().unwrap() = mark;
+            crate::sheets::refresh();
         }
     }
     pub type NSTextView = NSTextField;
     #[derive(Clone, Debug, Default)]
     pub struct NSButton {
-        enabled: std::sync::Mutex<bool>,
+        enabled: std::sync::Arc<std::sync::Mutex<bool>>,
     }
     impl NSButton {
         pub fn setEnabled(&self, enabled: bool) {
             *self.enabled.lock().unwrap() = enabled;
+            crate::sheets::refresh();
+        }
+        pub fn isEnabled(&self) -> bool {
+            *self.enabled.lock().unwrap()
         }
     }
     #[derive(Clone, Debug, Default)]
     pub struct NSControl {
-        text: std::sync::Mutex<String>,
-        selected: std::sync::Mutex<usize>,
-        enabled: std::sync::Mutex<bool>,
+        text: std::sync::Arc<std::sync::Mutex<String>>,
+        selected: std::sync::Arc<std::sync::Mutex<usize>>,
+        enabled: std::sync::Arc<std::sync::Mutex<bool>>,
+        /// A popup's item titles; an empty title is a separator.
+        items: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
     impl NSControl {
         pub fn popup(selected: usize) -> Self {
             let control = Self::default();
+            control.set_enabled(true);
             control.select(selected);
             control
         }
+        pub fn popup_with(items: impl IntoIterator<Item = String>, selected: usize, enabled: bool) -> Self {
+            let control = Self::popup(selected);
+            *control.items.lock().unwrap() = items.into_iter().collect();
+            control.set_enabled(enabled);
+            control
+        }
+        pub fn items(&self) -> Vec<String> {
+            self.items.lock().unwrap().clone()
+        }
+        pub fn enabled(&self) -> bool {
+            *self.enabled.lock().unwrap()
+        }
         pub fn set_enabled(&self, enabled: bool) {
             *self.enabled.lock().unwrap() = enabled;
+            crate::sheets::refresh();
         }
         pub fn select(&self, index: usize) {
             *self.selected.lock().unwrap() = index;
@@ -1036,9 +1080,52 @@ pub mod native {
         Arc::new(NSColor)
     }
 
+    /// One laid-out row of a Linux sheet, in the order the builder added it.
+    #[derive(Clone, Debug)]
+    pub enum Row {
+        /// A line of copy (title lines, notes, errors); its text can change.
+        /// `reserve` is the tallest thing the line will say: its height is
+        /// kept so rewriting the line never moves the rows under it.
+        Line { text: Retained<NSTextField>, reserve: String, size: f64, rgb: u32 },
+        Heading(String),
+        Text { id: String, label: String, secure: bool, enabled: bool, lines: usize, unit: String },
+        Pair { label: String, ids: [(String, String); 2], unit: String, enabled: bool },
+        Swatch { id: String, label: String, enabled: bool },
+        Toggle { id: String, label: String, enabled: bool },
+        Radio { id: String, label: String, enabled: bool },
+        Popup { id: String, label: String },
+    }
+    impl Row {
+        pub fn id(&self) -> Option<&str> {
+            match self {
+                Row::Text { id, .. } | Row::Swatch { id, .. } | Row::Toggle { id, .. } | Row::Radio { id, .. } | Row::Popup { id, .. } => Some(id),
+                Row::Pair { ids, .. } => Some(&ids[0].0),
+                _ => None,
+            }
+        }
+    }
+    #[derive(Clone, Debug)]
+    pub struct ButtonSpec {
+        pub id: String,
+        pub label: String,
+        pub default: bool,
+        /// The button Escape presses (AppKit's `\u{1b}` key equivalent).
+        pub cancel: bool,
+        pub destructive: bool,
+        /// The default button needs Ctrl/⌘ with Return (a sheet whose editor
+        /// takes plain Return as a new line).
+        pub command: bool,
+    }
+
     /// The portable sheet data model: controls are keyed exactly as on macOS.
     #[derive(Clone, Default)]
     pub struct Sheet {
+        pub title: String,
+        pub wide: bool,
+        pub tokens: Option<Tokens>,
+        pub rows: Vec<Row>,
+        pub button_specs: Vec<ButtonSpec>,
+        pub footer_order: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         pub window: Retained<NSWindow>,
         pub content: Retained<NSView>,
         pub fields: BTreeMap<String, Retained<NSTextField>>,
@@ -1046,12 +1133,108 @@ pub mod native {
         pub buttons: BTreeMap<String, Retained<NSButton>>,
         pub controls: BTreeMap<String, Retained<NSControl>>,
         pub values: std::sync::Arc<std::sync::Mutex<BTreeMap<String, String>>>,
+        /// Placeholder copy of empty fields, by field id.
+        pub placeholders: BTreeMap<String, String>,
+        /// The footer button kept at the leading edge, apart from the others.
+        pub leading: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        /// Return and Escape in a field send `apply` and `cancel` themselves
+        /// (`OpenSheet::use_sheet_keys`) instead of pressing a button.
+        pub sheet_keys: std::sync::Arc<std::sync::atomic::AtomicBool>,
         hidden: std::sync::Arc<std::sync::Mutex<BTreeMap<String, bool>>>,
+        /// Enabled states set after the sheet was built, by control id.
+        enabled: std::sync::Arc<std::sync::Mutex<BTreeMap<String, bool>>>,
+        /// Controls ringed as invalid, with the ring's colour.
+        invalid: std::sync::Arc<std::sync::Mutex<BTreeMap<String, u32>>>,
         footer_message: std::sync::Arc<std::sync::Mutex<(String, u32)>>,
     }
     impl Sheet {
-        pub fn new(_title: &str, _tokens: &Tokens, _wide: bool, _mtm: ()) -> Self {
-            Self::default()
+        pub fn new(title: &str, tokens: &Tokens, wide: bool, _mtm: ()) -> Self {
+            Self {
+                title: title.to_owned(),
+                wide,
+                tokens: Some(tokens.clone()),
+                ..Self::default()
+            }
+        }
+        pub fn hidden(&self, id: &str) -> bool {
+            self.hidden.lock().unwrap().get(id).copied().unwrap_or(false)
+        }
+        pub fn footer_message(&self) -> (String, u32) {
+            self.footer_message.lock().unwrap().clone()
+        }
+        fn line_row(&mut self, text: &str, reserve: &str, size: f64, rgb: u32) -> Retained<NSTextField> {
+            let field = Arc::new(NSTextField::with_value(text));
+            self.rows.push(Row::Line { text: field.clone(), reserve: reserve.to_owned(), size, rgb });
+            field
+        }
+        /// Whether the control `id` (a field, either field of a pair, a
+        /// swatch, a switch, a pop-up or a button) takes input.
+        pub fn enabled(&self, id: &str) -> bool {
+            if let Some(enabled) = self.enabled.lock().unwrap().get(id) {
+                return *enabled;
+            }
+            if let Some(button) = self.buttons.get(id) {
+                return button.isEnabled();
+            }
+            self.rows.iter().any(|row| match row {
+                Row::Text { id: row, enabled, .. }
+                | Row::Swatch { id: row, enabled, .. }
+                | Row::Toggle { id: row, enabled, .. }
+                | Row::Radio { id: row, enabled, .. } => row == id && *enabled,
+                Row::Pair { ids, enabled, .. } => *enabled && ids.iter().any(|(row, _)| row == id),
+                Row::Popup { id: row, .. } => row == id && self.controls.get(id).is_some_and(|c| c.enabled()),
+                _ => false,
+            })
+        }
+        /// Enables or disables a row's control while the sheet is up.
+        pub fn set_enabled(&self, id: &str, enabled: bool) {
+            if let Some(button) = self.buttons.get(id) {
+                return button.setEnabled(enabled);
+            }
+            self.enabled.lock().unwrap().insert(id.to_owned(), enabled);
+            crate::sheets::refresh();
+        }
+        /// The colour `id` is ringed in while what it holds is not valid.
+        pub fn invalid(&self, id: &str) -> Option<u32> {
+            self.invalid.lock().unwrap().get(id).copied()
+        }
+        pub fn set_invalid(&self, id: &str, rgb: Option<u32>) {
+            let mut invalid = self.invalid.lock().unwrap();
+            match rgb {
+                Some(rgb) => invalid.insert(id.to_owned(), rgb),
+                None => invalid.remove(id),
+            };
+            drop(invalid);
+            crate::sheets::refresh();
+        }
+        pub fn placeholder(&mut self, id: &str, text: &str) {
+            self.placeholders.insert(id.to_owned(), text.to_owned());
+        }
+        /// Marks a button destructive (drawn in the danger colour).
+        pub fn destructive(&mut self, id: &str) {
+            if let Some(spec) = self.button_specs.iter_mut().find(|b| b.id == id) {
+                spec.destructive = true;
+            }
+        }
+        /// The default button answers Ctrl/⌘-Return, not Return.
+        pub fn command_default(&mut self, id: &str) {
+            if let Some(spec) = self.button_specs.iter_mut().find(|b| b.id == id) {
+                spec.command = true;
+            }
+        }
+        /// Footer buttons as drawn and tabbed: the leading one, then the rest
+        /// in footer order (builder order when no order was given).
+        pub fn footer_buttons(&self) -> Vec<&ButtonSpec> {
+            let order = self.footer_order.lock().unwrap().clone();
+            let leading = self.leading.lock().unwrap().clone();
+            let mut specs: Vec<_> = self.button_specs.iter().filter(|b| !b.label.is_empty()).collect();
+            specs.sort_by_key(|b| {
+                (
+                    leading.as_deref() != Some(b.id.as_str()),
+                    order.iter().position(|o| *o == b.id).unwrap_or(usize::MAX),
+                )
+            });
+            specs
         }
         fn set(&self, id: &str, value: &str) {
             self.values
@@ -1059,81 +1242,127 @@ pub mod native {
                 .unwrap()
                 .insert(id.to_owned(), value.to_owned());
         }
-        pub fn line(&mut self, _text: &str, _size: f64, _rgb: u32) -> Retained<NSTextField> {
-            Arc::new(NSTextField::default())
+        pub fn line(&mut self, text: &str, size: f64, rgb: u32) -> Retained<NSTextField> {
+            self.line_row(text, text, size, rgb)
         }
         pub fn line_reserving(
             &mut self,
-            _text: &str,
-            _reserve: &str,
-            _size: f64,
-            _rgb: u32,
+            text: &str,
+            reserve: &str,
+            size: f64,
+            rgb: u32,
         ) -> Retained<NSTextField> {
-            Arc::new(NSTextField::default())
+            self.line_row(text, reserve, size, rgb)
         }
-        pub fn heading(&mut self, _text: &str) {}
-        pub fn note(&mut self, _text: &str, _reserve: &str, _rgb: u32) -> Retained<NSTextField> {
-            Arc::new(NSTextField::default())
+        pub fn heading(&mut self, text: &str) {
+            self.rows.push(Row::Heading(text.to_owned()));
+        }
+        pub fn note(&mut self, text: &str, reserve: &str, rgb: u32) -> Retained<NSTextField> {
+            let size = self.tokens.as_ref().map_or(11., |t| f64::from(t.typography.label));
+            self.line_row(text, reserve, size, rgb)
         }
         pub fn row(&mut self, _label: &str, _view: &NSView) {}
         pub fn trailing(&mut self, _view: &NSView) {}
-        pub fn text(&mut self, id: &str, _label: &str, value: &str, _secure: bool, _enabled: bool) {
+        fn text_row(&mut self, id: &str, label: &str, value: &str, secure: bool, enabled: bool, lines: usize, unit: &str) {
+            self.rows.push(Row::Text {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                secure,
+                enabled,
+                lines,
+                unit: unit.to_owned(),
+            });
+            self.set(id, value);
+        }
+        pub fn text(&mut self, id: &str, label: &str, value: &str, secure: bool, enabled: bool) {
             self.fields
                 .insert(id.to_owned(), Arc::new(NSTextField::default()));
-            self.set(id, value);
+            self.text_row(id, label, value, secure, enabled, 1, "");
         }
-        pub fn editor(&mut self, id: &str, _label: &str, value: &str, _lines: usize) {
+        pub fn editor(&mut self, id: &str, label: &str, value: &str, lines: usize) {
             self.editors
                 .insert(id.to_owned(), Arc::new(NSTextField::default()));
-            self.set(id, value);
+            self.text_row(id, label, value, false, true, lines.max(2), "");
         }
-        pub fn number(&mut self, id: &str, label: &str, value: &str, _unit: &str, enabled: bool) {
-            self.text(id, label, value, false, enabled);
+        pub fn number(&mut self, id: &str, label: &str, value: &str, unit: &str, enabled: bool) {
+            self.fields
+                .insert(id.to_owned(), Arc::new(NSTextField::default()));
+            self.text_row(id, label, value, false, enabled, 1, unit);
         }
         pub fn pair(
             &mut self,
-            _label: &str,
+            label: &str,
             fields: [(&str, &str, &str); 2],
-            _unit: &str,
-            _enabled: bool,
+            unit: &str,
+            enabled: bool,
         ) {
             for (id, _, value) in fields {
-                self.text(id, "", value, false, true);
+                self.fields
+                    .insert(id.to_owned(), Arc::new(NSTextField::default()));
+                self.set(id, value);
             }
+            self.rows.push(Row::Pair {
+                label: label.to_owned(),
+                ids: fields.map(|(id, sub, _)| (id.to_owned(), sub.to_owned())),
+                unit: unit.to_owned(),
+                enabled,
+            });
         }
-        pub fn swatch(&mut self, id: &str, _label: &str, _well: Retained<NSColorWell>) {
-            self.controls
-                .insert(id.to_owned(), Arc::new(NSControl::default()));
+        pub fn swatch(&mut self, id: &str, label: &str, well: Retained<NSColorWell>) {
+            self.controls.insert(id.to_owned(), well);
+            self.rows.push(Row::Swatch { id: id.to_owned(), label: label.to_owned(), enabled: true });
         }
         pub fn option(&mut self, id: &str, control: Retained<NSControl>) {
             self.controls.insert(id.to_owned(), control);
+            self.rows.push(Row::Popup { id: id.to_owned(), label: String::new() });
         }
-        pub fn toggle(&mut self, id: &str, _label: &str, on: bool, _enabled: bool) {
+        pub fn toggle(&mut self, id: &str, label: &str, on: bool, enabled: bool) {
             self.controls
                 .insert(id.to_owned(), Arc::new(NSControl::default()));
             self.set(id, if on { "true" } else { "false" });
+            self.rows.push(Row::Toggle { id: id.to_owned(), label: label.to_owned(), enabled });
         }
-        pub fn control(&mut self, id: &str, _label: &str, control: Retained<NSControl>) {
+        pub fn radio(&mut self, id: &str, label: &str, on: bool, enabled: bool) {
+            self.controls
+                .insert(id.to_owned(), Arc::new(NSControl::default()));
+            self.set(id, if on { "true" } else { "false" });
+            self.rows.push(Row::Radio { id: id.to_owned(), label: label.to_owned(), enabled });
+        }
+        pub fn control(&mut self, id: &str, label: &str, control: Retained<NSControl>) {
             self.controls.insert(id.to_owned(), control);
+            self.rows.push(Row::Popup { id: id.to_owned(), label: label.to_owned() });
         }
         pub fn button(
             &mut self,
             id: &str,
-            _label: &str,
-            _default: bool,
-            _destructive: bool,
+            label: &str,
             enabled: bool,
+            default: bool,
+            cancel: bool,
         ) {
             let button = NSButton::default();
-            button.setEnabled(enabled);
+            *button.enabled.lock().unwrap() = enabled;
             self.buttons.insert(id.to_owned(), Arc::new(button));
+            self.button_specs.push(ButtonSpec {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                default,
+                cancel,
+                destructive: false,
+                command: false,
+            });
         }
-        pub fn footer(&self, _order: &[&str], _leading: Option<&str>) {}
+        pub fn footer(&self, order: &[&str], leading: Option<&str>) {
+            *self.footer_order.lock().unwrap() = order.iter().map(|id| (*id).to_owned()).collect();
+            *self.leading.lock().unwrap() = leading.map(str::to_owned);
+        }
         pub fn show_row(&self, id: &str, shown: bool) {
             self.hidden.lock().unwrap().insert(id.to_owned(), !shown);
+            crate::sheets::refresh();
         }
         pub fn set_footer_message(&self, text: &str, rgb: u32) {
             *self.footer_message.lock().unwrap() = (text.to_owned(), rgb);
+            crate::sheets::refresh();
         }
         pub fn present(
             &self,

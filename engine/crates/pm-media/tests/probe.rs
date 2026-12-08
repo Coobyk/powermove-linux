@@ -58,6 +58,7 @@ fn priming_from_fixtures() {
 /// Apple's encoder: 2112 in an edit list (AudioToolbox through FFmpeg) or
 /// in iTunSMPB (`afconvert`, which writes no edit list).
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs afconvert and AudioToolbox")]
 fn apple_aac_priming() {
     let dir = tmp_dir();
     let wav = dir.path().join("sine.wav");
@@ -240,6 +241,10 @@ fn hevc10(
 /// their tone map for a Standard project; an untagged clip keeps the
 /// section 9 defaults; an explicit interpretation saved with a project wins.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "needs a 10-bit HEVC encoder (VideoToolbox)"
+)]
 fn hdr_clips_read_as_hdr_from_their_tags() {
     use pm_media::interpret::{Interpretation, Origin, resolve_video};
     use pm_protocol::color::Transfer;

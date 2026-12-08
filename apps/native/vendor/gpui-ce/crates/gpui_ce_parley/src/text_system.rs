@@ -1,3 +1,4 @@
+// Powermove modified: Linux CSS-style family lists; see vendor/gpui-ce/POWERMOVE.md.
 use crate::{
     ColorGlyphKind, FontStore, GlyphRasterizer, SwashGlyphRasterizer, SystemFonts,
     catalog::{family_names, new_font_context, register_font_blobs, resolve_face},
@@ -2274,6 +2275,18 @@ fn face_families<'a>(
     name: &'a str,
     system_font_fallback: &'a str,
 ) -> impl Iterator<Item = FontFamilyName<'a>> {
+    // Powermove: a family may be a CSS-style list ("Inter, Cantarell, Noto Sans"),
+    // tried in order, as the Linux design tokens specify.
+    name.split(',')
+        .map(|part| part.trim().trim_matches(|c| c == '"' || c == '\''))
+        .filter(|part| !part.is_empty())
+        .flat_map(move |name| single_face_family(name, system_font_fallback))
+}
+
+fn single_face_family<'a>(
+    name: &'a str,
+    system_font_fallback: &'a str,
+) -> impl Iterator<Item = FontFamilyName<'a>> {
     let is_system_font = name == ".SystemUIFont";
     let family = if is_system_font {
         system_font_fallback
@@ -2499,6 +2512,21 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         },
     };
+
+    #[test]
+    fn comma_separated_families_are_tried_in_order() {
+        let names = face_families(" Inter, \"Noto Sans\" ,, .SystemUIFont", "IBM Plex Sans")
+            .map(|family| match family {
+                FontFamilyName::Named(name) => name.into_owned(),
+                FontFamilyName::Generic(generic) => format!("{generic:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            ["Inter", "Noto Sans", "SystemUi", "IBM Plex Sans"].map(String::from)
+        );
+    }
+
 
     #[test]
     fn caret_affinity_round_trips_through_parley() {

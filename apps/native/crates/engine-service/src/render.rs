@@ -593,19 +593,962 @@ pub type NativeDevice = metal::Device;
 #[cfg(not(target_os = "macos"))]
 pub type NativeDevice = wgpu::Device;
 
+/// A frame presented to a Linux [`NativeLayer`] as tightly packed straight
+/// sRGB BGRA8 bytes (`width * 4` bytes per row), ready for GPUI `RenderImage`.
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug)]
+pub struct PresentedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub generation: u64,
+    pub bgra8: Arc<Vec<u8>>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl PresentedFrame {
+    /// The pixels, without a copy when this is the only holder (a frame from
+    /// [`NativeLayer::take_frame`]).
+    pub fn into_bytes(self) -> Vec<u8> {
+        Arc::try_unwrap(self.bgra8).unwrap_or_else(|shared| (*shared).clone())
+    }
+}
+
+/// Counters of one Linux viewer layer's presentation, for telemetry and the
+/// headless performance tests. Durations are microseconds.
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresentStats {
+    /// Frames handed to the consumer slot.
+    pub published: u64,
+    /// Frames not read back because [`NativeLayer::MAX_IN_FLIGHT`] readbacks
+    /// were already pending: the engine never waits for the compositor.
+    pub dropped_backpressure: u64,
+    /// Published frames the consumer never took before a newer one landed.
+    pub superseded: u64,
+    /// Completed frames identical to the one before, not republished.
+    pub undamaged: u64,
+    /// Readbacks whose buffer mapping failed.
+    pub failed: u64,
+    /// Readbacks submitted and not yet landed.
+    pub in_flight: u64,
+    /// Readback buffers allocated (a resize allocates anew).
+    pub buffers_allocated: u64,
+    /// CPU bytes copied out of mapped readback buffers.
+    pub copied_bytes: u64,
+    pub last_copy_us: u64,
+    pub max_copy_us: u64,
+    pub total_copy_us: u64,
+    /// Queue submission to the frame in the consumer slot.
+    pub last_latency_us: u64,
+    pub max_latency_us: u64,
+    pub total_latency_us: u64,
+    /// Of `published`, frames handed over in shared video memory (no
+    /// readback, no CPU copy).
+    pub shared_published: u64,
+    /// Exportable frame buffers allocated, and the video memory the layer
+    /// holds in them now.
+    pub shared_buffers_allocated: u64,
+    pub shared_resident_bytes: u64,
+    /// Readback-ring video memory allocated so far (staging buffers).
+    pub readback_allocated_bytes: u64,
+    /// Bytes the engine's GPU copied from the display target into a
+    /// readback or shared buffer.
+    pub gpu_copied_bytes: u64,
+    /// Bytes the compositor reported copying on its GPU out of shared
+    /// buffers (see [`NativeLayer::note_consumer_copy`]).
+    pub consumer_gpu_copied_bytes: u64,
+    /// Times the shared path was given up for the readback path.
+    pub shared_fallbacks: u64,
+}
+
+#[cfg(not(target_os = "macos"))]
+struct LinuxLayerState {
+    latest: std::sync::Mutex<Option<PresentedFrame>>,
+    generation: std::sync::atomic::AtomicU64,
+    on_frame: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Unmapped readback buffers ready for reuse, with the device they
+    /// belong to and their size.
+    free: std::sync::Mutex<Vec<(wgpu::Device, u64, wgpu::Buffer)>>,
+    /// The staging buffer of the last frame published, kept mapped: the
+    /// next frame is compared against it, and an identical one (a redraw
+    /// that changed nothing) is not copied or published again.
+    shown: std::sync::Mutex<Option<LinuxShown>>,
+    stats: std::sync::Mutex<PresentStats>,
+    #[cfg(target_os = "linux")]
+    share: std::sync::Mutex<ShareState>,
+}
+
+// SAFETY: every field is `Send + Sync` on its own (mutexes, an atomic, and
+// wgpu's native handles, which are thread-safe reference-counted ids). The
+// explicit impls keep holders of a `NativeLayer` from proving that through
+// wgpu-core's whole type graph, which overflows the default recursion limit.
+#[cfg(not(target_os = "macos"))]
+unsafe impl Send for LinuxLayerState {}
+#[cfg(not(target_os = "macos"))]
+unsafe impl Sync for LinuxLayerState {}
+
+#[cfg(not(target_os = "macos"))]
+const _: () = {
+    const fn thread_safe<T: Send + Sync>() {}
+    thread_safe::<std::sync::Mutex<Vec<(wgpu::Device, u64, wgpu::Buffer)>>>();
+    thread_safe::<std::sync::Mutex<Option<LinuxShown>>>();
+};
+
+#[cfg(not(target_os = "macos"))]
+impl std::fmt::Debug for LinuxLayerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinuxLayerState")
+            .field(
+                "generation",
+                &self.generation.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 /// The native viewer layer type. macOS viewers attach a CAMetalLayer; Linux
-/// presentation is offscreen, so this is an inert marker preserving the
-/// viewer configuration shape for cross-platform callers.
+/// publishes completed Vulkan presentation rasters into a shared frame slot
+/// that GPUI paints into the viewer aperture.
+///
+/// GPUI composites on its own wgpu device (a different wgpu major version
+/// from the engine's), so the picture crosses devices through the CPU. The
+/// path is the shortest that allows: the GPU encodes the display's 8-bit
+/// sRGB, a bounded ring of staging buffers is mapped asynchronously (the
+/// engine never blocks on the readback), each frame is copied once out of
+/// the mapping, and the consumer takes ownership of those bytes.
 #[cfg(target_os = "macos")]
 pub type NativeLayer = metal::MetalLayer;
 #[cfg(not(target_os = "macos"))]
 #[derive(Clone, Debug)]
-pub struct NativeLayer(Arc<()>);
+pub struct NativeLayer(Arc<LinuxLayerState>);
 
 #[cfg(not(target_os = "macos"))]
 impl Default for NativeLayer {
     fn default() -> Self {
-        Self(Arc::new(()))
+        Self(Arc::new(LinuxLayerState {
+            latest: std::sync::Mutex::new(None),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            on_frame: std::sync::Mutex::new(None),
+            free: std::sync::Mutex::new(Vec::new()),
+            shown: std::sync::Mutex::new(None),
+            stats: std::sync::Mutex::new(PresentStats::default()),
+            #[cfg(target_os = "linux")]
+            share: std::sync::Mutex::new(ShareState::default()),
+        }))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl NativeLayer {
+    /// Readbacks pending at once. A frame beyond this is dropped rather than
+    /// queued: the newest picture is the only one worth showing.
+    pub const MAX_IN_FLIGHT: u64 = 3;
+
+    /// The newest frame, left in place (a shared view of its bytes).
+    pub fn latest_frame(&self) -> Option<PresentedFrame> {
+        self.0.latest.lock().unwrap().clone()
+    }
+
+    /// The newest frame, removed from the slot: its bytes move to the caller.
+    pub fn take_frame(&self) -> Option<PresentedFrame> {
+        self.0.latest.lock().unwrap().take()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.0
+            .generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set_on_frame(&self, callback: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.0.on_frame.lock().unwrap() = callback;
+    }
+
+    pub fn stats(&self) -> PresentStats {
+        *self.0.stats.lock().unwrap()
+    }
+
+    /// A staging buffer for one frame's readback, or `None` under
+    /// backpressure.
+    fn lease(&self, device: &wgpu::Device, size: u64) -> Option<LinuxLease> {
+        {
+            let mut stats = self.0.stats.lock().unwrap();
+            if stats.in_flight >= Self::MAX_IN_FLIGHT {
+                stats.dropped_backpressure += 1;
+                return None;
+            }
+            stats.in_flight += 1;
+        }
+        let reused = {
+            let mut free = self.0.free.lock().unwrap();
+            // A resize or a rebuilt device leaves buffers nothing reuses.
+            free.retain(|(d, s, _)| d == device && *s == size);
+            // The ring's own bound: the pending readbacks and the shown one.
+            free.truncate(Self::MAX_IN_FLIGHT as usize);
+            free.pop().map(|(_, _, buffer)| buffer)
+        };
+        let buffer = reused.unwrap_or_else(|| {
+            {
+                let mut stats = self.0.stats.lock().unwrap();
+                stats.buffers_allocated += 1;
+                stats.readback_allocated_bytes += size;
+            }
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("viewer display readback"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+        });
+        Some(LinuxLease {
+            layer: self.clone(),
+            device: device.clone(),
+            size,
+            buffer: Some(buffer),
+        })
+    }
+
+    pub(crate) fn publish_frame(&self, width: u32, height: u32, bgra8: Vec<u8>) {
+        let generation = self
+            .0
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let superseded = self
+            .0
+            .latest
+            .lock()
+            .unwrap()
+            .replace(PresentedFrame {
+                width,
+                height,
+                generation,
+                bgra8: Arc::new(bgra8),
+            })
+            .is_some();
+        {
+            let mut stats = self.0.stats.lock().unwrap();
+            stats.published += 1;
+            stats.superseded += u64::from(superseded);
+        }
+        let cb = self.0.on_frame.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    /// A completed readback, mapped: publishes one copy of its rows unless
+    /// the picture is the one already shown. Returns whether the buffer was
+    /// kept (mapped) as the shown frame.
+    fn land(&self, buffer: &wgpu::Buffer, present: &LinuxPresent) -> Result<bool, ()> {
+        let started = std::time::Instant::now();
+        let size = present.lease.size;
+        let mapped = buffer.slice(..size).get_mapped_range().map_err(|_| ())?;
+        let (width, height) = (present.width as usize, present.height as usize);
+        let (row, padded) = (width * 4, present.padded_row);
+        let rows = |y: usize| y * padded..y * padded + row;
+        let mut shown = self.0.shown.lock().unwrap();
+        let damaged = !shown.as_ref().is_some_and(|old| {
+            (old.width, old.height, old.size) == (present.width, present.height, size)
+                && old
+                    .buffer
+                    .slice(..size)
+                    .get_mapped_range()
+                    .is_ok_and(|old| {
+                        if padded == row {
+                            old[..row * height] == mapped[..row * height]
+                        } else {
+                            (0..height).all(|y| old[rows(y)] == mapped[rows(y)])
+                        }
+                    })
+        });
+        if !damaged {
+            drop(shown);
+            let stats = {
+                let mut stats = self.0.stats.lock().unwrap();
+                stats.undamaged += 1;
+                *stats
+            };
+            self.trace(present, &stats);
+            return Ok(false);
+        }
+        let mut out = Vec::<u8>::with_capacity(row * height);
+        if padded == row {
+            out.extend_from_slice(&mapped[..row * height]);
+        } else {
+            for y in 0..height {
+                out.extend_from_slice(&mapped[rows(y)]);
+            }
+        }
+        drop(mapped);
+        if let Some(old) = shown.replace(LinuxShown {
+            device: present.lease.device.clone(),
+            buffer: buffer.clone(),
+            size,
+            width: present.width,
+            height: present.height,
+        }) {
+            old.buffer.unmap();
+            self.0
+                .free
+                .lock()
+                .unwrap()
+                .push((old.device, old.size, old.buffer));
+        }
+        drop(shown);
+        let copy_us = started.elapsed().as_micros() as u64;
+        {
+            let mut stats = self.0.stats.lock().unwrap();
+            stats.copied_bytes += out.len() as u64;
+            stats.last_copy_us = copy_us;
+            stats.max_copy_us = stats.max_copy_us.max(copy_us);
+            stats.total_copy_us += copy_us;
+        }
+        self.publish_frame(present.width, present.height, out);
+        let latency_us = present
+            .submitted
+            .lock()
+            .unwrap()
+            .map_or(0, |at| at.elapsed().as_micros() as u64);
+        let stats = {
+            let mut stats = self.0.stats.lock().unwrap();
+            stats.last_latency_us = latency_us;
+            stats.max_latency_us = stats.max_latency_us.max(latency_us);
+            stats.total_latency_us += latency_us;
+            *stats
+        };
+        self.trace(present, &stats);
+        Ok(true)
+    }
+
+    /// The counters, every 120 readbacks landed: an unchanged picture (a
+    /// static composition playing) counts, though it publishes nothing.
+    fn trace(&self, present: &LinuxPresent, stats: &PresentStats) {
+        if (stats.published + stats.undamaged) % 120 == 0 && present_trace_enabled() {
+            eprintln!(
+                "pm-engine-service: linux present {}x{} published={} dropped={} superseded={} undamaged={} failed={} copy_us(avg/max)={}/{} latency_us(avg/max)={}/{}",
+                present.width,
+                present.height,
+                stats.published,
+                stats.dropped_backpressure,
+                stats.superseded,
+                stats.undamaged,
+                stats.failed,
+                stats.total_copy_us / stats.published.max(1),
+                stats.max_copy_us,
+                stats.total_latency_us / stats.published.max(1),
+                stats.max_latency_us,
+            );
+        }
+    }
+}
+
+/// `PM_PRESENT_TRACE=1` logs the presentation counters every 120 frames.
+#[cfg(not(target_os = "macos"))]
+fn present_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PM_PRESENT_TRACE").is_some_and(|v| v != "0"))
+}
+
+/// The staging buffer holding the frame last published, still mapped.
+#[cfg(not(target_os = "macos"))]
+struct LinuxShown {
+    device: wgpu::Device,
+    buffer: wgpu::Buffer,
+    size: u64,
+    width: u32,
+    height: u32,
+}
+
+/// One staging buffer on loan from a layer's ring. Dropping it, however the
+/// frame ended, frees the in-flight slot; a buffer still held goes back for
+/// reuse.
+#[cfg(not(target_os = "macos"))]
+pub(crate) struct LinuxLease {
+    layer: NativeLayer,
+    device: wgpu::Device,
+    size: u64,
+    buffer: Option<wgpu::Buffer>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for LinuxLease {
+    fn drop(&mut self) {
+        let state = &self.layer.0;
+        if let Some(buffer) = self.buffer.take() {
+            state
+                .free
+                .lock()
+                .unwrap()
+                .push((self.device.clone(), self.size, buffer));
+        }
+        let mut stats = state.stats.lock().unwrap();
+        stats.in_flight = stats.in_flight.saturating_sub(1);
+    }
+}
+
+/// The display readback of one submission, mapped once the queue has it.
+#[cfg(not(target_os = "macos"))]
+pub(crate) struct LinuxPresent {
+    lease: LinuxLease,
+    padded_row: usize,
+    width: u32,
+    height: u32,
+    submitted: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl LinuxPresent {
+    /// Asks for the mapping; wgpu answers from a later `device.poll`, after
+    /// the submission that fills the buffer completes. Nothing waits here.
+    fn map(mut self) {
+        *self.submitted.lock().unwrap() = Some(std::time::Instant::now());
+        let Some(buffer) = self.lease.buffer.clone() else {
+            return;
+        };
+        let size = self.lease.size;
+        buffer
+            .clone()
+            .slice(..size)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let layer = self.lease.layer.clone();
+                match result.map_err(|_| ()).and_then(|()| layer.land(&buffer, &self)) {
+                    // The shown frame keeps its buffer, mapped, off the ring.
+                    Ok(true) => drop(self.lease.buffer.take()),
+                    Ok(false) => buffer.unmap(),
+                    Err(()) => {
+                        // A buffer that would not map is not reused.
+                        drop(self.lease.buffer.take());
+                        layer.0.stats.lock().unwrap().failed += 1;
+                        eprintln!("pm-engine-service: linux present map failed");
+                    }
+                }
+            });
+    }
+}
+
+/// What a submitted presentation does once its commands are queued.
+#[cfg(not(target_os = "macos"))]
+pub(crate) enum LinuxPresentTarget {
+    /// Map the staging buffer and copy it out on the CPU.
+    Readback(LinuxPresent),
+    /// Hand the shared buffer to the compositor when the GPU finishes.
+    #[cfg(target_os = "linux")]
+    Shared(SharedWrite),
+}
+
+#[cfg(not(target_os = "macos"))]
+impl LinuxPresentTarget {
+    fn submitted(self, queue: &wgpu::Queue) {
+        match self {
+            Self::Readback(present) => present.map(),
+            #[cfg(target_os = "linux")]
+            Self::Shared(write) => {
+                let submitted = std::time::Instant::now();
+                queue.on_submitted_work_done(move || write.land(submitted));
+            }
+        }
+    }
+}
+
+/// Whether a frame goes to the compositor in shared video memory.
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresentPath {
+    /// No compositor has offered to import yet.
+    Readback,
+    /// Frames are exported as video memory the compositor imports.
+    Shared,
+    /// The shared path was ruled out (the reason); frames are read back.
+    Fallback(String),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct ShareState {
+    /// The compositor's device, once it offers to import frames.
+    consumer: Option<crate::linux_share::DeviceIdentity>,
+    disabled: Option<String>,
+    /// The engine device the slots were made on, and whether it matched.
+    device: Option<(wgpu::Device, bool)>,
+    slots: Vec<Arc<SharedSlot>>,
+    latest: Option<SharedFrame>,
+}
+
+#[cfg(target_os = "linux")]
+struct SharedSlot {
+    id: u64,
+    size: u64,
+    padded_row: usize,
+    buffer: crate::linux_share::SharedBuffer,
+    busy: std::sync::atomic::AtomicBool,
+}
+
+/// Marks a slot busy while the engine writes it or the compositor holds it.
+#[cfg(target_os = "linux")]
+struct SlotLease(Arc<SharedSlot>);
+
+#[cfg(target_os = "linux")]
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        self.0
+            .busy
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct SharedWrite {
+    layer: NativeLayer,
+    slot: Arc<SharedSlot>,
+    lease: SlotLease,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl SharedWrite {
+    fn land(self, submitted: std::time::Instant) {
+        let layer = self.layer.clone();
+        {
+            let mut stats = layer.0.stats.lock().unwrap();
+            stats.in_flight = stats.in_flight.saturating_sub(1);
+        }
+        let mut share = layer.0.share.lock().unwrap();
+        if share.disabled.is_some() {
+            return;
+        }
+        let generation = layer
+            .0
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let superseded = share
+            .latest
+            .replace(SharedFrame {
+                width: self.width,
+                height: self.height,
+                row_bytes: self.slot.padded_row as u32,
+                generation,
+                slot: self.slot,
+                _lease: self.lease,
+            })
+            .is_some();
+        drop(share);
+        let latency_us = submitted.elapsed().as_micros() as u64;
+        {
+            let mut stats = layer.0.stats.lock().unwrap();
+            stats.published += 1;
+            stats.shared_published += 1;
+            stats.superseded += u64::from(superseded);
+            stats.last_latency_us = latency_us;
+            stats.max_latency_us = stats.max_latency_us.max(latency_us);
+            stats.total_latency_us += latency_us;
+            if stats.shared_published % 120 == 0 && present_trace_enabled() {
+                eprintln!(
+                    "pm-engine-service: linux present shared {}x{} published={} dropped={} superseded={} cpu_copied={} gpu_copied={} consumer_gpu_copied={} shared_resident={} latency_us(avg/max)={}/{}",
+                    self.width,
+                    self.height,
+                    stats.published,
+                    stats.dropped_backpressure,
+                    stats.superseded,
+                    stats.copied_bytes,
+                    stats.gpu_copied_bytes,
+                    stats.consumer_gpu_copied_bytes,
+                    stats.shared_resident_bytes,
+                    stats.total_latency_us / stats.published.max(1),
+                    stats.max_latency_us,
+                );
+            }
+        }
+        let cb = layer.0.on_frame.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
+/// A frame in video memory the compositor imports. Its buffer is not
+/// written again until this (and everything the compositor's GPU does with
+/// it) is dropped: release it from the compositor queue's completion.
+#[cfg(target_os = "linux")]
+pub struct SharedFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes per row in the buffer (BGRA8 premultiplied, rows padded to
+    /// wgpu's copy alignment).
+    pub row_bytes: u32,
+    pub generation: u64,
+    slot: Arc<SharedSlot>,
+    _lease: SlotLease,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for SharedFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedFrame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("row_bytes", &self.row_bytes)
+            .field("generation", &self.generation)
+            .field("buffer_id", &self.slot.id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl SharedFrame {
+    /// Identifies the buffer across frames: import each id once.
+    pub fn buffer_id(&self) -> u64 {
+        self.slot.id
+    }
+
+    pub fn size(&self) -> u64 {
+        self.slot.size
+    }
+
+    /// The exported allocation's size, for the importing allocation.
+    pub fn allocation_size(&self) -> u64 {
+        self.slot.buffer.allocation_size
+    }
+
+    /// A new opaque fd for the buffer's memory.
+    pub fn export_fd(&self) -> Result<std::os::fd::OwnedFd, String> {
+        self.slot.buffer.export_fd()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) enum SharedTarget {
+    Off,
+    Busy,
+    Slot(SharedWrite),
+}
+
+#[cfg(target_os = "linux")]
+fn share_env_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var_os("PM_PRESENT_SHARE").is_some_and(|v| v == "0"))
+}
+
+#[cfg(target_os = "linux")]
+impl NativeLayer {
+    /// Shared buffers at once: the readbacks' bound, plus the frame the
+    /// compositor holds.
+    pub const MAX_SHARED_SLOTS: usize = Self::MAX_IN_FLIGHT as usize + 1;
+
+    /// The compositor offers to import frames on the device `identity`
+    /// names; `None` means it cannot import, which keeps the readback path.
+    pub fn offer_shared(&self, identity: Option<crate::linux_share::DeviceIdentity>) {
+        match identity {
+            Some(identity) if !share_env_disabled() => {
+                let mut share = self.0.share.lock().unwrap();
+                if share.disabled.is_none() && share.consumer != Some(identity) {
+                    share.consumer = Some(identity);
+                    share.device = None;
+                }
+            }
+            Some(_) => self.refuse_shared("PM_PRESENT_SHARE=0".into()),
+            None => self.refuse_shared("the compositor cannot import video memory".into()),
+        }
+    }
+
+    /// Gives the shared path up for good (an import failed): later frames
+    /// are read back.
+    pub fn refuse_shared(&self, reason: String) {
+        let mut share = self.0.share.lock().unwrap();
+        if share.disabled.is_some() {
+            return;
+        }
+        eprintln!("pm-engine-service: linux present falls back to readback: {reason}");
+        share.disabled = Some(reason);
+        share.latest = None;
+        share.slots.clear();
+        drop(share);
+        let mut stats = self.0.stats.lock().unwrap();
+        stats.shared_fallbacks += 1;
+        stats.shared_resident_bytes = 0;
+    }
+
+    pub fn present_path(&self) -> PresentPath {
+        let share = self.0.share.lock().unwrap();
+        match (&share.disabled, share.consumer) {
+            (Some(reason), _) => PresentPath::Fallback(reason.clone()),
+            (None, Some(_)) => PresentPath::Shared,
+            (None, None) => PresentPath::Readback,
+        }
+    }
+
+    /// The newest shared frame, removed from the slot.
+    pub fn take_shared_frame(&self) -> Option<SharedFrame> {
+        self.0.share.lock().unwrap().latest.take()
+    }
+
+    /// The compositor's GPU copied `bytes` out of a shared frame.
+    pub fn note_consumer_copy(&self, bytes: u64) {
+        self.0.stats.lock().unwrap().consumer_gpu_copied_bytes += bytes;
+    }
+
+    pub(crate) fn shared_write(
+        &self,
+        device: &wgpu::Device,
+        size: u64,
+        padded_row: usize,
+        width: u32,
+        height: u32,
+    ) -> SharedTarget {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut share = self.0.share.lock().unwrap();
+        let Some(consumer) = share.consumer.filter(|_| share.disabled.is_none()) else {
+            return SharedTarget::Off;
+        };
+        if share.device.as_ref().is_none_or(|(d, _)| d != device) {
+            let matched = crate::linux_share::device_identity(device) == Some(consumer);
+            share.device = Some((device.clone(), matched));
+            share.slots.clear();
+        }
+        if !share.device.as_ref().is_some_and(|(_, matched)| *matched) {
+            drop(share);
+            self.refuse_shared("the engine and compositor run on different GPUs".into());
+            return SharedTarget::Off;
+        }
+        share
+            .slots
+            .retain(|slot| (slot.size, slot.padded_row) == (size, padded_row));
+        let free = share.slots.iter().find(|slot| {
+            slot.busy
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        });
+        let slot = match free {
+            Some(slot) => slot.clone(),
+            None if share.slots.len() >= Self::MAX_SHARED_SLOTS => {
+                drop(share);
+                self.0.stats.lock().unwrap().dropped_backpressure += 1;
+                return SharedTarget::Busy;
+            }
+            None => match crate::linux_share::SharedBuffer::new(device, size) {
+                Ok(buffer) => {
+                    let slot = Arc::new(SharedSlot {
+                        id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        size,
+                        padded_row,
+                        buffer,
+                        busy: std::sync::atomic::AtomicBool::new(true),
+                    });
+                    share.slots.push(slot.clone());
+                    self.0.stats.lock().unwrap().shared_buffers_allocated += 1;
+                    slot
+                }
+                Err(reason) => {
+                    drop(share);
+                    self.refuse_shared(format!("exporting a frame buffer failed: {reason}"));
+                    return SharedTarget::Off;
+                }
+            },
+        };
+        let resident = share.slots.iter().map(|s| s.buffer.allocation_size).sum();
+        drop(share);
+        {
+            let mut stats = self.0.stats.lock().unwrap();
+            stats.shared_resident_bytes = resident;
+            stats.in_flight += 1;
+            stats.gpu_copied_bytes += u64::from(width) * 4 * u64::from(height);
+        }
+        SharedTarget::Slot(SharedWrite {
+            layer: self.clone(),
+            lease: SlotLease(slot.clone()),
+            slot,
+            width,
+            height,
+        })
+    }
+}
+
+/// The GPU pass that encodes the presentation raster for the display, and
+/// its 8-bit target.
+#[cfg(not(target_os = "macos"))]
+struct LinuxDisplay {
+    pipeline: wgpu::RenderPipeline,
+    target: Option<wgpu::Texture>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl LinuxDisplay {
+    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+
+    fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("viewer display encode"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("display.wgsl").into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viewer display encode"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("viewer display encode"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("viewer display encode"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: Self::FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            pipeline,
+            target: None,
+        }
+    }
+
+    /// Encodes `source` into the 8-bit target and copies it to the lease's
+    /// staging buffer.
+    fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Texture,
+        output: [f32; 4],
+        buffer: &wgpu::Buffer,
+        padded_row: usize,
+        premultiply: bool,
+    ) {
+        let (width, height) = (source.width(), source.height());
+        if self
+            .target
+            .as_ref()
+            .is_none_or(|t| t.width() != width || t.height() != height)
+        {
+            self.target = Some(device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("viewer display"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: Self::FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }));
+        }
+        let target = self.target.as_ref().unwrap();
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewer display encode params"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut bytes = [0u8; 32];
+        let flags = [f32::from(u8::from(premultiply)), 0., 0., 0.];
+        for (i, v) in output.iter().chain(&flags).enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        queue.write_buffer(&uniform, 0, &bytes);
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("viewer display encode"),
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        &source.create_view(&wgpu::TextureViewDescriptor::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        });
+        {
+            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewer display encode"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: Default::default(),
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row as u32),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 }
 
@@ -682,6 +1625,9 @@ pub struct Engine {
     capture_target: Option<metal::Texture>,
     #[cfg(not(target_os = "macos"))]
     capture_target: Option<wgpu::Texture>,
+    /// The display encode of Linux viewer presentation, built on first use.
+    #[cfg(not(target_os = "macos"))]
+    display: Option<LinuxDisplay>,
     pub cache_enabled: bool,
     /// Document edition and the equivalent edition for setup-only reads.
     setup_edition: Option<(u64, u64)>,
@@ -846,6 +1792,7 @@ pub struct LinuxCommand {
     pub(crate) queue: wgpu::Queue,
     pub(crate) device: wgpu::Device,
     pub(crate) submission: std::sync::Mutex<Option<wgpu::SubmissionIndex>>,
+    pub(crate) present_target: std::sync::Mutex<Option<LinuxPresentTarget>>,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1011,6 +1958,10 @@ impl Engine {
         self.disk_next = None;
         self.pool.retain(|surface| Arc::strong_count(surface) > 1);
         self.offscreen = None;
+        #[cfg(not(target_os = "macos"))]
+        if let Some(display) = &mut self.display {
+            display.target = None;
+        }
         self.idle_released = true;
         let _ = self.gpu.device.poll(wgpu::PollType::Poll);
     }
@@ -1449,6 +2400,7 @@ impl Engine {
                     "const SDR_MAX: f32 = 1.05;",
                     &format!("const SDR_MAX: f32 = {:?}f;", pm_color::delivery::SDR_MAX),
                 );
+            let validation_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let shader = gpu
                 .device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1516,6 +2468,11 @@ impl Engine {
                     multiview_mask: Default::default(),
                     cache: None,
                 });
+            if let Some(err) = pop_validation_scope(validation_scope) {
+                return Err(anyhow!(
+                    "viewer presentation shader/pipeline validation failed: {err}"
+                ));
+            }
             (gpu.device.clone(), pipeline)
         };
         let memory_request = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
@@ -1590,6 +2547,8 @@ impl Engine {
             media_look: crate::render_cache::MEDIA_RECHECK,
             offscreen: None,
             capture_target: None,
+            #[cfg(not(target_os = "macos"))]
+            display: None,
             cache_enabled: true,
             setup_edition: None,
             camera_motion: false,
@@ -3091,16 +4050,29 @@ fn linux_texture(device: &wgpu::Device, output: Output, label: &'static str) -> 
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pop_validation_scope(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+    use std::future::Future;
+    let mut fut = std::pin::pin!(scope.pop());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(err) => err,
+        std::task::Poll::Pending => None,
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
 fn present_platform(
     engine: &mut Engine,
     surface: &Arc<ExportedSurface>,
-    _layer: Option<&NativeLayer>,
+    layer: Option<&NativeLayer>,
     output: Output,
     size: Size,
     whole: bool,
@@ -3283,11 +4255,69 @@ fn present_platform(
     } else {
         None
     };
+    let present_target = layer.and_then(|layer| {
+        let padded_row = (output.width as usize * 4)
+            .div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let size = padded_row as u64 * u64::from(output.height);
+        let mut display = engine
+            .display
+            .take()
+            .unwrap_or_else(|| LinuxDisplay::new(&engine.gpu.device));
+        #[cfg(target_os = "linux")]
+        let shared = match layer.shared_write(&engine.gpu.device, size, padded_row, output.width, output.height) {
+            SharedTarget::Off => None,
+            SharedTarget::Busy => {
+                engine.display = Some(display);
+                return None;
+            }
+            SharedTarget::Slot(write) => Some(write),
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(write) = shared {
+            display.encode(
+                &engine.gpu.device,
+                &engine.gpu.queue,
+                &mut encoder,
+                &destination,
+                params.output,
+                &write.slot.buffer.buffer,
+                padded_row,
+                true,
+            );
+            engine.display = Some(display);
+            return Some(LinuxPresentTarget::Shared(write));
+        }
+        let Some(lease) = layer.lease(&engine.gpu.device, size) else {
+            engine.display = Some(display);
+            return None;
+        };
+        display.encode(
+            &engine.gpu.device,
+            &engine.gpu.queue,
+            &mut encoder,
+            &destination,
+            params.output,
+            lease.buffer.as_ref().unwrap(),
+            padded_row,
+            false,
+        );
+        engine.display = Some(display);
+        layer.0.stats.lock().unwrap().gpu_copied_bytes += u64::from(output.width) * 4 * u64::from(output.height);
+        Some(LinuxPresentTarget::Readback(LinuxPresent {
+            lease,
+            padded_row,
+            width: output.width,
+            height: output.height,
+            submitted: std::sync::Mutex::new(None),
+        }))
+    });
     let command = LinuxCommand {
         buffer: std::sync::Mutex::new(Some(encoder.finish())),
         queue: engine.gpu.queue.clone(),
         device: engine.gpu.device.clone(),
         submission: std::sync::Mutex::new(None),
+        present_target: std::sync::Mutex::new(present_target),
     };
     Ok(Some((drawable, command, readback, presented, output)))
 }
@@ -3745,6 +4775,13 @@ impl Submission {
         .to_vec()
     }
 
+    /// Runs the wgpu callbacks that are due, the display readback's among
+    /// them, without waiting: a mapping not ready yet lands on a later poll.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn publish_linux_frame(&self) {
+        let _ = self.command.device.poll(wgpu::PollType::Poll);
+    }
+
     #[cfg(not(target_os = "macos"))]
     fn readback_bytes(&self) -> Vec<u8> {
         let b = self.readback.as_ref().unwrap();
@@ -3754,17 +4791,23 @@ impl Submission {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = tx.send(result);
             });
-        loop {
-            if let Ok(result) = rx.try_recv() {
-                if result.is_err() {
-                    return Vec::new();
-                }
-                break;
+        if let Err(err) = b.device.poll(wgpu::PollType::wait_indefinitely()) {
+            eprintln!("pm-engine-service: readback device poll failed: {err:?}");
+            return Vec::new();
+        }
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!("pm-engine-service: readback buffer map failed: {err}");
+                return Vec::new();
             }
-            let _ = b.device.poll(wgpu::PollType::Poll);
-            std::thread::yield_now();
+            Err(_) => {
+                eprintln!("pm-engine-service: readback buffer map callback dropped");
+                return Vec::new();
+            }
         }
         let Ok(mapped) = b.buffer.slice(..b.size).get_mapped_range() else {
+            eprintln!("pm-engine-service: readback get_mapped_range failed");
             b.buffer.unmap();
             return Vec::new();
         };
@@ -3917,6 +4960,9 @@ impl Submission {
         self.trace.lock().unwrap().present_requested = now();
         let index = self.command.queue.submit(Some(buffer));
         *self.command.submission.lock().unwrap() = Some(index);
+        if let Some(present) = self.command.present_target.lock().unwrap().take() {
+            present.submitted(&self.command.queue);
+        }
         self.trace.lock().unwrap().scheduled = now();
         let t = self.trace.clone();
         let lease = self.surface.clone();
@@ -7674,5 +8720,424 @@ mod playback_prepare_tests {
         let prepared = engine.prepare(&scene, Ticks::from_whole_seconds(1), spec);
         assert_eq!(prepared.len(), 1);
         assert_eq!(prepared[0].0, "upcoming");
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod linux_vulkan_tests {
+    use super::*;
+
+    #[test]
+    fn viewer_presentation_pipeline_validates_and_handles_hlg_and_scaled_modes() {
+        let gpu = pm_gpu::Gpu::new("viewer-test").expect("Vulkan GPU should initialize");
+        let engine = Engine::new(gpu).expect("Engine::new should validate viewer.wgsl on Vulkan");
+        assert_eq!(engine.gpu.info.backend, wgpu::Backend::Vulkan);
+
+        let device = &engine.gpu.device;
+        let queue = &engine.gpu.queue;
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        // Source is deliberately smaller than target so any unconditional OOB
+        // textureLoad at target coordinates would read outside src.
+        let src = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewer test src"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        // Zeroed pixels (black, alpha = 0) exercise HLG l <= 1/12, y == 0, and alpha == 0.
+        let src_bytes = vec![0u8; 4 * 4 * 8];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &src,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &src_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * 8),
+                rows_per_image: Some(4),
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        let src_view = src.create_view(&Default::default());
+
+        let dst = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewer test dst"),
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let dst_view = dst.create_view(&Default::default());
+
+        for (whole, reduced, output_mode) in [
+            (1u32, 0u32, [2.0f32, 1000.0, 1000.0, 203.0]), // whole + HLG mastering
+            (0u32, 1u32, [1.0f32, 1000.0, 1000.0, 203.0]), // reduced + PQ mastering
+            (0u32, 0u32, [3.0f32, 0.0, 0.0, 0.0]),         // 1:1 + SDR delivery
+        ] {
+            let params = crate::OverlayParams {
+                count: 0,
+                reduced,
+                whole,
+                channels: 0,
+                output: output_mode,
+                canvas: [0.0, 0.0, 16.0, 16.0],
+                drawable: [16.0, 16.0],
+                range: [1.0, 0.0],
+                lines: [crate::OverlayLine {
+                    ends: [0.0; 4],
+                    color: [0.0; 4],
+                }; crate::OverlayGeometry::MAX_LINES],
+            };
+            let uniform_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&params as *const crate::OverlayParams).cast::<u8>(),
+                    std::mem::size_of::<crate::OverlayParams>(),
+                )
+            };
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("viewer test params"),
+                size: uniform_bytes.len() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&uniform, 0, uniform_bytes);
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("viewer test bind group"),
+                layout: &engine.pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: uniform.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("viewer test pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &dst_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&engine.pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            queue.submit([encoder.finish()]);
+            let bytes = pm_gpu::readback::read_raw(device, queue, &dst).unwrap();
+            assert_eq!(bytes.len(), 16 * 16 * 8);
+            for chunk in bytes.chunks_exact(2) {
+                let v = half::f16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
+                assert!(v.is_finite(), "viewer.wgsl produced non-finite value {v}");
+            }
+        }
+
+        let validation_err = pop_validation_scope(validation_scope);
+        assert!(
+            validation_err.is_none(),
+            "unexpected Vulkan validation error: {validation_err:?}"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn linux_display_encode(
+        gpu: &pm_gpu::Gpu,
+        layer: &NativeLayer,
+        display: &mut LinuxDisplay,
+        width: u32,
+        height: u32,
+        pixels: &[[f32; 4]],
+        output: [f32; 4],
+    ) {
+        let source = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("display encode source"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let bytes: Vec<u8> = pixels
+            .iter()
+            .flat_map(|p| p.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()))
+            .collect();
+        gpu.queue.write_texture(
+            source.as_image_copy(),
+            &bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 8),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let padded_row = (width as usize * 4).div_ceil(256) * 256;
+        let lease = layer
+            .lease(&gpu.device, padded_row as u64 * u64::from(height))
+            .expect("a free staging buffer");
+        display.encode(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &source,
+            output,
+            lease.buffer.as_ref().unwrap(),
+            padded_row,
+            false,
+        );
+        gpu.queue.submit([encoder.finish()]);
+        LinuxPresent {
+            lease,
+            padded_row,
+            width,
+            height,
+            submitted: std::sync::Mutex::new(None),
+        }
+        .map();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn linux_settle(gpu: &pm_gpu::Gpu, layer: &NativeLayer) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while layer.stats().in_flight != 0 {
+            assert!(std::time::Instant::now() < deadline, "{:?}", layer.stats());
+            let _ = gpu.device.poll(wgpu::PollType::Poll);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn srgb8(v: f32) -> i32 {
+        let v = v.clamp(0., 1.);
+        let s = if v <= 0.0031308 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1. / 2.4) - 0.055
+        };
+        (s * 255.).round() as i32
+    }
+
+    /// The display encode against a CPU reference: SDR/EDR views are linear
+    /// Display P3 (premultiplied), PQ and HLG masters are BT.2100 signal.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_display_encode_is_colour_correct() {
+        let gpu = pm_gpu::Gpu::new("linux-display-encode").expect("Vulkan GPU should initialize");
+        let layer = NativeLayer::default();
+        let mut display = LinuxDisplay::new(&gpu.device);
+        let close = |got: &[u8], want: [i32; 4], what: &str| {
+            for c in 0..4 {
+                assert!(
+                    (i32::from(got[c]) - want[c]).abs() <= 1,
+                    "{what}: got {got:?}, want {want:?} (BGRA)"
+                );
+            }
+        };
+        // sRGB primaries expressed in linear Display P3, as viewer.wgsl
+        // writes them: the display must get pure sRGB back.
+        let p3 = |r: f32, g: f32, b: f32| {
+            [
+                0.8224621 * r + 0.1775380 * g,
+                0.0331941 * r + 0.9668058 * g,
+                0.0170827 * r + 0.0723974 * g + 0.9105199 * b,
+            ]
+        };
+        let [rr, rg, rb] = p3(1., 0., 0.);
+        let [gr, gg, gb] = p3(0., 1., 0.);
+        let [hr, hg, hb] = p3(0.5, 0.25, 0.125);
+        let pixels = [
+            [rr, rg, rb, 1.],
+            [gr, gg, gb, 1.],
+            [1., 1., 1., 1.],
+            // Half-transparent mid grey, premultiplied.
+            [0.09, 0.09, 0.09, 0.5],
+            [0., 0., 0., 0.],
+            // Above SDR white clips to white on the SDR compositor.
+            [4., 4., 4., 1.],
+            [hr, hg, hb, 1.],
+            [0., 0., 0., 1.],
+        ];
+        {
+            linux_display_encode(&gpu, &layer, &mut display, 4, 2, &pixels, [3., 0., 0., 0.]);
+            linux_settle(&gpu, &layer);
+            let frame = layer.take_frame().expect("an encoded frame");
+            assert_eq!((frame.width, frame.height), (4, 2));
+            let px: Vec<&[u8]> = frame.bgra8.chunks_exact(4).collect();
+            close(px[0], [0, 0, 255, 255], "sRGB red");
+            close(px[1], [0, 255, 0, 255], "sRGB green");
+            close(px[2], [255, 255, 255, 255], "white");
+            close(px[3], [srgb8(0.18), srgb8(0.18), srgb8(0.18), 128], "straight alpha");
+            close(px[4], [0, 0, 0, 0], "transparent");
+            close(px[5], [255, 255, 255, 255], "clipped highlight");
+            close(px[6], [srgb8(0.125), srgb8(0.25), srgb8(0.5), 255], "mixed colour");
+            close(px[7], [0, 0, 0, 255], "opaque black");
+        }
+        // The EDR view encodes the same picture: nothing is republished.
+        linux_display_encode(&gpu, &layer, &mut display, 4, 2, &pixels, [0.; 4]);
+        linux_settle(&gpu, &layer);
+        assert!(layer.take_frame().is_none());
+        assert_eq!(layer.stats().undamaged, 1);
+
+        // PQ: 203 nits is SDR white, 0 is black, 1000 nits clips.
+        let pq = |nits: f32| {
+            let y = (nits / 10000.).powf(2610. / 16384.);
+            ((3424. / 4096. + 2413. / 128. * y) / (1. + 2392. / 128. * y)).powf(2523. / 32.)
+        };
+        let grey = pq(203. * 0.18);
+        let pixels = [
+            [pq(203.), pq(203.), pq(203.), 1.],
+            [grey, grey, grey, 1.],
+            [pq(1000.), pq(1000.), pq(1000.), 1.],
+            [pq(0.), pq(0.), pq(0.), 1.],
+        ];
+        linux_display_encode(&gpu, &layer, &mut display, 2, 2, &pixels, [1., 1000., 1000., 203.]);
+        linux_settle(&gpu, &layer);
+        let frame = layer.take_frame().expect("a PQ frame");
+        let px: Vec<&[u8]> = frame.bgra8.chunks_exact(4).collect();
+        close(px[0], [255, 255, 255, 255], "PQ SDR white");
+        close(px[1], [srgb8(0.18); 4].tap_alpha(), "PQ mid grey");
+        close(px[2], [255, 255, 255, 255], "PQ highlight");
+        close(px[3], [0, 0, 0, 255], "PQ black");
+
+        // HLG at a 1000-nit peak: signal 0.75 is the 203-nit reference white.
+        let hlg = |l: f32| {
+            if l <= 1. / 12. {
+                (3. * l).sqrt()
+            } else {
+                0.17883277 * (12. * l - 0.28466892).ln() + 0.55991073
+            }
+        };
+        let scene = |nits: f32| hlg((nits / 1000.).powf(1. / 1.2));
+        let pixels = [
+            [scene(203.), scene(203.), scene(203.), 1.],
+            [scene(203. * 0.18), scene(203. * 0.18), scene(203. * 0.18), 1.],
+            [0., 0., 0., 1.],
+            [1., 1., 1., 1.],
+        ];
+        linux_display_encode(&gpu, &layer, &mut display, 2, 2, &pixels, [2., 1000., 1000., 203.]);
+        linux_settle(&gpu, &layer);
+        let frame = layer.take_frame().expect("an HLG frame");
+        let px: Vec<&[u8]> = frame.bgra8.chunks_exact(4).collect();
+        close(px[0], [255, 255, 255, 255], "HLG reference white");
+        close(px[1], [srgb8(0.18); 4].tap_alpha(), "HLG mid grey");
+        close(px[2], [0, 0, 0, 255], "HLG black");
+        close(px[3], [255, 255, 255, 255], "HLG peak");
+        assert_eq!(layer.stats().failed, 0);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    trait TapAlpha {
+        fn tap_alpha(self) -> [i32; 4];
+    }
+    #[cfg(not(target_os = "macos"))]
+    impl TapAlpha for [i32; 4] {
+        fn tap_alpha(mut self) -> [i32; 4] {
+            self[3] = 255;
+            self
+        }
+    }
+
+    /// The ring never queues: beyond `MAX_IN_FLIGHT` pending readbacks a
+    /// frame is dropped, a repeated picture is not republished, and buffers
+    /// come back for reuse.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_layer_backpressure_damage_and_buffer_reuse() {
+        let gpu = pm_gpu::Gpu::new("linux-layer-ring").expect("Vulkan GPU should initialize");
+        let layer = NativeLayer::default();
+        let leases: Vec<_> = (0..NativeLayer::MAX_IN_FLIGHT)
+            .map(|_| layer.lease(&gpu.device, 4096).expect("a slot"))
+            .collect();
+        assert!(layer.lease(&gpu.device, 4096).is_none(), "the ring is full");
+        let stats = layer.stats();
+        assert_eq!(stats.dropped_backpressure, 1);
+        assert_eq!(stats.in_flight, NativeLayer::MAX_IN_FLIGHT);
+        assert_eq!(stats.buffers_allocated, NativeLayer::MAX_IN_FLIGHT);
+        // A frame abandoned before submission still frees its slot.
+        drop(leases);
+        assert_eq!(layer.stats().in_flight, 0);
+        let reused = layer.lease(&gpu.device, 4096).expect("a freed slot");
+        assert_eq!(layer.stats().buffers_allocated, NativeLayer::MAX_IN_FLIGHT);
+        drop(reused);
+        // Another size retires the old buffers.
+        let resized = layer.lease(&gpu.device, 8192).expect("a resized slot");
+        assert_eq!(layer.stats().buffers_allocated, NativeLayer::MAX_IN_FLIGHT + 1);
+        assert!(layer.0.free.lock().unwrap().is_empty());
+        drop(resized);
+
+        let mut display = LinuxDisplay::new(&gpu.device);
+        let red = [[1., 0., 0., 1.]; 4];
+        let blue = [[0., 0., 1., 1.]; 4];
+        let wakes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = wakes.clone();
+        layer.set_on_frame(Some(Arc::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })));
+        for pixels in [&red, &red, &blue, &blue, &red] {
+            linux_display_encode(&gpu, &layer, &mut display, 2, 2, pixels, [3., 0., 0., 0.]);
+            linux_settle(&gpu, &layer);
+        }
+        let stats = layer.stats();
+        assert_eq!(stats.published, 3, "{stats:?}");
+        assert_eq!(stats.undamaged, 2, "{stats:?}");
+        assert_eq!(stats.superseded, 2, "{stats:?}");
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(layer.generation(), 3);
+        // The same picture at another size is new content.
+        linux_display_encode(&gpu, &layer, &mut display, 4, 1, &red, [3., 0., 0., 0.]);
+        linux_settle(&gpu, &layer);
+        assert_eq!(layer.stats().published, 4);
+        let frame = layer.take_frame().unwrap();
+        assert_eq!((frame.width, frame.height, frame.bgra8.len()), (4, 1, 16));
     }
 }

@@ -96,13 +96,7 @@ fn matmul_t(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
         );
     }
     #[cfg(not(target_os = "macos"))]
-    for row in 0..m {
-        let a = &a[row * k..row * k + k];
-        for (col, out) in c[row * n..row * n + n].iter_mut().enumerate() {
-            let b = &b[col * k..col * k + k];
-            *out = a.iter().zip(b).map(|(a, b)| a * b).sum();
-        }
-    }
+    sgemm(a, b, (1, k), m, n, k, c);
 }
 /// `c[m×n] = a[m×k] · b[k×n]`, row-major.
 fn matmul(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
@@ -131,18 +125,61 @@ fn matmul(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
         );
     }
     #[cfg(not(target_os = "macos"))]
-    {
-        c[..m * n].fill(0.);
-        for row in 0..m {
-            for inner in 0..k {
-                let scale = a[row * k + inner];
-                let (b, c) = (&b[inner * n..inner * n + n], &mut c[row * n..row * n + n]);
-                for (out, b) in c.iter_mut().zip(b) {
-                    *out += scale * b;
-                }
-            }
+    sgemm(a, b, (n, 1), m, n, k, c);
+}
+/// `c[m×n] = a[m×k] · b`, with `b`'s k×n elements at `(row, col)` strides:
+/// SIMD-packed kernels, the rows split across the cores for large products.
+/// Each row's sum runs the same way whatever the split, so the result doesn't
+/// depend on the core count or on how the audio was chunked.
+#[cfg(not(target_os = "macos"))]
+fn sgemm(
+    a: &[f32],
+    b: &[f32],
+    strides: (usize, usize),
+    m: usize,
+    n: usize,
+    k: usize,
+    c: &mut [f32],
+) {
+    let rows = |a: &[f32], m: usize, c: &mut [f32]| {
+        // SAFETY: `a` holds m×k, `b` k×n at its strides and `c` m×n, as the
+        // callers assert; sgemm reads a and b and writes c within them.
+        unsafe {
+            matrixmultiply::sgemm(
+                m,
+                k,
+                n,
+                1.,
+                a.as_ptr(),
+                k as isize,
+                1,
+                b.as_ptr(),
+                strides.0 as isize,
+                strides.1 as isize,
+                0.,
+                c.as_mut_ptr(),
+                n as isize,
+                1,
+            );
         }
+    };
+    let cores = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8);
+    // Below a few million multiply-adds the threads cost more than they save.
+    let parts = cores.min(m.div_ceil(16)).min(m * n * k / (1 << 21)).max(1);
+    if parts == 1 {
+        return rows(a, m, c);
     }
+    let per = m.div_ceil(parts);
+    std::thread::scope(|scope| {
+        for (a, c) in a[..m * k]
+            .chunks(per * k)
+            .zip(c[..m * n].chunks_mut(per * n))
+        {
+            scope.spawn(move || rows(a, c.len() / n, c));
+        }
+    });
 }
 fn gelu(x: &mut [f32]) {
     for v in x {
@@ -703,9 +740,13 @@ pub fn frames_for(samples: usize) -> usize {
     }
     len
 }
-/// A word's letters as model classes (A–Z and the apostrophe).
+/// A word's letters as model classes (A–Z and the apostrophe), as the word
+/// is spoken: a written token ("150,000", "6", "50%") is read out first
+/// ([`crate::spoken`]), so it has letters to fit like any other word.
 pub fn spell(word: &str) -> Vec<usize> {
-    word.to_uppercase()
+    crate::spoken::spoken(word)
+        .concat()
+        .to_uppercase()
         .chars()
         .filter_map(|c| LETTERS.find(c).map(|i| 5 + i))
         .collect()
@@ -822,6 +863,152 @@ pub fn letter_fits(emissions: &Emissions, words: &[&str]) -> Vec<Option<LetterFi
         })
         .collect()
 }
+/// What the aligner's own model hears, with no words given: the most
+/// likely class each frame, repeats merged, blanks dropped, split into
+/// words at the word delimiter (seconds from frame 0). A second ear beside
+/// the speech model, on the same emissions the letter fits use (w231).
+pub fn greedy(emissions: &Emissions) -> Vec<Word> {
+    const DELIMITER: usize = 4;
+    let mut out: Vec<Word> = vec![];
+    let mut text = String::new();
+    let (mut start, mut end) = (0usize, 0usize);
+    let mut last = BLANK;
+    let close = |text: &mut String, start: usize, end: usize, out: &mut Vec<Word>| {
+        if !text.is_empty() {
+            out.push(Word { text: std::mem::take(text).to_lowercase(), start: start as f64 * FRAME_SECONDS, end: (end + 1) as f64 * FRAME_SECONDS, confidence: None });
+        }
+    };
+    for f in 0..emissions.frames() {
+        let row = &emissions.probs[f * CLASSES..(f + 1) * CLASSES];
+        let best = (0..CLASSES).max_by(|&a, &b| row[a].total_cmp(&row[b])).unwrap_or(BLANK);
+        if best != last {
+            if best == DELIMITER {
+                close(&mut text, start, end, &mut out);
+            } else if best >= 5 {
+                if text.is_empty() {
+                    start = f;
+                }
+                text.push(LETTERS.as_bytes()[best - 5] as char);
+                end = f;
+            }
+        } else if best >= 5 {
+            end = f;
+        }
+        last = best;
+    }
+    close(&mut text, start, end, &mut out);
+    out
+}
+/// Contractions a speech model writes without their "n't" when the t is
+/// soft (w242: "money can't." came out "money can."): the word heard and
+/// what may have been said.
+const DROPPED_NOT: &[(&str, &str)] = &[
+    ("can", "can't"), ("do", "don't"), ("does", "doesn't"), ("did", "didn't"), ("is", "isn't"),
+    ("are", "aren't"), ("was", "wasn't"), ("were", "weren't"), ("could", "couldn't"),
+    ("would", "wouldn't"), ("should", "shouldn't"), ("have", "haven't"), ("has", "hasn't"),
+    ("had", "hadn't"), ("will", "won't"), ("ain", "ain't"),
+];
+/// A contraction's last letters heard at least this well (mean log-probability).
+const NOT_HEARD: f32 = -2.0;
+/// The second decode's words must fit the sound this much better than the
+/// word the speech model wrote (mean log-probability per letter).
+const REHEARD_BETTER: f32 = 1.0;
+/// What the short-word recovery pass heard instead of a word.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reheard {
+    pub words: Vec<Word>,
+    pub why: &'static str,
+}
+/// Whether a word looks misheard: a run of three or more capitals that is
+/// no acronym the speech model knows how to say (w242: "I interview" came
+/// out "INEV"), or one the model was unsure of.
+pub fn looks_misheard(word: &Word) -> bool {
+    let core: String = word.text.trim().chars().filter(|c| c.is_alphabetic()).collect();
+    let caps = core.chars().count() >= 3 && core.chars().all(|c| c.is_uppercase());
+    caps || word.confidence.is_some_and(|c| c < 0.4)
+}
+/// Whether the recovery pass reads a word again: one that looks misheard,
+/// or a word whose "n't" a speech model drops, before quiet or at a
+/// sentence's end (where a soft t goes unwritten).
+pub fn worth_rehearing(word: &Word, quiet_after: f64) -> bool {
+    let text = word.text.trim();
+    let core: String = text.chars().take_while(|c| c.is_alphanumeric() || *c == '\'').collect::<String>().to_lowercase();
+    looks_misheard(word)
+        || (DROPPED_NOT.iter().any(|(w, _)| *w == core) && (quiet_after >= 0.08 || text.ends_with(['.', '!', '?', ','])))
+}
+/// The short-word recovery pass, on the aligner's own emissions `em` over
+/// `said`'s sound and the quiet after it (`said`'s times in seconds from
+/// frame 0): a contraction whose "n't" is in the sound, or, for a word that
+/// looks misheard, what the aligner's free decode hears there when it fits
+/// the sound clearly better. `None` keeps the word.
+pub fn rehear(em: &Emissions, said: &Word) -> Option<Reheard> {
+    let text = said.text.trim();
+    let core: String = text.chars().take_while(|c| c.is_alphanumeric() || *c == '\'').collect();
+    let tail = &text[core.len()..];
+    let lower = core.to_lowercase();
+    if let Some((_, contraction)) = DROPPED_NOT.iter().find(|(w, _)| *w == lower) {
+        // The apostrophe is often not voiced in the model's letters: the
+        // better of the two spellings.
+        let bare = contraction.replace('\'', "");
+        let full = [letter_fits(em, &[contraction])[0], letter_fits(em, &[&bare])[0]]
+            .into_iter()
+            .flatten()
+            .max_by(|a, b| a.tail.total_cmp(&b.tail));
+        if let (Some(base), Some(full)) = (letter_fits(em, &[&lower])[0], full)
+            && full.tail > NOT_HEARD
+            && full.score > base.score - 0.25
+        {
+            let mut cased: String = contraction.to_string();
+            if core.chars().next().is_some_and(char::is_uppercase) {
+                cased = cased[..1].to_uppercase() + &cased[1..];
+            }
+            return Some(Reheard {
+                words: vec![Word { text: format!("{cased}{tail}"), start: said.start, end: said.end.max(full.end), confidence: None }],
+                why: "its \"n't\" is in the sound",
+            });
+        }
+        return None;
+    }
+    if !looks_misheard(said) {
+        return None;
+    }
+    let heard: Vec<Word> = greedy(em)
+        .into_iter()
+        .filter(|w| w.end > said.start - 0.05 && w.start < said.end + 0.05)
+        .collect();
+    let plausible = |w: &Word| w.text == "i" || w.text == "a" || (w.text.chars().count() >= 2 && w.text.chars().any(|c| "aeiouy".contains(c)));
+    if heard.is_empty() || !heard.iter().all(plausible) {
+        return None;
+    }
+    let joined: String = heard.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+    if joined == lower || joined.replace(' ', "").len() < lower.len() {
+        return None;
+    }
+    let texts: Vec<&str> = heard.iter().map(|w| w.text.as_str()).collect();
+    let theirs = letter_fits(em, &texts);
+    let ours = letter_fits(em, &[&lower])[0]?;
+    if theirs.iter().any(Option::is_none) {
+        return None;
+    }
+    let mean = theirs.iter().flatten().map(|f| f.score).sum::<f32>() / theirs.len() as f32;
+    if mean < ours.score + REHEARD_BETTER {
+        return None;
+    }
+    let last = heard.len() - 1;
+    Some(Reheard {
+        words: heard
+            .iter()
+            .enumerate()
+            .map(|(k, w)| Word {
+                text: format!("{}{}", if w.text == "i" { "I".to_string() } else { w.text.clone() }, if k == last { tail } else { "" }),
+                start: w.start,
+                end: w.end,
+                confidence: None,
+            })
+            .collect(),
+        why: "the aligner's own decode hears these words there, and they fit the sound far better",
+    })
+}
 /// 10 ms energy in dB, frame `i` centred on `i × 10 ms` (as [`Stream`] keeps it).
 #[cfg(test)]
 fn energy_db(samples: &[f32]) -> Vec<f32> {
@@ -889,7 +1076,7 @@ fn fit(probs: &[f32], db: &[f32], first: usize, words: &mut [Word]) {
             words[i].end = round(e);
         }
     }
-    // Unspellable words sit between their timed neighbours.
+    // Words with nothing to say (a dash) sit between their timed neighbours.
     for i in 0..words.len() {
         if timed[i].is_none() {
             let before = (0..i)
@@ -925,9 +1112,105 @@ mod tests {
         e
     }
     #[test]
+    fn matrix_products_match_the_textbook_sum() {
+        // Odd sizes cross every kernel's block edges.
+        let (m, n, k) = (37, 29, 131);
+        let value = |i: usize| ((i * 7919 % 1013) as f32 / 1013. - 0.5) * 2.;
+        let a: Vec<f32> = (0..m * k).map(value).collect();
+        let b: Vec<f32> = (0..k * n).map(|i| value(i + 17)).collect();
+        let reference = |transposed: bool| -> Vec<f32> {
+            let mut c = vec![0f32; m * n];
+            for r in 0..m {
+                for col in 0..n {
+                    c[r * n + col] = (0..k)
+                        .map(|i| {
+                            a[r * k + i]
+                                * if transposed {
+                                    b[col * k + i]
+                                } else {
+                                    b[i * n + col]
+                                }
+                        })
+                        .sum();
+                }
+            }
+            c
+        };
+        let close = |got: &[f32], want: &[f32]| {
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() <= 1e-4 * w.abs().max(1.), "{g} vs {w}");
+            }
+        };
+        let mut c = vec![f32::NAN; m * n];
+        matmul_t(&a, &b, m, n, k, &mut c);
+        close(&c, &reference(true));
+        let mut c = vec![f32::NAN; m * n];
+        matmul(&a, &b, m, n, k, &mut c);
+        close(&c, &reference(false));
+        // The same rows in a smaller batch come out bit-for-bit the same,
+        // which streamed emissions rely on.
+        let mut whole = vec![0f32; m * n];
+        matmul_t(&a, &b, m, n, k, &mut whole);
+        let mut head = vec![0f32; 5 * n];
+        matmul_t(&a, &b, 5, n, k, &mut head);
+        assert_eq!(head, whole[..5 * n]);
+    }
+    #[test]
+    fn greedy_reads_words_off_the_emissions() {
+        let (h, i) = (spell("H")[0], spell("I")[0]);
+        let e = Emissions { probs: sure(&[0, h, h, 0, i, 4, 4, 0, i, 0, 0, h, 0, h, 4]), db: vec![] };
+        let words = greedy(&e);
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["hi", "ihh"]);
+        assert!((words[0].start - 0.02).abs() < 1e-9 && (words[0].end - 0.1).abs() < 1e-9, "{words:?}");
+    }
+    /// Emissions spelling `text` (blank between letters, the delimiter
+    /// between words), each letter `frames` frames, with `pad` blanks after.
+    fn spoken(text: &str, frames: usize, pad: usize) -> Vec<usize> {
+        let mut plan = vec![0];
+        for (k, word) in text.split(' ').enumerate() {
+            if k > 0 {
+                plan.extend([4, 4]);
+            }
+            for c in spell(word) {
+                plan.extend(std::iter::repeat_n(c, frames));
+                plan.push(0);
+            }
+        }
+        plan.extend(std::iter::repeat_n(0, pad));
+        plan
+    }
+    /// w242: a contraction whose n't is in the sound comes back whole; one
+    /// whose t isn't stays as heard.
+    #[test]
+    fn a_dropped_nt_in_the_sound_is_heard_again() {
+        let e = Emissions { probs: sure(&spoken("cant", 3, 10)), db: vec![] };
+        let said = Word { text: "can.".into(), start: 0.02, end: 0.3, confidence: None };
+        let r = rehear(&e, &said).expect("can't");
+        assert_eq!(r.words[0].text, "can't.");
+        let e = Emissions { probs: sure(&spoken("can", 3, 10)), db: vec![] };
+        assert_eq!(rehear(&e, &said), None);
+    }
+    /// w242: "I interview" written "INEV": the aligner's own decode hears
+    /// the words, which fit the sound far better; a word that doesn't look
+    /// misheard is left alone.
+    #[test]
+    fn a_misheard_run_of_capitals_is_read_again() {
+        let e = Emissions { probs: sure(&spoken("i interview", 2, 6)), db: vec![] };
+        let frames = e.frames() as f64 * FRAME_SECONDS;
+        let said = Word { text: "INEV".into(), start: 0.0, end: frames, confidence: None };
+        let r = rehear(&e, &said).expect("reheard");
+        let texts: Vec<&str> = r.words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["I", "interview"]);
+        let fine = Word { text: "Interview".into(), start: 0.0, end: frames, confidence: None };
+        assert_eq!(rehear(&e, &fine), None);
+    }
+    #[test]
     fn spelling_keeps_letters_and_apostrophes() {
         assert_eq!(spell("It's"), vec![5 + 5, 5 + 1, 5 + 22, 5 + 7]);
-        assert!(spell("150").is_empty());
+        assert_eq!(spell("150"), spell("onehundredfifty"));
+        assert_eq!(spell("6,"), spell("six"));
+        assert!(spell("—").is_empty());
     }
     #[test]
     fn frames_follow_the_feature_encoder() {
@@ -1007,7 +1290,7 @@ mod tests {
         let samples = vec![0f32; 7 * HOP];
         let mut words = vec![
             word("a", 0., 0.1),
-            word("150", 0.1, 0.2),
+            word("—", 0.1, 0.2),
             word("a", 0.2, 0.3),
         ];
         fit(&e, &energy_db(&samples), 0, &mut words);

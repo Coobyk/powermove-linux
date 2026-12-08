@@ -122,6 +122,12 @@ fn ffmpeg_config(target_os: &str) -> FfmpegConfig {
     let dir = std::env::var_os("PM_FFMPEG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| default_ffmpeg_dir(target_os));
+    // Rerun once Powermove's build appears (or is rebuilt) at the same path;
+    // otherwise a pkg-config fallback chosen earlier stays cached.
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("include/libavcodec/version.h").display()
+    );
     if powermove_ffmpeg(&dir, target_os) {
         return FfmpegConfig {
             include: vec![dir.join("include")],

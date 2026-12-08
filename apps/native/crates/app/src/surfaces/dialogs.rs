@@ -11,9 +11,8 @@ pub use crate::surfaces::sheet_layout;
 
 #[cfg(not(target_os = "macos"))]
 pub mod appkit {
-    //! Desktop-backed Linux dialogs. The primary settings/library sheets use
-    //! GPUI state; this infrequent destructive composition choice uses zenity
-    //! or kdialog so it remains functional before the GPUI dialog chrome lands.
+    //! GPUI Linux sheets using the same id-addressed surface model as the
+    //! AppKit implementation.
     use super::PrecomposeDraft;
 
     #[derive(Debug, Default)]
@@ -25,38 +24,49 @@ pub mod appkit {
     }
 
     pub fn precompose_sheet(
-        _owner: &crate::platform::NSWindow,
+        owner: &crate::platform::NSWindow,
         draft: &PrecomposeDraft,
-        _tokens: &pm_design::Tokens,
+        tokens: &pm_design::Tokens,
         _mtm: (),
     ) -> PrecomposeSheet {
+        let surface = draft.surface(super::DialogId("precompose".into()), super::WindowId("editor".into()));
+        let open = crate::sheets::OpenSheet::present(
+            crate::sheets::from_surface(&surface, tokens),
+            owner,
+            Some("name"),
+        );
         let (done, result) = async_channel::bounded(1);
-        let mut answer = draft.clone();
+        let actions = open.actions.clone();
+        let sheet = open.sheet.clone();
+        let original = draft.clone();
         std::thread::spawn(move || {
-            let chosen = if crate::platform::command_available("zenity") {
-                std::process::Command::new("zenity")
-                    .args([
-                        "--forms",
-                        "--title=Pre-compose",
-                        "--text=Pre-compose the selected layers?",
-                        "--add-entry=Name",
-                    ])
-                    .arg("--forms-separator=\n")
-                    .output()
-                    .ok()
-                    .filter(|out| out.status.success())
-                    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-            } else {
-                None
-            };
-            if let Some(name) = chosen {
-                if !name.is_empty() {
-                    answer.name = name;
+            let mut answer = None;
+            while let Ok(id) = actions.recv_blocking() {
+                match id.as_str() {
+                    "leave" | "move" => {
+                        let leave = sheet.values.lock().unwrap().get("leave").is_some_and(|v| v == "true");
+                        sheet.set_enabled("adjust", !leave);
+                        sheet.set_enabled("size", !leave);
+                    }
+                    "apply" => {
+                        let values = sheet.values.lock().unwrap().clone();
+                        let on = |id: &str| values.get(id).is_some_and(|v| v == "true");
+                        answer = Some(PrecomposeDraft {
+                            name: values.get("name").cloned().unwrap_or_default(),
+                            leave: on("leave"),
+                            adjust_duration: on("adjust"),
+                            size_to_selection: on("size"),
+                            open_after: on("open"),
+                            ..original.clone()
+                        });
+                        break;
+                    }
+                    "cancel" => break,
+                    _ => {}
                 }
-                let _ = done.try_send(Some(answer));
-            } else {
-                let _ = done.try_send(None);
             }
+            open.close();
+            let _ = done.try_send(answer);
         });
         PrecomposeSheet {
             target: std::sync::Arc::new(PrecomposeTarget),

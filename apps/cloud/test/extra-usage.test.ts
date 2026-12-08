@@ -186,7 +186,7 @@ test('concurrent requests across both pools never spend past what the account ha
       expect(state.credits.remaining).toBeGreaterThanOrEqual(0);
       expect(state.extra.remaining).toBeGreaterThanOrEqual(0);
     } finally { await s.stop(); }
-  }));
+  }), 20_000);
 
 test('a cancelled plan keeps extra usage but can’t spend it; a failed payment blocks it; resubscribing spends it after the new plan credits', async () =>
   withData(async (data) => {

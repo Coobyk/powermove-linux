@@ -310,6 +310,15 @@ fn a_changed_file_a_relinked_file_or_another_model_is_transcribed_again() {
     assert_eq!(fake.runs.lock().unwrap().len(), 2);
     // Same length, other bytes, written later.
     std::fs::write(&a, b"third  cut, longer").unwrap();
+    // Linux stamps writes from a coarse clock: two writes this close can
+    // share a modification time, so make "later" explicit.
+    let later = std::fs::metadata(&a).unwrap().modified().unwrap() + Duration::from_secs(2);
+    std::fs::File::options()
+        .write(true)
+        .open(&a)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
     ask(&service, &a);
     assert_eq!(fake.runs.lock().unwrap().len(), 3);
     // Relinked to another file.

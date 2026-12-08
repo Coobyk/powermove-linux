@@ -1260,15 +1260,15 @@ fn anchor_align_selection_left_skips_locked_and_is_idempotent() {
     let original = layer(&s, "locked");
     let before_box = projected_anchor(&s, "box");
     let before_top = projected_anchor(&s, "top");
-    let shift = 0.0 - before_box.0.min(before_top.0);
+    let target = before_box.0.min(before_top.0);
     let command = || TransformCommand::Align {
         layer_ids: vec!["box".into(), "locked".into(), "top".into()],
         mode: AlignMode::Left,
         time: 0.0,
     };
     run(&mut s, command());
-    close(projected_anchor(&s, "box").0, before_box.0 + shift);
-    close(projected_anchor(&s, "top").0, before_top.0 + shift);
+    close(projected_anchor(&s, "box").0, target);
+    close(projected_anchor(&s, "top").0, target);
     assert_eq!(layer(&s, "locked"), original);
     assert_eq!(s.history().len(), 1);
     let before = s.revision();
@@ -1277,12 +1277,11 @@ fn anchor_align_selection_left_skips_locked_and_is_idempotent() {
 }
 
 #[test]
-fn anchor_align_multi_selection_centers_selection_midpoint_preserving_spacing() {
+fn anchor_align_multi_selection_centers_every_anchor_on_the_selection_midpoint() {
     use pm_kernel::{TransformCommand, commands::transform::AlignMode};
     let mut s = store();
     let a = projected_anchor(&s, "top");
     let b = projected_anchor(&s, "box");
-    let spacing_y = b.1 - a.1;
     run(
         &mut s,
         TransformCommand::Align {
@@ -1293,9 +1292,10 @@ fn anchor_align_multi_selection_centers_selection_midpoint_preserving_spacing() 
     );
     let a_after = projected_anchor(&s, "top");
     let b_after = projected_anchor(&s, "box");
-    // Comp height is 100 -> midpoint of selection moves to 50 while relative spacing stays intact.
-    close((a_after.1 + b_after.1) / 2.0, 50.0);
-    close(b_after.1 - a_after.1, spacing_y);
+    // Several editable anchors meet their own selection midpoint.
+    let target = (a.1 + b.1) / 2.0;
+    close(a_after.1, target);
+    close(b_after.1, target);
 }
 
 #[test]
@@ -1363,7 +1363,7 @@ fn anchor_align_parent_and_child_3d_projection() {
         });
         let a = projected_anchor(&s, "top");
         let b = projected_anchor(&s, "box");
-        let shift = 100.0 - (a.0 + b.0) / 2.0;
+        let target = (a.0 + b.0) / 2.0;
         // Child first in selection deliberately exercises ancestor ordering.
         run(
             &mut s,
@@ -1373,8 +1373,8 @@ fn anchor_align_parent_and_child_3d_projection() {
                 time: 0.0,
             },
         );
-        close(projected_anchor(&s, "top").0, a.0 + shift);
-        close(projected_anchor(&s, "box").0, b.0 + shift);
+        close(projected_anchor(&s, "top").0, target);
+        close(projected_anchor(&s, "box").0, target);
         close(projected_anchor(&s, "top").1, a.1);
         close(projected_anchor(&s, "box").1, b.1);
         assert_eq!(s.history().len(), 1);

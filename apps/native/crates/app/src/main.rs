@@ -1,4 +1,4 @@
-#![cfg_attr(test, recursion_limit = "256")]
+#![cfg_attr(test, recursion_limit = "512")]
 
 // Rust allocations use the system allocator. The bundle launches with
 // `MallocLargeCache=0` (Info.plist LSEnvironment, `packaging/package.py`), so
@@ -20,6 +20,7 @@ mod agent_glow;
 mod agent_clients;
 mod alert;
 mod appearance;
+mod backdrop;
 mod builtins;
 mod tabs;
 #[cfg(test)]
@@ -75,9 +76,23 @@ mod preview;
 mod agent_commands;
 mod agent_speech;
 mod captions_generate;
+mod captions_seen;
+mod verified;
+mod intent;
+mod faces;
+#[cfg(not(target_os = "macos"))]
+mod text_reader_linux;
+#[cfg(not(target_os = "macos"))]
+mod keyring_linux;
+#[cfg(not(target_os = "macos"))]
+mod single_instance_linux;
+#[cfg(not(target_os = "macos"))]
+mod sound_linux;
 mod insets;
+mod overlays;
 mod captions_panel;
 mod cut_review;
+mod see_changes;
 mod transcript_panel;
 #[cfg(test)]
 mod gizmo_tests;
@@ -365,7 +380,7 @@ mod profile_guard_tests {
         );
         // The product's native (Powermove and Preview) and v1 profiles,
         // spelled any way, refuse.
-        let support = home.path().join("Library/Application Support");
+        let support = crate::first_run::application_support(h.unwrap());
         std::fs::create_dir_all(support.join("com.zellzoi.powermove.native-beta")).unwrap();
         let native = support.join("com.zellzoi.powermove.native-beta");
         let roundabout = support.join("Powermove/../com.zellzoi.powermove.native-beta");
@@ -389,7 +404,26 @@ mod profile_guard_tests {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn single_instance_linux_link(arg: &str) -> bool {
+    single_instance_linux::is_link(arg)
+}
+#[cfg(target_os = "macos")]
+fn single_instance_linux_link(_: &str) -> bool {
+    false
+}
 fn main() -> Result<()> {
+    // glibc arenas pin freed memory per thread; playback threads otherwise
+    // grow RSS linearly forever. Two arenas keep retention flat (validated:
+    // ~190 KB/frame growth with the default, flat with MALLOC_ARENA_MAX=2).
+    #[cfg(target_os = "linux")]
+    unsafe {
+        unsafe extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const M_ARENA_MAX: std::ffi::c_int = -8;
+        mallopt(M_ARENA_MAX, 2);
+    }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // First, before anything is opened: a development build never starts
     // without a profile of its own (`profile_refusal`).
@@ -478,6 +512,9 @@ fn main() -> Result<()> {
     let eval_host = args.iter().any(|a| a == "--listen");
     let mut eval_exports = None;
     let mut launch = None;
+    // Links the desktop launched with (`%U`): a browser back from sign-in.
+    #[cfg(not(target_os = "macos"))]
+    let mut links: Vec<String> = Vec::new();
     let mut agent_run = None;
     let mut profile = std::env::var_os("PM_NATIVE_PROFILE").map(PathBuf::from);
     let mut lane_flags: Vec<&'static str> = Vec::new();
@@ -510,6 +547,11 @@ fn main() -> Result<()> {
             unsafe { std::env::set_var(name, value) };
         } else if args[i].to_string_lossy().starts_with('-') {
             anyhow::bail!("Unknown argument: {}", args[i].to_string_lossy());
+        } else if cfg!(not(target_os = "macos"))
+            && single_instance_linux_link(&args[i].to_string_lossy())
+        {
+            #[cfg(not(target_os = "macos"))]
+            links.push(args[i].to_string_lossy().into_owned());
         } else {
             anyhow::ensure!(launch.is_none(), "Open one launch path at a time");
             launch = Some(PathBuf::from(&args[i]));
@@ -534,6 +576,7 @@ fn main() -> Result<()> {
         anyhow::ensure!(checked.launch != pm_first_launch::Launch::Migrate, "Eval never migrates a profile");
         // Headless hosts transcribe with the profile's speech models, as the app does.
         transcription::install(&profile);
+        cloud::headless_account(profile.clone());
         pm_agents::skills::install(&profile);
         return mcp_services::headless(profile, exports, launch, None, true);
     }
@@ -547,6 +590,10 @@ fn main() -> Result<()> {
     if let Some(stage) = sheet_hold(&lane_flags) {
         gpui_macos::child_window::hold_sheets_while_inactive(stage);
     }
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    if let Some(stage) = sheet_hold(&lane_flags) {
+        gpui_linux::child_window::hold_sheets_while_inactive(stage);
+    }
     #[cfg(not(debug_assertions))]
     let _ = lane_flags;
     diag::trace_unhide();
@@ -557,6 +604,26 @@ fn main() -> Result<()> {
     )
     .context("HOME is required when no native profile override is provided")?;
     let profile = plan.profile.clone();
+    // Linux: a launch for links hands them to the profile's running instance.
+    #[cfg(not(target_os = "macos"))]
+    let link_listener = if headless || mcp_mode {
+        None
+    } else {
+        single_instance_linux::set_profile_override(
+            std::env::var_os("PM_NATIVE_PROFILE")
+                .is_some()
+                .then(|| profile.clone())
+                .or_else(|| args.iter().any(|a| a == "--profile").then(|| profile.clone())),
+        );
+        let socket = single_instance_linux::socket_path(&profile);
+        match single_instance_linux::claim(&socket, std::mem::take(&mut links)) {
+            single_instance_linux::Claim::Forwarded => return Ok(()),
+            single_instance_linux::Claim::Primary(listener, own) => {
+                links = own;
+                listener
+            }
+        }
+    };
     // The editing skills every agent reads: the shipped ones, then the
     // person's own in this profile.
     pm_agents::skills::install(&profile);
@@ -691,6 +758,11 @@ fn main() -> Result<()> {
     let started = Rc::new(Cell::new(false));
     let electron = plan.electron();
     let gate = first_run::gate(plan, handle.clone(), tools, server.clone());
+    #[cfg(not(target_os = "macos"))]
+    let gate: pm_shell::Gate = Box::new(move |finish, cx| {
+        entry::receive_from_desktop(links, link_listener, cx);
+        gate(finish, cx)
+    });
     // Projects open as tabs or in windows of their own, by the setting,
     // before any window is restored.
     pm_shell::set_tabs_mode(tabs::setting(&handle));
@@ -700,7 +772,10 @@ fn main() -> Result<()> {
     let factory = Rc::new({
             let engine = engine.clone();
             let broker = broker.clone();
-            move |host, window, cx| {
+            move |host: Rc<RefCell<pm_shell::Host>>,
+                  window: &mut gpui::Window,
+                  cx: &mut gpui::App|
+                  -> Rc<dyn pm_shell::integration::Integration> {
                 if !started.replace(true) {
                     diag::line(serde_json::json!({"startup":"window"}));
                     // Development builds: the first-run intro again, over the
@@ -710,10 +785,14 @@ fn main() -> Result<()> {
                         cx.defer(first_run_stage::replay);
                     }
                     diag::install_probe(cx);
+                    #[cfg(not(target_os = "macos"))]
+                    sheets::install(cx);
                     telemetry::install(window, cx);
                     error_log::persist(&profile, cx);
                     storage::install_cleanup(profile.clone(), cx);
                     notifications::install(cx);
+                    #[cfg(target_os = "linux")]
+                    quick_look::install(&profile, cx);
                     // Background work (the background render) waits while the
                     // person works: every press in an editor and every key.
                     pm_shell::input::on_input(pm_engine_service::jobs::note_input);

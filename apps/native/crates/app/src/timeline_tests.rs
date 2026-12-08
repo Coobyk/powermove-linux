@@ -2319,7 +2319,9 @@ fn a_marquee_dragged_past_the_panel_selects_the_rows_it_covers_off_screen(cx: &m
     assert!(row("l60") > frame.viewport.height);
     let key = op_center(&mut s, "key:");
     let start = s.at(0, 3.);
-    let end = point(key.x - px(12.), s.origin().y + px(row("l61") as f32 - 2.));
+    // The drag moves right-to-left, so its outside-the-key end is right of
+    // the key's centre.
+    let end = point(key.x + px(12.), s.origin().y + px(row("l61") as f32 - 2.));
     s.drag(cx, start, end, Modifiers::none());
     assert!(
         s.recorder.reports.borrow().is_empty(),
@@ -3852,22 +3854,17 @@ fn clips_are_accessible_elements_that_a_press_selects(cx: &mut TestAppContext) {
 }
 
 #[::core::prelude::v1::test]
-fn a_long_clip_name_ends_in_an_ellipsis_that_fits() {
-    let fits = |room: usize| move |s: &str| s.chars().count() <= room;
-    assert_eq!(
-        crate::timeline_surface::fit_tail("Interview A", fits(6)).as_deref(),
-        Some("Inter…")
-    );
-    // Trailing spaces never sit before the ellipsis.
-    assert_eq!(
-        crate::timeline_surface::fit_tail("Interview A", fits(11)).as_deref(),
-        Some("Interview…")
-    );
-    assert_eq!(
-        crate::timeline_surface::fit_tail("Ünïcödé", fits(3)).as_deref(),
-        Some("Ün…")
-    );
-    assert_eq!(crate::timeline_surface::fit_tail("Clip", fits(1)), None);
+fn a_long_clip_name_fades_out_at_its_room_instead_of_an_ellipsis() {
+    // Ten 10 pt letters in 60 pt: whole to 40, fading over the last 20.
+    let spans: Vec<_> = (0..10).map(|i| (i..i + 1, i as f32 * 10., i as f32 * 10. + 10.)).collect();
+    let runs = crate::timeline_surface::tail_fade(&spans, 60., 20., 3).unwrap();
+    assert_eq!(runs.first(), Some(&(0..4, 1.)), "the start reads whole");
+    assert_eq!(runs.last(), Some(&(6..10, 0.)), "nothing past the room");
+    let fading: Vec<f32> = runs.iter().map(|r| r.1).collect();
+    assert!(fading.windows(2).all(|w| w[0] > w[1]), "it only fades: {fading:?}");
+    assert_eq!(runs.iter().map(|r| r.0.len()).sum::<usize>(), 10, "every byte is in a run");
+    // Too little room to read three letters: nothing.
+    assert_eq!(crate::timeline_surface::tail_fade(&spans, 25., 20., 3), None);
 }
 /// Final Cut's skimming through the real pointer path: hovering the tracks
 /// moves the skimmer (what the viewer shows) and never the playhead;
@@ -5706,7 +5703,7 @@ fn g6_pointer_split_in_both_modes_is_one_undo_and_stays_selected(cx: &mut TestAp
         assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.model().index.layers.len()), if all { 5 } else { 4 });
         assert_eq!(s.out_of("b"), if all { 1. } else { 2. });
         assert_eq!(s.out_of("c"), 2., "locked layer stays intact");
-        if all { assert!(s.recorder.reports.borrow().iter().any(|r| r.contains("Locked"))); }
+        if all { assert!(s.recorder.effects.borrow().iter().any(|e| matches!(e, pm_panel_timeline::HostEffect::LockedStrip { .. })), "{:?}", s.recorder.effects.borrow()); }
         if mode == "tracks" {
             s.surface.read_with(&s.vcx, |t, _| {
                 let model = t.model();

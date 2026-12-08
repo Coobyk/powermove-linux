@@ -16,6 +16,34 @@ incremental = false
 debug = 0
 incremental = false
 
+# Timeline scene preparation is on the interaction path even in development
+# builds; unoptimized moves make its scale tests measure allocator/memcpy noise.
+[profile.dev.package.pm-panel-timeline]
+opt-level = 2
+[profile.test.package.pm-panel-timeline]
+opt-level = 2
+
+# Face and person detection off macOS (pm-vision) runs its models through
+# tract; unoptimised, a frame takes seconds instead of tens of milliseconds.
+[profile.dev.package.pm-vision]
+opt-level = 3
+[profile.dev.package.tract-core]
+opt-level = 3
+[profile.dev.package.tract-data]
+opt-level = 3
+[profile.dev.package.tract-extra]
+opt-level = 3
+[profile.dev.package.tract-hir]
+opt-level = 3
+[profile.dev.package.tract-linalg]
+opt-level = 3
+[profile.dev.package.tract-nnef]
+opt-level = 3
+[profile.dev.package.tract-onnx]
+opt-level = 3
+[profile.dev.package.tract-onnx-opl]
+opt-level = 3
+
 # Shipped app bundle binaries: thin-LTO, single codegen unit, line-table .dSYM
 # packed alongside, symbols stripped from the shipped Mach-O so crashes still
 # symbolicate via `atos -l`.
@@ -43,3 +71,9 @@ wgpu = { path = "../../engine/third_party/wgpu" }
 # GPUI's layout engine with taffy 0.14's measure cache: 0.13's measured every
 # level of nested flex columns again (vendor/taffy/POWERMOVE.md).
 taffy = { path = "vendor/taffy" }
+# Seeds AT-SPI's already-enabled state when the adapter starts; upstream only
+# listens for later changes (vendor/accesskit_unix).
+accesskit_unix = { path = "vendor/accesskit_unix" }
+# AT-SPI text offsets past the end clamp, as ATK's do, so Orca speaks a field
+# whose caret rests at its end (vendor/accesskit_atspi_common/POWERMOVE.md).
+accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }

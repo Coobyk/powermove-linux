@@ -218,8 +218,16 @@ pub fn choose(
     rx
 }
 
-/// Linux has no cross-desktop screen-colour loupe with this contract.
-#[cfg(not(target_os = "macos"))]
+/// Linux uses the desktop portal's picker (or a standalone picker where the
+/// portal is absent), matching the macOS sampler's channel contract.
+#[cfg(target_os = "linux")]
+pub fn sample() -> async_channel::Receiver<Option<String>> {
+    pm_shell::sample_screen_colour()
+}
+
+/// Other non-macOS desktops have no cross-desktop screen-colour loupe with
+/// this contract.
+#[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
 pub fn sample() -> async_channel::Receiver<Option<String>> {
     let (tx, rx) = async_channel::bounded(1);
     let _ = tx.try_send(None);

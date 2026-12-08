@@ -33,10 +33,14 @@ pub mod appkit {
             sheet.note(error, error, tokens.colors.danger);
         }
         let resolution = form.preset.unwrap_or(pm_builtins::RESOLUTIONS.len() + 1);
+        let presets = pm_builtins::RESOLUTIONS
+            .iter()
+            .map(|(label, _, _)| (*label).to_owned())
+            .chain([String::new(), CUSTOM_PRESET.to_owned()]);
         sheet.control(
             "resolution",
             "Resolution",
-            Arc::new(NSControl::popup(resolution)),
+            Arc::new(NSControl::popup_with(presets, resolution, !form.submitting)),
         );
         sheet.pair(
             "Size",
@@ -66,6 +70,7 @@ pub mod appkit {
             sheet.note(error, error, tokens.colors.danger);
         }
         sheet.swatch("background", "Background", Arc::new(NSControl::default()));
+        sheet.set_enabled("background", !form.submitting);
         sheet
             .values
             .lock()
@@ -75,7 +80,12 @@ pub mod appkit {
             .iter()
             .position(|o| *o == form.output)
             .unwrap_or_default();
-        sheet.control("output", "Output", Arc::new(NSControl::popup(output)));
+        let outputs = ProjectOutput::ALL.iter().map(|o| o.label().to_owned());
+        sheet.control(
+            "output",
+            "Output",
+            Arc::new(NSControl::popup_with(outputs, output, !form.submitting)),
+        );
         let peak = pm_builtins::MASTERING_PEAKS
             .iter()
             .position(|p| *p == form.mastering_peak)
@@ -83,7 +93,11 @@ pub mod appkit {
         sheet.control(
             "masteringPeak",
             "Mastering Peak",
-            Arc::new(NSControl::popup(peak)),
+            Arc::new(NSControl::popup_with(
+                pm_builtins::MASTERING_PEAKS.iter().map(|p| format!("{p} nits")),
+                peak,
+                !form.submitting,
+            )),
         );
         sheet.show_row("masteringPeak", form.output.hdr());
         let (label, create, cancel) = form.buttons();

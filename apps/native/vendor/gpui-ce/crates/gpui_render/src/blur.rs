@@ -39,6 +39,67 @@ pub struct FilterCompositeParameters {
     pub blur_radius: f32,
     pub opacity: f32,
     pub clip: FilterCompositeClip,
+    /// The chain's dot filter, if any, as the composite shader's `dots` and
+    /// `dot_accent` uniforms (see [`DotUniforms::from_filters`]).
+    pub dots: DotUniforms,
+}
+
+/// A `DotMatrix` or `DotAurora` filter lowered to the composite shader's
+/// uniforms. `DotMatrix`: `(detail, resolve, 0, scale)` and the normalized
+/// accent; `DotAurora`: `(-1, age, opening, scale)` and the three packed RGB24
+/// stops with the fade. All zero: no dot filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DotUniforms {
+    pub dots: [f32; 4],
+    pub accent: [f32; 4],
+}
+
+impl DotUniforms {
+    /// The first dot filter in a scene-space chain.
+    pub fn from_filters(filters: &[gpui::ScaledFilter]) -> Self {
+        filters
+            .iter()
+            .find_map(|filter| match *filter {
+                gpui::ScaledFilter::Blur(_) => None,
+                gpui::ScaledFilter::DotMatrix {
+                    detail,
+                    resolve,
+                    accent,
+                    scale,
+                } => Some(Self {
+                    dots: [detail, resolve, 0.0, scale],
+                    accent: [
+                        ((accent >> 16) & 255) as f32 / 255.0,
+                        ((accent >> 8) & 255) as f32 / 255.0,
+                        (accent & 255) as f32 / 255.0,
+                        1.0,
+                    ],
+                }),
+                gpui::ScaledFilter::DotAurora {
+                    age,
+                    opening,
+                    fade,
+                    palette,
+                    scale,
+                } => Some(Self {
+                    dots: [-1.0, age, opening, scale],
+                    // RGB24 fits an f32's mantissa exactly.
+                    accent: [
+                        (palette[0] & 0xff_ffff) as f32,
+                        (palette[1] & 0xff_ffff) as f32,
+                        (palette[2] & 0xff_ffff) as f32,
+                        fade,
+                    ],
+                }),
+            })
+            .unwrap_or_default()
+    }
+    pub fn apply(self, uniforms: &mut BlurUniforms) {
+        let [a, b, c, d] = self.dots;
+        uniforms.dots = wgsl_rs::std::vec4f(a, b, c, d);
+        let [a, b, c, d] = self.accent;
+        uniforms.dot_accent = wgsl_rs::std::vec4f(a, b, c, d);
+    }
 }
 
 #[derive(Clone, Copy)]

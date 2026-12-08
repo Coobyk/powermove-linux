@@ -12,7 +12,8 @@ use gpui::Context;
 use pm_captions::{
     CaptionWord,
     generate::{
-        ClipTiming, SegmentOptions, map_words_to_composition, replace_words, segment_words,
+        ClipTiming, SegmentOptions, capitalize_sentence_starts, map_words_to_composition,
+        replace_words, segment_words,
         segment_words_at_joins, within,
     },
 };
@@ -259,7 +260,7 @@ pub fn generate(
                 .iter()
                 .filter(|w| {
                     let len = (w.end - w.start).max(1e-6);
-                    w.end.min(end) - w.start.max(start) >= len / 2.
+                    w.end.min(end) - w.start.max(start) >= len / 2. && !reading.heard_only(w)
                 })
                 .map(|w| CaptionWord {
                     text: w.text.trim().into(),
@@ -297,7 +298,10 @@ pub fn generate(
     }
     heard.sort_by(|a, b| a.start.total_cmp(&b.start));
     let aspect = targets.first().map_or(16. / 9., |t| t.aspect);
-    let heard = replace_words(&heard, &wording.replace);
+    let mut heard = replace_words(&heard, &wording.replace);
+    // A cut that took a sentence's first words leaves its next word opening
+    // it: on a capital (w238).
+    capitalize_sentence_starts(&mut heard);
     let options = SegmentOptions {
         max_words: wording.max_words,
         ..segment_options(aspect)
@@ -371,7 +375,7 @@ pub fn from_edit(
                 // A sliver under 50 ms at a piece's edge is what a cut left
                 // of a word, not a word that plays (w227: "uh," 0.02 s).
                 let sliver = w.end - w.start < 0.05 && (w.start - start < 0.01 || end - w.end < 0.01);
-                mid > start && mid < end && !sliver
+                mid > start && mid < end && !sliver && !reading.heard_only(w)
             })
             .map(|w| CaptionWord { text: w.text.trim().into(), start: w.start, end: w.end })
             .filter(|w| !w.text.is_empty())
@@ -387,7 +391,8 @@ pub fn from_edit(
     }
     heard.sort_by(|a, b| a.start.total_cmp(&b.start));
     let aspect = targets.first().map_or(16. / 9., |t| t.aspect);
-    let heard = replace_words(&heard, &wording.replace);
+    let mut heard = replace_words(&heard, &wording.replace);
+    capitalize_sentence_starts(&mut heard);
     let options = SegmentOptions {
         max_words: wording.max_words,
         ..segment_options(aspect)
@@ -431,7 +436,7 @@ impl Controller {
         let Some(store) = transcription::store() else {
             return self.note("Transcription isn’t available here.".into(), cx);
         };
-        if store.model_for(true).is_none() {
+        if !transcription::can_transcribe(true) {
             let reason = if store.active().is_some() {
                 "Captions need a speech model that times each word."
             } else {

@@ -408,7 +408,7 @@ fn sheet(
     sheet.line(&choice.files(), minimum, tokens.colors.muted);
     sheet.number("fps", "Frame rate", fps, "fps", true);
     sheet.note("1–240 fps", "1–240 fps", tokens.colors.muted);
-    let duration = duration_label(&sheet, &choice.duration(fps), body, tokens.colors.text, mtm);
+    let duration = duration_label(&mut sheet, &choice.duration(fps), body, tokens.colors.text, mtm);
     if let Some((title, text)) = &warning {
         sheet.line(title, body, tokens.colors.text);
         sheet.line(text, minimum, tokens.colors.muted);

@@ -56,7 +56,10 @@ supported by this script.
 - Linux also needs a C/C++ toolchain (`clang`/`clang++` or `cc`/`c++`), `ar`, `ranlib`,
   `sha256sum`, `readelf`, and `ldd`. `nasm` is required on x86_64. If libva development
   files are installed, VAAPI is enabled automatically; the build does not fail when they
-  are absent.
+  are absent. NVENC (`h264_nvenc`, `hevc_nvenc`) and the NVDEC decode hwaccels are always
+  enabled on Linux from the pinned MIT `nv-codec-headers`; FFmpeg loads the NVIDIA
+  driver's `libcuda`, `libnvidia-encode` and `libnvcuvid` at run time, so the build links
+  nothing from NVIDIA and stays LGPL.
 - Meson is not taken from the system: the pinned meson source in `sources.lock` runs from
   the work directory.
 
@@ -167,7 +170,9 @@ rpaths, minimum macOS, and linked libraries. It contains no timestamps or local 
 Install prefix `/powermove/ffmpeg` is a placeholder compiled into the binaries so no
 local path reaches them; nothing is read from it at run time. `-ffile-prefix-map`
 keeps the work directory out of dependency `__FILE__` strings, and FFmpeg itself is
-built in-tree with relative source paths.
+built in-tree with relative source paths. FFmpeg's configure arguments are compiled
+into the libraries (`-buildconf`), so the Linux build passes no `--extra-cflags`
+(which would carry the work directory) to FFmpeg.
 
 ## Verification
 

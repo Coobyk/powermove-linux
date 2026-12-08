@@ -141,8 +141,13 @@ fn ffprobe() -> Option<PathBuf> {
     let dir = std::env::var_os("PM_FFMPEG_DIR")
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|h| PathBuf::from(h).join("Library/Caches/powermove-engine/ffmpeg/out"))
+            std::env::var_os("HOME").map(|h| {
+                PathBuf::from(h).join(if cfg!(target_os = "macos") {
+                    "Library/Caches/powermove-engine/ffmpeg/out"
+                } else {
+                    ".cache/powermove-engine/ffmpeg/out"
+                })
+            })
         })?;
     let p = dir.join("bin/ffprobe");
     p.is_file().then_some(p)

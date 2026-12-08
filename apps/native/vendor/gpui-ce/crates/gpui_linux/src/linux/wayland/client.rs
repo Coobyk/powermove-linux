@@ -1848,6 +1848,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 if let Some(window) = state.keyboard_focused_window.clone() {
                     drop(state);
                     window.set_focused(true);
+                    crate::child_window::set_app_active(true);
+                } else {
+                    drop(state);
+                    crate::child_window::set_app_active(false);
                 }
             }
             wl_keyboard::Event::Leave { surface, .. } => {
@@ -1866,7 +1870,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     drop(state);
                     window.handle_ime(ImeInput::DeleteText);
                     window.set_focused(false);
+                } else {
+                    drop(state);
                 }
+                crate::child_window::set_app_active(false);
             }
             wl_keyboard::Event::Modifiers {
                 mods_depressed,

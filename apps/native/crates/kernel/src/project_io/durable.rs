@@ -131,7 +131,13 @@ pub(crate) fn wall_ns() -> i64 {
 
 /// The tick of a volume whose timestamps carry nanoseconds (APFS: distinct
 /// stamps for writes ~4 µs apart, measured 2026-11-14), with margin.
-const FINE_TICK_NS: i128 = 10_000;
+#[cfg(not(target_os = "linux"))]
+pub(crate) const FINE_TICK_NS: i128 = 10_000;
+/// Linux stamps carry nanoseconds but are taken from the kernel's coarse
+/// clock, which advances once a scheduler tick (1–10 ms for HZ 1000–100;
+/// multigrain stamps only on newer kernels), with margin.
+#[cfg(target_os = "linux")]
+pub(crate) const FINE_TICK_NS: i128 = 20_000_000;
 
 /// Whether a file's timestamps have fine resolution: at least one of them
 /// is not a whole number of microseconds. Stamps that are whole seconds,
@@ -146,9 +152,11 @@ pub(crate) fn fine_timestamps(stat: &FileStat) -> bool {
     stat.mtime_ns % 1_000 != 0 || stat.ctime_ns % 1_000 != 0
 }
 
+/// The inode and its change time: Linux reuses a deleted file's inode
+/// number for the next file made, which must not inherit the mark.
 #[cfg(test)]
-fn stat_key(stat: &FileStat) -> (u64, u64) {
-    (stat.dev, stat.ino)
+fn stat_key(stat: &FileStat) -> (u64, u64, i128) {
+    (stat.dev, stat.ino, stat.ctime_ns)
 }
 
 /// Test-only: files treated as on a coarse-timestamp volume, and how often
@@ -157,7 +165,7 @@ fn stat_key(stat: &FileStat) -> (u64, u64) {
 pub(crate) mod test_hooks {
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
-    static COARSE: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
+    static COARSE: Mutex<Option<HashSet<(u64, u64, i128)>>> = Mutex::new(None);
     static READS: Mutex<Option<HashMap<std::path::PathBuf, usize>>> = Mutex::new(None);
     pub(crate) fn treat_as_coarse(stat: &super::FileStat) {
         COARSE
@@ -166,7 +174,7 @@ pub(crate) mod test_hooks {
             .get_or_insert_with(Default::default)
             .insert(super::stat_key(stat));
     }
-    pub(crate) fn coarse(key: &(u64, u64)) -> bool {
+    pub(crate) fn coarse(key: &(u64, u64, i128)) -> bool {
         COARSE
             .lock()
             .unwrap()
@@ -284,6 +292,38 @@ impl FileVersion {
         fine_timestamps(&self.stat) && self.stat_taken as i128 - newest > FINE_TICK_NS
     }
 
+    /// Whether an equal stat is not enough to call the file unchanged: on
+    /// Linux, a fine-stamped version read within its newest stamp's tick
+    /// (another writer can rewrite it in place within that tick and leave
+    /// the stat as it was) whose bytes were not proven since.
+    #[cfg(target_os = "linux")]
+    fn racy(&self, now: &FileStat) -> bool {
+        fine_timestamps(&self.stat)
+            && !self.stat_proves_content()
+            && self
+                .held
+                .as_ref()
+                .is_none_or(|held| held.proven.lock().unwrap().as_ref() != Some(now))
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn racy(&self, _now: &FileStat) -> bool {
+        false
+    }
+
+    /// Keeps `now` as proven for this version when the bytes were read from
+    /// a clock sample `started` past its stamps' tick: a later rewrite in
+    /// place would change them.
+    #[cfg(target_os = "linux")]
+    fn settle(&self, now: &FileStat, started: i64) {
+        if let Some(held) = &self.held
+            && settled(now, started)
+        {
+            *held.proven.lock().unwrap() = Some(now.clone());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn settle(&self, _now: &FileStat, _started: i64) {}
+
     /// `fileVersion`: stats and hashes `path`, refusing a file that changes
     /// while it is being hashed. `Ok(None)` when nothing is there.
     pub fn read(path: &Path) -> Result<Option<FileVersion>, ProjectIoError> {
@@ -325,16 +365,21 @@ impl FileVersion {
         if !now.same_identity(&self.stat) || now.size != self.stat.size {
             return Ok(None);
         }
+        let racy = self.racy(&now);
         let mut proven = held.proven.lock().unwrap();
-        if now.same_file(&self.stat) || proven.as_ref() == Some(&now) {
+        if (now.same_file(&self.stat) && !racy) || proven.as_ref() == Some(&now) {
             return Ok(Some(held.file()));
         }
+        let started = wall_ns();
         // Proven for the state it was read in: the descriptor's stat must be
         // the same after the read as before it.
         if hex(&hash_reader(held.file(), &self.path)?.finalize()) != self.hash
             || held.stat().ok().as_ref() != Some(&now)
         {
             return Ok(None);
+        }
+        if cfg!(target_os = "linux") && !settled(&now, started) {
+            return Ok(Some(held.file()));
         }
         *proven = Some(now);
         Ok(Some(held.file()))
@@ -501,7 +546,7 @@ pub fn check_version(
     {
         return Err(ProjectIoError::ChangedOnDisk);
     }
-    if verify_content || !expected.stat.same_file(&current) {
+    if verify_content || !expected.stat.same_file(&current) || expected.racy(&current) {
         let verified = FileVersion::read(destination)?.ok_or(ProjectIoError::ChangedOnDisk)?;
         if !expected.stat.same_identity(&verified.stat)
             || !expected.stat.same_permissions(&verified.stat)
@@ -509,8 +554,15 @@ pub fn check_version(
         {
             return Err(ProjectIoError::ChangedOnDisk);
         }
+        expected.settle(&verified.stat, verified.stat_taken);
     }
     Ok(())
+}
+
+/// Whether bytes read from a clock sample `started` are proven for `stat`:
+/// the sample is past the tick of its newest stamp.
+fn settled(stat: &FileStat, started: i64) -> bool {
+    started as i128 - stat.mtime_ns.max(stat.ctime_ns) > FINE_TICK_NS
 }
 
 /// Test hook: whether a step's line fails to be written to a save's
@@ -3783,14 +3835,66 @@ fn a_stat_proves_content_only_with_fine_stamps_after_their_tick() {
     for coarse in [t, t + 125_000_000, t + 123_456_000] {
         assert!(!version(coarse, coarse, coarse + 3600 * s).stat_proves_content());
     }
-    // Nanosecond stamps (APFS): after a 10 µs tick.
+    // Nanosecond stamps: after the tick (APFS 10 µs, Linux's coarse clock).
     let f = t + 123_456_789;
-    assert!(!version(f, f, f + 5_000).stat_proves_content());
-    assert!(version(f, f, f + 20_000).stat_proves_content());
+    let (within, past) = (FINE_TICK_NS / 2, FINE_TICK_NS * 2);
+    assert!(!version(f, f, f + within).stat_proves_content());
+    assert!(version(f, f, f + past).stat_proves_content());
     // The newer stamp counts; one fine stamp makes the volume fine.
-    assert!(!version(f - s, f, f + 5_000).stat_proves_content());
-    assert!(version(t, f, f + 20_000).stat_proves_content());
+    assert!(!version(f - s, f, f + within).stat_proves_content());
+    assert!(version(t, f, f + past).stat_proves_content());
     // Sampled before the stamps (a clock set back) or unknown: never.
     assert!(!version(f, f, f - s).stat_proves_content());
     assert!(!version(f, f, 0).stat_proves_content());
+}
+
+/// Linux's coarse clock: another writer rewrites the file in place within
+/// the tick of the stamps it was read at, leaving identity, size and times
+/// as they were. Only the bytes can tell, and they are read until a read
+/// past the tick proves them.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_rewrite_within_linux_s_clock_tick_is_a_change() {
+    use std::os::unix::fs::FileExt;
+    let dir = std::env::temp_dir().join(format!("pm-racy-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("project.pmv");
+    fs::write(&path, b"original bytes").unwrap();
+    let read = FileVersion::read(&path).unwrap().unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.write_all_at(b"XXXXX", 9).unwrap();
+    // What a read within the tick of the file's stamps recorded: the stat
+    // the file shows now (a coarse clock leaves it as it was) over the hash
+    // of the bytes read before.
+    let now = lstat_file(&path).unwrap().unwrap();
+    let newest = now.mtime_ns.max(now.ctime_ns) as i64;
+    let racy = FileVersion {
+        stat: now,
+        stat_taken: newest,
+        ..read
+    };
+    assert!(fine_timestamps(&racy.stat) && !racy.stat_proves_content());
+    assert!(!racy.is_unchanged().unwrap(), "other bytes under our stat");
+    assert!(racy.held_unchanged().unwrap().is_none(), "the held copy");
+    // Sampled past the tick the same stat proves the version (and a rewrite
+    // then would have moved the stamps).
+    let settled = FileVersion {
+        stat_taken: newest + 2 * FINE_TICK_NS as i64,
+        ..racy.clone()
+    };
+    assert!(settled.is_unchanged().unwrap());
+    // Our own bytes within the tick: unchanged, read again every time until
+    // a read past the tick proves them for this stat.
+    let ours = FileVersion::read(&path).unwrap().unwrap();
+    let ours = FileVersion {
+        stat_taken: (ours.stat.mtime_ns.max(ours.stat.ctime_ns)) as i64,
+        ..ours
+    };
+    assert!(ours.racy(&ours.stat));
+    assert!(ours.is_unchanged().unwrap());
+    std::thread::sleep(std::time::Duration::from_nanos(2 * FINE_TICK_NS as u64));
+    assert!(ours.is_unchanged().unwrap());
+    assert!(!ours.racy(&ours.stat), "proven past the tick");
+    assert!(ours.held_unchanged().unwrap().is_some());
+    fs::remove_dir_all(&dir).unwrap();
 }

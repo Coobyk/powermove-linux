@@ -1,0 +1,23 @@
+#!/bin/sh
+# Powermove AppDir / AppImage entry point. The binaries carry $ORIGIN runpaths,
+# so nothing here changes LD_LIBRARY_PATH or PATH: programs Powermove starts
+# (file dialogs, the system FFmpeg fallback, agents) see the user's own.
+#   AppRun [powermove-native arguments]
+#   AppRun --pm-desktop-install | --pm-desktop-uninstall   menu entry, icons, .pmv type
+#   AppRun --pm-doctor                                     check this machine
+#   AppRun --pm-cli [pm-cli arguments]                     the bundled pm-cli, if any
+self=$(readlink -f -- "$0" 2>/dev/null) || self=$0
+here=$(CDPATH='' cd -- "$(dirname -- "$self")" && pwd)
+APPDIR=$here
+export APPDIR
+tools="$here/usr/libexec/powermove"
+case "${1:-}" in
+  --pm-desktop-install) shift; exec "$tools/desktop-integration" install "$@" ;;
+  --pm-desktop-uninstall) shift; exec "$tools/desktop-integration" uninstall "$@" ;;
+  --pm-doctor) shift; exec "$tools/doctor" "$@" ;;
+  --pm-cli)
+    shift
+    [ -x "$here/usr/bin/pm-cli" ] || { echo "this bundle carries no pm-cli" >&2; exit 1; }
+    exec "$here/usr/bin/pm-cli" "$@" ;;
+esac
+exec "$here/usr/bin/powermove-native" "$@"

@@ -316,7 +316,7 @@ mod linux_impl {
         }
         pub fn embed<W>(_window: &W) -> anyhow::Result<Self> {
             Ok(Self::new(
-                crate::platform::NSWindow::new("embedded".into()),
+                crate::platform::NSWindow::new("embedded"),
                 true,
             ))
         }
@@ -525,6 +525,9 @@ mod linux_impl {
             lines: Vec<OverlayLine>,
             at: Option<crate::gizmo_layer::Placement>,
         ) {
+            let overlay = self.host.borrow().viewer_overlay();
+            let scale = overlay.scale().map_or(1., f64::from);
+            self.gizmo_lock.attach(overlay);
             self.gizmo_lock.draw(crate::gizmo_layer::Drawing {
                 depicts: if at.is_some() {
                     self.gizmo_depicts
@@ -534,7 +537,7 @@ mod linux_impl {
                 lines,
                 marks: self.gizmo_marks.clone(),
                 at,
-                scale: 2.,
+                scale,
                 since: std::time::Instant::now(),
             });
         }

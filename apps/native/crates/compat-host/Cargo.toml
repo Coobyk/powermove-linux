@@ -16,6 +16,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The Linux WebKit host: WebKitGTK 4.1 (the system web view; GTK 3) in
+# offscreen windows on the app's main thread, presented through GPUI.
+webkit2gtk = { version = "2.0.2", features = ["v2_40"] }
+gtk = "0.18"
+soup3 = "0.5"
+javascriptcore-rs = "1.1"
+png = "0.18"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.4"
 objc2-foundation = "0.3.2"
@@ -32,3 +41,10 @@ required-features = ["macos-probes"]
 [[example]]
 name = "remote-dom-smoke"
 required-features = ["macos-probes"]
+
+# Real WebKitGTK pages (needs a display, e.g. under xvfb-run, and the page
+# bundle from js/compat/scripts/build-app.ts in PM_COMPAT_PAGE_JS); GTK lives
+# on one thread, so this runs without the test harness.
+[[test]]
+name = "linux_webkit"
+harness = false

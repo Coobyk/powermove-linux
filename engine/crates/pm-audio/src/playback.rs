@@ -838,9 +838,20 @@ impl Playback {
             info.latency_us(),
             initial_schedule,
         )?;
+        #[cfg(not(target_os = "linux"))]
         let stream = OutputStream::open(move |out, channels, host_us| {
             side.callback(out, channels, host_us)
         })?;
+        // Linux backends time buffers by their queued delay: the stream hands
+        // the device side the heard time less the latency that side adds.
+        #[cfg(target_os = "linux")]
+        let stream = {
+            let shared = side.shared.clone();
+            OutputStream::open_with_latency(
+                move |out, channels, host_us| side.callback(out, channels, host_us),
+                move || shared.latency_us.load(Ordering::Relaxed),
+            )?
+        };
         playback
             .shared
             .latency_us
@@ -1358,6 +1369,23 @@ impl Playback {
     /// The output stream, when playback owns a device.
     pub fn stream(&self) -> Option<&OutputStream> {
         self.stream.as_ref()
+    }
+
+    /// Moves the output to the system's default device after it changed or
+    /// its sound server restarted (Linux; the stream keeps its rate and
+    /// channel count, so the mix is unchanged). The device watch then
+    /// re-anchors the clock. True when a new stream plays.
+    pub fn follow_default_output(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.stream
+                .as_mut()
+                .is_some_and(OutputStream::follow_default)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     /// The mix bus (project rate and speakers).

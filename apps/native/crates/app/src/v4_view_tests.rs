@@ -1902,6 +1902,8 @@ fn a_reopened_sheet_shows_what_was_published_while_it_was_closed(cx: &mut TestAp
 /// Cancel reaches the app however the export began: Export Video, the
 /// refusal naming offline clips, Export Without Them, then Cancel while it
 /// renders sends `export.cancel` (the sheet closed and the export ran on).
+// Export Video needs the native encoder checks, which run on macOS only.
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn cancel_reaches_the_app_after_export_without_them(cx: &mut TestAppContext) {
     let wait = |ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>| {
@@ -3237,7 +3239,7 @@ fn project_virtual_page_keeps_rows_and_offset_after_refresh(cx: &mut TestAppCont
         let first = (offset / 160.).floor() as usize * 2;
         let last = ((offset + f32::from(viewport.size.height)) / 160.).ceil() as usize * 2;
         let model: Vec<_> = (0..60).map(|i| format!("card-item-{i}")).collect();
-        crate::project_capture_tests::assert_project_grid_contiguous(&model, first, last, &painted);
+        assert_project_grid_contiguous(&model, first, last, &painted);
     };
     assert_sequence(&mut vcx);
     let visible = (f32::from(viewport.size.height) / 160.).ceil() as usize;
@@ -4074,4 +4076,21 @@ impl Render for EmptyView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
     }
+}
+
+pub(crate) fn assert_project_grid_contiguous(model: &[String], first: usize, end: usize, painted: &[String]) {
+    assert!(first <= end && end <= model.len(), "painted range outside model");
+    assert_eq!(painted, &model[first..end], "painted cards must be the contiguous model slice at this scroll offset");
+}
+
+#[test]
+#[should_panic(expected = "painted cards must be the contiguous model slice")]
+fn project_grid_contiguity_rejects_a_skipped_card() {
+    assert_project_grid_contiguous(&["a".into(), "b".into(), "c".into()], 0, 3, &["a".into(), "c".into()]);
+}
+
+#[test]
+#[should_panic(expected = "painted cards must be the contiguous model slice")]
+fn project_grid_contiguity_rejects_a_card_at_the_wrong_position() {
+    assert_project_grid_contiguous(&["a".into(), "b".into(), "c".into()], 1, 3, &["c".into(), "b".into()]);
 }

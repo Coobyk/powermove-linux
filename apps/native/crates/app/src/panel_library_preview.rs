@@ -1,8 +1,8 @@
 //! Library-owned, bounded raster covers. One shared headless renderer & font
 //! system per capture pass; no native window, no recurring timer, and
 //! progressive per-panel streaming so covers appear immediately.
-#[cfg(target_os = "macos")]
-mod macos_capture {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod headless_capture {
 use super::super::panel_library::{Origin, PanelCard, panel_size};
 use crate::v4_view::{Natives, SurfaceView};
 use gpui::{prelude::*, *};
@@ -19,6 +19,35 @@ use std::{
 /// which a panel's render recursion overflowed (PM-669).
 const COVER_STACK: usize = 8 * 1024 * 1024;
 
+/// AppKit's temporaries from one cover end with it; Linux has none.
+fn pool<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "macos")]
+    {
+        objc2::rc::autoreleasepool(|_| f())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        f()
+    }
+}
+
+/// The window-less renderer covers draw with: Metal, or wgpu on Linux
+/// (none when no adapter answers, and then no cover is drawn).
+fn cover_renderer() -> Option<Box<dyn PlatformHeadlessRenderer>> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(Box::new(
+            gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        gpui_wgpu::WgpuHeadlessRenderer::new()
+            .ok()
+            .map(|renderer| Box::new(renderer) as Box<dyn PlatformHeadlessRenderer>)
+    }
+}
+
 /// Shared system font database across cover captures: scanning macOS system
 /// fonts takes hundreds of milliseconds, so build it once per process instead
 /// of once per panel card.
@@ -33,7 +62,7 @@ fn cover_text_system() -> Arc<gpui_parley::ParleyTextSystem> {
     .clone()
 }
 
-pub(super) fn capture(
+pub(crate) fn capture(
     kernel: pm_kernel::KernelHandle,
     project: Option<String>,
     cards: Vec<PanelCard>,
@@ -62,7 +91,7 @@ pub(super) fn capture(
 /// available (disk hits first in milliseconds, then newly rendered cold covers
 /// sharing one `Builtins` runtime and one `HeadlessAppContext`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn capture_streaming(
+pub(crate) fn capture_streaming(
     kernel: pm_kernel::KernelHandle,
     project: Option<String>,
     cards: Vec<PanelCard>,
@@ -135,7 +164,7 @@ fn capture_covers(
     // Phase 2: share ONE Builtins runtime, ONE cached ParleyTextSystem, and
     // ONE HeadlessAppContext across all cold panels instead of recreating
     // fonts, Metal, and JS for every card.
-    objc2::rc::autoreleasepool(|_| {
+    pool(|| {
         let mut runtime = match project.as_deref() {
             Some(project) => Builtins::new(kernel.clone(), project, || {}).ok(),
             None => Builtins::application(kernel.clone(), || {}, None).ok(),
@@ -176,18 +205,14 @@ fn capture_covers(
         let mut cx = HeadlessAppContext::with_platform(
             cover_text_system(),
             Arc::new(()),
-            || {
-                Some(Box::new(
-                    gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                ))
-            },
+            cover_renderer,
         );
 
         for (card, path, stamp_path, publication) in pending {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            let png = objc2::rc::autoreleasepool(|_| -> Option<Vec<u8>> {
+            let png = pool(|| -> Option<Vec<u8>> {
                 let first = publication
                     .clone()
                     .or_else(|| initial_pubs.remove(&card.id))
@@ -294,19 +319,20 @@ fn cache_stamp(bundle: &str, theme: &str, document: &[u8]) -> String {
 }
 #[cfg(test)]
 mod tests {
-    use super::{bounded, cache_stamp};
+    use super::cache_stamp;
+    use super::super::{blank, bounded};
     /// A flat cover is no picture; anything drawn on it is.
     #[test]
     fn a_flat_cover_is_blank() {
         let flat = vec![250u8; 40 * 30 * 4];
         let png = crate::mcp_services::png(&flat, 40, 30).unwrap();
-        assert!(super::blank(&png));
+        assert!(blank(&png));
         let mut drawn = flat.clone();
         for p in drawn.chunks_exact_mut(4).take(400) {
             p[0] = 0;
         }
         let png = crate::mcp_services::png(&drawn, 40, 30).unwrap();
-        assert!(!super::blank(&png));
+        assert!(!blank(&png));
     }
     /// Covers keep their panel's proportions: a tall panel stays tall.
     #[test]
@@ -326,36 +352,8 @@ mod tests {
 }
 }
 
-#[cfg(target_os = "macos")]
-pub(super) use macos_capture::{capture, capture_streaming};
-
-#[cfg(not(target_os = "macos"))]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn capture(
-    _kernel: pm_kernel::KernelHandle,
-    _project: Option<String>,
-    _cards: Vec<super::panel_library::PanelCard>,
-    _live: std::collections::HashMap<String, pm_builtins::Publication>,
-    _tokens: pm_design::Tokens,
-    _dir: std::path::PathBuf,
-    _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> std::collections::HashMap<String, Vec<u8>> {
-    std::collections::HashMap::new()
-}
-
-#[cfg(not(target_os = "macos"))]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn capture_streaming(
-    _kernel: pm_kernel::KernelHandle,
-    _project: Option<String>,
-    _cards: Vec<super::panel_library::PanelCard>,
-    _live: std::collections::HashMap<String, pm_builtins::Publication>,
-    _tokens: pm_design::Tokens,
-    _dir: std::path::PathBuf,
-    _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    _on_image: impl FnMut(String, Vec<u8>) + Send + 'static,
-) {
-}
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) use headless_capture::{capture, capture_streaming};
 
 /// Whether a cover is one flat colour almost everywhere (an empty panel's
 /// ground): 99 % of its sampled pixels within a step of its first.

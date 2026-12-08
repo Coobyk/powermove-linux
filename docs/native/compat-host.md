@@ -1,11 +1,44 @@
 # Compat WebKit host
 
-`apps/native/crates/compat-host` supplies the Mac-only `pm-compat-host` library.
+`apps/native/crates/compat-host` supplies the `pm-compat-host` library (WKWebView on macOS, WebKitGTK on Linux).
 It renders DOM panels for the V8-owned v1–3 realm. Extension logic, synchronous
 service objects, recorder canvases and authoritative project state belong to the
 V8/kernel/engine lanes. This follows orchestrator decision 5 in
 p0-decisions.md, superseding the older WebKit-owned realm.
 No spike, shell or vendor source is changed by this crate.
+
+## Linux (WebKitGTK)
+
+`src/linux.rs` hosts the same page, bridge and Store policy on WebKitGTK 4.1
+(GTK 3). Each page and panel renderer is a `WebView` in a `gtk::OffscreenWindow`;
+`pmcompat://` is served by a URI scheme handler on an ephemeral `WebContext`, and
+WebKit's bubblewrap sandbox is on when `bwrap`/`xdg-dbus-proxy` exist
+(`PM_WEBKIT_SANDBOX=0|1` overrides). Store pages must report an opaque origin.
+Frames are `WebView::snapshot`s (straight-alpha BGRA, `LinuxPanelImage`);
+`LinuxDomHost::layers()` gives the shell each frame with its clips and ground,
+and the shell paints them in GPUI and forwards pointer/keys as `PageInput`
+(`linux_input.rs` synthesizes the GDK events). Captures (`capture_png`,
+`capture_rect_png`, `capture_panel_png`, `inspect_capture`, `read_contribution`)
+read the live WebKit pixels and DOM. The app calls `pm_compat_host::pump()`
+every few milliseconds to run GLib/WebKit work. `tests/linux_webkit.rs` proves
+pixels, captures, clicks, typing and Store origin under Xvfb
+(`PM_COMPAT_PAGE_JS=<built page.js> xvfb-run -a cargo test -p pm-compat-host --test linux_webkit`).
+
+### Linux runtime interface
+
+| Concern | Contract |
+|---|---|
+| Runtime libraries | `libwebkit2gtk-4.1-0` (≥ 2.40), GTK 3; a display (X11, Xwayland or Wayland). |
+| Sandbox | WebKit's bubblewrap sandbox when `bwrap --unshare-all` works and `xdg-dbus-proxy` is on `PATH`; probed once per process. `PM_WEBKIT_SANDBOX=1` forces it, `=0` turns it off (e.g. containers without user namespaces). |
+| Scale | Page points × backing scale = device pixels. GDK's window scale (`GDK_SCALE`) is divided out of the zoom, so a page renders once at the backing scale. After `set_backing_scale` the app calls `present` again. |
+| Channel | `pmcompat://host/<token>/{call,events,canvas,font}?q=…`, GET only. A request is served only for the `WebView` (or one of its sheets) that owns the token; anything else fails with no response body. |
+| Page settings | No local storage, Web SQL, page cache, DNS prefetch, encrypted media, file-URL access, data-URL top navigation, WebAudio or media capture; media needs a gesture. Dialogs answer at once, permissions are refused, no context menu; Store pages and their sheets get no file chooser. |
+| Captures | A capture waits (≤ 60 frames) for a snapshot at the page's current size, so one taken across a resize or scale change has the new size. A page whose process ended refuses captures. |
+| Input | A key release goes to the page that took its press, or stays with the app. Holds on a page that went (crashed, retired) end on the next input; `release_input` ends every press, hover and keyboard hold. |
+| Web process end | Crash, memory limit, `terminate` or a process unresponsive for 10 s (ended by the host): `HostEvent::ProcessTerminated` once, the frame and pending poll are dropped and `process_ended()` is true. The app makes a new host (≤ 3 per minute); a panel renderer whose process ended is made again from the document on the next service. |
+
+Run the test with `PM_WEBKIT_SANDBOX=0` and `GDK_SCALE=2` as well; its
+`probe_*` methods are test hooks, not app interface.
 
 ## Placement decision and rule
 

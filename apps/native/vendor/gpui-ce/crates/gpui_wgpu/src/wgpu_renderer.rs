@@ -31,7 +31,7 @@ mod surfaces;
 mod target;
 
 #[cfg(not(target_family = "wasm"))]
-pub use headless::WgpuHeadlessRenderer;
+pub use headless::{CpuFramePresenter, WgpuHeadlessRenderer};
 use pipelines::WgpuPipelines as ShaderPipelines;
 use resources::{GlobalBufferLayout, ResourceMetadata, WgpuResources};
 use settings::RenderingParameters;
@@ -775,6 +775,62 @@ mod tests {
     }
 
     #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    #[test]
+    fn dot_filters_reach_the_composite() -> anyhow::Result<()> {
+        let context = WgpuContext::new_headless(None)?;
+        let size = gpui::size(DevicePixels(32), DevicePixels(32));
+        let mut renderer = WgpuRenderer::new_headless(&context, size)?;
+        let bounds = test_bounds(0.0, 0.0, 32.0, 32.0);
+        let black = gpui::hsla(0.0, 0.0, 0.0, 1.0);
+        let lit = |image: &image::RgbaImage| {
+            image
+                .pixels()
+                .filter(|p| p.0[0] > 8 || p.0[1] > 8 || p.0[2] > 8)
+                .count()
+        };
+
+        // The aurora paints dots of its own over an empty group.
+        let mut aurora = Scene::default();
+        aurora.insert_primitive(test_quad(bounds, bounds, black));
+        let filters = smallvec![gpui::ScaledFilter::DotAurora {
+            age: 1.0,
+            opening: 1.0,
+            fade: 1.0,
+            palette: [0xffcc66, 0xff6a1f, 0xff7aa0],
+            scale: 1.0,
+        }];
+        test_group(&mut aurora, bounds, 1.0, filters, |scene| {
+            scene.insert_primitive(test_quad(bounds, bounds, black.opacity(0.0)));
+        });
+        aurora.finish();
+        assert!(lit(&renderer.render_to_image(&aurora)?) > 0, "the aurora drew nothing");
+
+        // The matrix turns solid content into dots, then crisp again.
+        let matrix = |resolve: f32| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(test_quad(bounds, bounds, black));
+            let filters = smallvec![gpui::ScaledFilter::DotMatrix {
+                // One generation: 16px pitch, sparse on a 32px square.
+                detail: 1.0,
+                resolve,
+                accent: 0xff6a1f,
+                scale: 1.0,
+            }];
+            test_group(&mut scene, bounds, 1.0, filters, |scene| {
+                scene.insert_primitive(test_quad(bounds, bounds, white()));
+            });
+            scene.finish();
+            scene
+        };
+        let dotted = renderer.render_to_image(&matrix(0.0))?;
+        let crisp = renderer.render_to_image(&matrix(1.0))?;
+        assert_eq!(lit(&crisp), 32 * 32, "a resolved matrix is the content");
+        let dots = lit(&dotted);
+        assert!(dots > 0 && dots < 32 * 32, "the matrix did not dot the content: {dots}");
+        Ok(())
+    }
+
     fn test_bounds(left: f32, top: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
         Bounds::new(
             gpui::point(ScaledPixels(left), ScaledPixels(top)),

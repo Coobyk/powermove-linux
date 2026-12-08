@@ -250,14 +250,35 @@ impl RenderCache {
         }
         let (mut entries, mut bytes) = (0u64, 0u64);
         for entry in fs::read_dir(&self.root)? {
-            let path = entry?.path();
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let path = entry.path();
             let frame = path.extension().is_some_and(|s| s == "frame");
             if !frame && path.extension().is_none_or(|s| s != "keep") {
                 continue;
             }
-            regular(&path)?;
-            let len = fs::metadata(&path)?.len();
-            fs::remove_file(&path)?;
+            // The engine service and a helper can retire the same shared
+            // cache concurrently. An entry vanishing between the directory
+            // scan and its removal is already retired, not a corruption.
+            if let Err(e) = regular(&path) {
+                if e.kind() == io::ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(e);
+            }
+            let len = match fs::metadata(&path) {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
             if frame {
                 entries += 1;
                 bytes = bytes.saturating_add(len);

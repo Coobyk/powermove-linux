@@ -42,6 +42,51 @@ struct Entries {
 impl Global for Entries {}
 
 /// URLs from LaunchServices. Files queue until the library is attached.
+/// Linux: the links this launch came with, then each hand-off from a later
+/// launch (`single_instance_linux`), which also brings a window forward as
+/// macOS activates the app for a link.
+#[cfg(not(target_os = "macos"))]
+pub fn receive_from_desktop(
+    links: Vec<String>,
+    listener: Option<std::os::unix::net::UnixListener>,
+    cx: &mut App,
+) {
+    // Release builds and AppImages register a per-user handler at launch so
+    // sign-in links work during onboarding; installed desktop files win.
+    let shipped = std::env::var_os("APPIMAGE").is_some() || !cfg!(debug_assertions);
+    let dev = std::env::var_os("PM_NATIVE_REGISTER_SCHEME").is_some_and(|v| v == "1");
+    let _ = EntryQueue::register(shipped, dev, &mut Hook { cx });
+    if !links.is_empty() {
+        receive(links, cx);
+    }
+    let Some(listener) = listener else { return };
+    let (tx, rx) = async_channel::unbounded::<crate::single_instance_linux::Handoff>();
+    crate::single_instance_linux::serve(listener, move |handoff| {
+        let _ = tx.try_send(handoff);
+    });
+    cx.spawn(async move |cx| {
+        while let Ok(handoff) = rx.recv().await {
+            cx.update(|cx| {
+                receive(handoff.links, cx);
+                let window = cx
+                    .active_window()
+                    .or_else(|| cx.windows().into_iter().next());
+                if let Some(window) = window {
+                    let _ = window.update(cx, |_, window, _| {
+                        if !handoff
+                            .token
+                            .as_deref()
+                            .is_some_and(|t| window.activate_with_token(t))
+                        {
+                            window.activate();
+                        }
+                    });
+                }
+            });
+        }
+    })
+    .detach();
+}
 pub fn receive(urls: Vec<String>, cx: &mut App) {
     for raw in urls {
         #[cfg(debug_assertions)]
@@ -480,6 +525,44 @@ pub fn editor(window: u64, cx: &App) -> Option<Entity<Controller>> {
         .and_then(|(e, _)| e.upgrade())
 }
 
+/// Linux: an editor window comes forward, only while Powermove is active (a
+/// background app is never brought in front of the one in use). macOS does
+/// this through `gpui_macos::child_window::raise_if_active`.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn raise_if_active(window: u64, cx: &mut App) {
+    let handle = cx.try_global::<Entries>().and_then(|e| {
+        e.editors
+            .iter()
+            .find(|(_, w)| w.window_id().as_u64() == window)
+            .map(|(_, w)| *w)
+    });
+    let Some(handle) = handle.filter(|_| cx.active_window().is_some()) else {
+        return;
+    };
+    // Deferred: the caller may be inside this window's own update.
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, window, _| window.activate());
+    });
+}
+
+/// Linux: the editor windows ask for attention (the taskbar's urgency hint)
+/// when Powermove isn't the active app, as the Dock icon bounces on a Mac.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn request_attention(cx: &mut App) {
+    if cx.active_window().is_some() {
+        return;
+    }
+    let windows: Vec<_> = cx
+        .try_global::<Entries>()
+        .map(|e| e.editors.iter().map(|(_, w)| *w).collect())
+        .unwrap_or_default();
+    cx.defer(move |cx| {
+        for window in windows {
+            let _ = window.update(cx, |_, window, _| window.request_attention());
+        }
+    });
+}
+
 /// Every editor window's controller that is still open.
 pub fn editors(cx: &App) -> Vec<Entity<Controller>> {
     cx.try_global::<Entries>()
@@ -555,12 +638,17 @@ impl EntryHook for Hook<'_> {
             .filter_map(|(editor, window)| Some((editor.upgrade()?, *window)))
             .collect();
         // Already open: that window comes forward (only if the app is active).
-        if let Some((editor, _)) = live
+        if let Some((editor, _window)) = live
             .iter()
             .find(|(e, _)| e.read(cx).session.as_ref().is_some_and(|s| s.project == id))
         {
             #[cfg(target_os = "macos")]
             gpui_macos::child_window::raise_if_active(&editor.read(cx).host.borrow().window);
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = editor;
+                raise_if_active(_window.window_id().as_u64(), cx);
+            }
             return Ok(());
         }
         let active = cx.active_window();
@@ -592,7 +680,10 @@ impl EntryHook for Hook<'_> {
     /// Only the shipped bundle claims `powermove://`, as v1.2.0's packaged app
     /// does. Development and beta bundles never touch LaunchServices defaults.
     fn register_associations(&mut self, _extension: &str, scheme: &str) -> pm_services::Result<()> {
+        #[cfg(target_os = "macos")]
         self.cx.register_url_scheme(scheme).detach();
+        #[cfg(not(target_os = "macos"))]
+        crate::single_instance_linux::register_scheme(scheme);
         Ok(())
     }
 }

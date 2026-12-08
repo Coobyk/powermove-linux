@@ -102,6 +102,8 @@ harness = false
 name = "pm-corpus"
 path = "../../../../tools/corpus/main.rs"
 
+[dev-dependencies.pm-aero-core]
+path = "../aero-core"
 [dev-dependencies.gpui]
 package = "gpui-ce"
 path = "../../vendor/gpui-ce/crates/gpui"
@@ -144,6 +146,22 @@ path = "../kernel"
 features = ["fault-injection"]
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default-features = false, features = ["frame-capture", "headless-support", "wayland", "x11"] }
+gpui_linux = { package = "gpui_ce_linux", path = "../../vendor/gpui-ce/crates/gpui_linux", features = ["frame-capture"] }
+gpui_parley = { package = "gpui_ce_parley", path = "../../vendor/gpui-ce/crates/gpui_ce_parley", features = ["system-fonts"] }
+gpui_wgpu = { package = "gpui_ce_wgpu", path = "../../vendor/gpui-ce/crates/gpui_wgpu" }
+# The desktop keyring (Secret Service) for account sessions and provider keys,
+# and freedesktop notifications with click actions: both already in GPUI's tree.
+oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "file_chooser"] }
+notify-rust = "4"
+futures-lite = "2"
+x11rb = { version = "0.13.1", features = ["xinput", "xfixes"] }
+
+# Vision's face and upper-body requests off macOS, and its text through
+# Tesseract.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+pm-vision = { path = "../vision" }
+pm-ocr = { path = "../ocr" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 pm-compat-runner = { path = "../compat-runner", features = ["macos-sandbox"] }

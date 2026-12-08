@@ -6,7 +6,8 @@
 //! A frame is cut into stripes of [`STRIPE_ROWS`] rows, each coded on its
 //! own so reads decode them in parallel: every channel's 16-bit values
 //! become the wrapping difference from the pixel to their left, split into
-//! two byte planes (low first), then LZFSE (Apple's Compression framework).
+//! two byte planes (low first), then LZFSE on macOS (Apple's Compression
+//! framework) or zstd on Linux.
 //! Flat and smoothly varying areas (most of a motion graphics frame, and
 //! every transparent pixel) shrink to a few bytes; the decoded bytes are
 //! exactly the stored ones.
@@ -15,10 +16,12 @@
 const STRIPE_ROWS: usize = 64;
 const MAGIC: &[u8; 4] = b"PMZ4";
 /// `COMPRESSION_LZFSE` (`compression.h`).
+#[cfg(target_os = "macos")]
 const LZFSE: i32 = 0x801;
 /// Stripes coded or decoded at once.
 const THREADS: usize = 4;
 
+#[cfg(target_os = "macos")]
 #[link(name = "compression")]
 unsafe extern "C" {
     fn compression_encode_buffer(
@@ -37,6 +40,57 @@ unsafe extern "C" {
         scratch: *mut std::ffi::c_void,
         algorithm: i32,
     ) -> usize;
+}
+
+#[cfg(target_os = "macos")]
+fn compress(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut packed = vec![0u8; bytes.len()];
+    // SAFETY: both buffers are valid for the sizes given.
+    let n = unsafe {
+        compression_encode_buffer(
+            packed.as_mut_ptr(),
+            packed.len(),
+            bytes.as_ptr(),
+            bytes.len(),
+            std::ptr::null_mut(),
+            LZFSE,
+        )
+    };
+    (n > 0).then(|| {
+        packed.truncate(n);
+        packed
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn compress(bytes: &[u8]) -> Option<Vec<u8>> {
+    zstd::bulk::compress(bytes, 1)
+        .ok()
+        .filter(|packed| packed.len() < bytes.len())
+}
+
+#[cfg(target_os = "macos")]
+fn decompress(bytes: &[u8], raw: usize) -> Option<Vec<u8>> {
+    let mut planes = vec![0u8; raw];
+    // SAFETY: both buffers are valid for the sizes given.
+    let n = unsafe {
+        compression_decode_buffer(
+            planes.as_mut_ptr(),
+            planes.len(),
+            bytes.as_ptr(),
+            bytes.len(),
+            std::ptr::null_mut(),
+            LZFSE,
+        )
+    };
+    (n == raw).then_some(planes)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn decompress(bytes: &[u8], raw: usize) -> Option<Vec<u8>> {
+    zstd::bulk::decompress(bytes, raw)
+        .ok()
+        .filter(|planes| planes.len() == raw)
 }
 
 /// Bytes of one value (a half float).
@@ -74,23 +128,10 @@ pub fn encode(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
                         .iter()
                         .map(|stripe| {
                             split(stripe, row, &mut planes);
-                            let mut packed = vec![0u8; planes.len()];
-                            // SAFETY: both buffers are valid for the sizes given.
-                            let n = unsafe {
-                                compression_encode_buffer(
-                                    packed.as_mut_ptr(),
-                                    packed.len(),
-                                    planes.as_ptr(),
-                                    planes.len(),
-                                    std::ptr::null_mut(),
-                                    LZFSE,
-                                )
-                            };
-                            if n == 0 {
-                                (planes.clone(), false)
-                            } else {
-                                packed.truncate(n);
+                            if let Some(packed) = compress(&planes) {
                                 (packed, true)
+                            } else {
+                                (planes.clone(), false)
                             }
                         })
                         .collect::<Vec<_>>()
@@ -157,21 +198,10 @@ pub fn decode(data: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
                     let mut planes = Vec::new();
                     group.iter_mut().all(|(dst, (coded, packed, raw))| {
                         let planes: &[u8] = if *packed {
-                            planes.resize(*raw, 0);
-                            // SAFETY: both buffers are valid for the sizes given.
-                            let n = unsafe {
-                                compression_decode_buffer(
-                                    planes.as_mut_ptr(),
-                                    planes.len(),
-                                    coded.as_ptr(),
-                                    coded.len(),
-                                    std::ptr::null_mut(),
-                                    LZFSE,
-                                )
-                            };
-                            if n != *raw {
+                            let Some(decoded) = decompress(coded, *raw) else {
                                 return false;
-                            }
+                            };
+                            planes = decoded;
                             &planes
                         } else {
                             coded

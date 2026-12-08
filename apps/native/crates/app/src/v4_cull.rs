@@ -131,7 +131,7 @@ impl SurfaceView {
         self.cull.culled_in.clear();
         self.cull.measured.clear();
         self.cull.pending = false;
-        if !voiceover_running() {
+        if !voiceover_running(window) {
             let focused = self
                 .focus
                 .iter()
@@ -500,14 +500,16 @@ fn clamped(handle: &ScrollHandle) -> f32 {
     f32::from(handle.offset().y).clamp(-max, 0.)
 }
 
-/// Whether VoiceOver is running: it reads only what is built.
-fn voiceover_running() -> bool {
+/// Whether VoiceOver is running: it reads only what is built. On Linux, a
+/// screen reader (Orca) on the AT-SPI bus activates the window's AccessKit
+/// adapter, which GPUI reports as an active accessibility tree.
+fn voiceover_running(_window: &Window) -> bool {
     #[cfg(target_os = "macos")]
     {
         return objc2_app_kit::NSWorkspace::sharedWorkspace().isVoiceOverEnabled();
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        _window.is_a11y_active()
     }
 }

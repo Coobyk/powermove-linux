@@ -26,6 +26,12 @@ pub mod kit;
 pub mod layout;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+#[path = "linux/viewer_overlay.rs"]
+pub mod viewer_overlay;
+#[cfg(target_os = "linux")]
+#[path = "linux/viewer_share.rs"]
+pub mod viewer_share;
 #[cfg(target_os = "macos")]
 mod macos;
 /// The tokens that do not change with the appearance (sizes, text steps,
@@ -49,6 +55,11 @@ pub mod native_control;
 #[path = "linux/native_control.rs"]
 pub mod native_control;
 pub mod pill;
+#[cfg(target_os = "macos")]
+pub mod glass_bar;
+#[cfg(target_os = "linux")]
+#[path = "linux/glass_bar.rs"]
+pub mod glass_bar;
 #[cfg(target_os = "macos")]
 pub mod region_pick;
 #[cfg(target_os = "linux")]
@@ -81,13 +92,23 @@ pub mod welcome;
 pub mod welcome_view;
 pub mod workspace;
 #[cfg(target_os = "linux")]
+pub use native::{NativeFrame, NativeSize, NativeView, NativeWindow};
+#[cfg(target_os = "linux")]
 pub use linux::open_editor_tab;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::open_settings;
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Finish, Gate, OpenUrls, left_button_held, open_editor, run, run_gated, run_integrated, smoke,
-    tokens,
+    Finish, Gate, OpenUrls, host_of, json_menu, left_button_held, open_editor,
+    refresh_appearance, run, run_gated, run_integrated, scheme_override, set_scheme_override,
+    smoke, tokens,
+};
+#[cfg(target_os = "linux")]
+pub use linux::colour_sample::sample_screen_colour;
+#[cfg(target_os = "linux")]
+pub use linux::quick_look::{
+    Preview, QuickLookItem, Resolve, quick_look_install, quick_look_show_at, quick_look_showing,
+    quick_look_toggle,
 };
 #[cfg(all(debug_assertions, target_os = "macos"))]
 pub use macos::capture_app;

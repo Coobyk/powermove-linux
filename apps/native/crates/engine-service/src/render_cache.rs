@@ -51,7 +51,10 @@ use crate::render::Scene;
 /// Frames on disk: RGBA16F rows, top-down, the export's premultiplied
 /// working values rounded to the half floats the viewer's surface holds,
 /// coded losslessly (`crate::frame_codec`).
+#[cfg(target_os = "macos")]
 pub const FORMAT: &str = "rgba16f-export-lzfse-v4";
+#[cfg(not(target_os = "macos"))]
+pub const FORMAT: &str = "rgba16f-export-zstd-v4";
 /// Media stamps are looked at again at most this often.
 pub(crate) const MEDIA_RECHECK: Duration = Duration::from_secs(2);
 /// The same storage is indexed again at most this often.
@@ -804,6 +807,11 @@ impl DiskFrames {
                         diagnostic(serde_json::json!({
                             "retired_entries": entries, "retired_bytes": bytes,
                         }));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // A helper retiring the same cache concurrently can
+                        // remove an entry underneath this scan. The entry is
+                        // already gone, which is the outcome this pass wanted.
                     }
                     Err(error) => {
                         eprintln!("Rendered frames of earlier versions were not removed: {error}")
@@ -2930,10 +2938,24 @@ fn renderer_identity() -> &'static str {
         {
             return format!("pinned {pinned}");
         }
+        // Streaming, not one `fs::read`: the bundle binary is hundreds of
+        // megabytes and one-shotting it was the process's peak allocation.
         let digest = std::env::current_exe()
             .ok()
-            .and_then(|exe| std::fs::read(exe).ok())
-            .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
+            .and_then(|exe| {
+                use std::io::Read;
+                let mut file = std::fs::File::open(exe).ok()?;
+                let mut hash = blake3::Hasher::new();
+                let mut buf = [0u8; 1 << 20];
+                loop {
+                    match file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => { hash.update(&buf[..n]); }
+                        Err(_) => return None,
+                    }
+                }
+                Some(hash.finalize().to_hex().to_string())
+            })
             .unwrap_or_else(|| format!("unknown-{}", std::process::id()));
         format!("powermove-native {digest}")
     })

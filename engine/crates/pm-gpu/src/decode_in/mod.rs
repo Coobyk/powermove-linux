@@ -115,9 +115,29 @@ pub struct ImportedFrame {
     /// The contract 3 descriptor, when the layout has one and the frame
     /// carries its color.
     pub desc: Option<DecodedFrameDesc>,
+    #[cfg(not(target_os = "macos"))]
+    _upload_token: Option<Arc<()>>,
 }
 
 impl ImportedFrame {
+    /// A frame whose plane textures are already populated, rather than one
+    /// lazily uploaded by the portable decoder import path.
+    pub fn from_textures(
+        textures: Vec<wgpu::Texture>,
+        format: Arc<PixelFormat>,
+        aliased: bool,
+        desc: Option<DecodedFrameDesc>,
+    ) -> Self {
+        Self {
+            textures,
+            format,
+            aliased,
+            desc,
+            #[cfg(not(target_os = "macos"))]
+            _upload_token: None,
+        }
+    }
+
     /// Raw YUV planes that can be normalized when sampled by the source
     /// pass. Other layouts still need the dedicated normalization pass.
     pub fn progressive_yuv_codes(&self, range: pm_protocol::color::Range) -> Option<[f32; 5]> {
@@ -203,9 +223,18 @@ pub struct DecodeImporter {
     /// more than the passes (docs/engine/scrub.md).
     free: std::sync::Mutex<Vec<wgpu::Texture>>,
     /// Linux pool imports are CPU-uploaded lazily at the first pass that has
-    /// a queue: (texture, plane index, frame keeping the memory alive).
+    /// a queue. Entries carry a `Weak` liveness token from their `ImportedFrame`
+    /// so dropped frames are reaped instead of leaking textures and pool slots.
     #[cfg(not(target_os = "macos"))]
-    pending_uploads: std::sync::Mutex<Vec<(wgpu::Texture, usize, DecodedFrame)>>,
+    pending_uploads: std::sync::Mutex<Vec<PendingUpload>>,
+}
+
+#[cfg(not(target_os = "macos"))]
+struct PendingUpload {
+    texture: wgpu::Texture,
+    plane: usize,
+    frame: DecodedFrame,
+    alive: std::sync::Weak<()>,
 }
 
 /// Normalized textures kept for reuse.
@@ -458,6 +487,8 @@ impl DecodeImporter {
         let f = frame.format.clone();
         let mut textures = Vec::with_capacity(f.planes.len());
         let mut aliased = !frame.copied();
+        #[cfg(not(target_os = "macos"))]
+        let upload_token: Option<Arc<()>>;
         match &frame.pixels {
             #[cfg(target_os = "macos")]
             Pixels::CoreVideo(pb) => {
@@ -578,6 +609,9 @@ impl DecodeImporter {
                     for (i, (p, pl)) in f.planes.iter().zip(&pf.planes).enumerate() {
                         checked_upload_len(i, p, pl)?;
                     }
+                    let token = Arc::new(());
+                    let mut pending = self.pending_uploads.lock().unwrap();
+                    pending.retain(|u| u.alive.strong_count() > 0);
                     for (i, p) in f.planes.iter().enumerate() {
                         let format = wgpu_plane_format(p.format);
                         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -595,13 +629,16 @@ impl DecodeImporter {
                                 | wgpu::TextureUsages::COPY_DST,
                             view_formats: &[],
                         });
-                        self.pending_uploads.lock().unwrap().push((
-                            texture.clone(),
-                            i,
-                            frame.clone(),
-                        ));
+                        pending.push(PendingUpload {
+                            texture: texture.clone(),
+                            plane: i,
+                            frame: frame.clone(),
+                            alive: Arc::downgrade(&token),
+                        });
                         textures.push(texture);
                     }
+                    drop(pending);
+                    upload_token = Some(token);
                     let _ = pf;
                 }
             }
@@ -621,6 +658,8 @@ impl DecodeImporter {
             format: f,
             aliased,
             desc,
+            #[cfg(not(target_os = "macos"))]
+            _upload_token: upload_token,
         })
     }
 
@@ -645,11 +684,17 @@ impl DecodeImporter {
     #[cfg(not(target_os = "macos"))]
     pub fn flush_imports(&self, queue: &wgpu::Queue, imp: &ImportedFrame) -> Result<()> {
         let mut pending = self.pending_uploads.lock().unwrap();
+        pending.retain(|u| u.alive.strong_count() > 0);
         for texture in &imp.textures {
-            let Some(pos) = pending.iter().position(|(t, _, _)| t == texture) else {
+            let Some(pos) = pending.iter().position(|u| &u.texture == texture) else {
                 continue;
             };
-            let (texture, plane, frame) = pending.remove(pos);
+            let PendingUpload {
+                texture,
+                plane,
+                frame,
+                ..
+            } = pending.remove(pos);
             let Pixels::Pool(pool) = &frame.pixels else {
                 return Err(ImportError::Unsupported(
                     "a non-pool frame entered the portable upload queue".into(),

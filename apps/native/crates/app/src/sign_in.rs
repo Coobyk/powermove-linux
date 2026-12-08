@@ -375,7 +375,7 @@ pub fn open(parent: Retained<NSWindow>, cx: &mut App) {
     let Some(owner) = cx.windows().into_iter().find(|handle| {
         handle
             .update(cx, |_, window, _| {
-                crate::platform::ns_window(window).is_some_and(|w| std::ptr::eq(&*w, &*parent))
+                crate::platform::ns_window(window).is_some_and(|w| crate::platform::same_window(&w, &parent))
             })
             .unwrap_or(false)
     }) else {

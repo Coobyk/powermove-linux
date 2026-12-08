@@ -9,8 +9,14 @@ use std::sync::atomic::AtomicBool;
 
 // Optional external codec builds vary across developer machines. Missing
 // capabilities are explicit skips, never disguised verification successes.
+fn tools() -> software::SoftwareTools {
+    software::SoftwareTools::default()
+}
+fn ffmpeg() -> Command {
+    Command::new(tools().ffmpeg)
+}
 fn codecs_available(encoders: &[&str], decoders: &[&str]) -> bool {
-    if !Command::new("ffprobe")
+    if !Command::new(tools().ffprobe)
         .arg("-version")
         .output()
         .is_ok_and(|o| o.status.success())
@@ -19,7 +25,7 @@ fn codecs_available(encoders: &[&str], decoders: &[&str]) -> bool {
         return false;
     }
     for (flag, required) in [("-encoders", encoders), ("-decoders", decoders)] {
-        let Ok(output) = Command::new("ffmpeg").args(["-hide_banner", flag]).output() else {
+        let Ok(output) = ffmpeg().args(["-hide_banner", flag]).output() else {
             eprintln!("SKIP software delivery: ffmpeg is unavailable");
             return false;
         };
@@ -150,7 +156,7 @@ fn decode(path: &Path, pix: &str) -> Vec<u8> {
 }
 /// `flags`: swscale's, for the conversion to `pix`.
 fn decode_scaled(path: &Path, pix: &str, flags: &str) -> Vec<u8> {
-    let out = Command::new("ffmpeg")
+    let out = ffmpeg()
         .args(["-v", "error", "-i"])
         .arg(path)
         .args([
@@ -311,7 +317,7 @@ fn all_audio_codings_preserve_rate_channels_length_and_tone() {
             let r = d.report.audio.unwrap();
             assert_eq!(r.channels, u32::from(channels));
             assert!(r.samples.abs_diff(n as u64) <= 1);
-            let out = Command::new("ffmpeg")
+            let out = ffmpeg()
                 .args(["-v", "error", "-i"])
                 .arg(d.path)
                 .args(["-map", "0:a:0", "-f", "f32le", "pipe:1"])
@@ -467,7 +473,7 @@ fn cancellation_drop_and_spawn_failure_preserve_destination_and_clean_work() {
     drop(portable_export(s.clone()));
     let tools = software::SoftwareTools {
         ffmpeg: t.0.join("missing-ffmpeg"),
-        ffprobe: "ffprobe".into(),
+        ffprobe: tools().ffprobe,
     };
     assert!(software::SoftwareSink::with_tools(&s, tools).is_err());
     assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 1);
@@ -559,7 +565,7 @@ fn shipped_v120_mp4_and_prores_decode_comparison() {
         // Exact encoderArgs from v1.2.0 render-encoder.ts; synthetic RGBA8 is
         // supplied at its canvas boundary. Pixel comparison allows the engine's
         // higher precision and explicit chroma-siting conversion.
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = ffmpeg();
         cmd.args([
             "-v",
             "error",
@@ -771,7 +777,7 @@ fn probe_failure_never_publishes_or_replaces_user_output() {
     s.overwrite = Overwrite::Replace;
     std::fs::write(&s.destination, b"original").unwrap();
     let tools = software::SoftwareTools {
-        ffmpeg: "ffmpeg".into(),
+        ffmpeg: tools().ffmpeg,
         ffprobe: t.0.join("missing-probe"),
     };
     let mut job = Pipeline::new(
@@ -790,4 +796,267 @@ fn probe_failure_never_publishes_or_replaces_user_output() {
     assert!(job.finish().is_err());
     assert_eq!(std::fs::read(&s.destination).unwrap(), b"original");
     assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 1);
+}
+
+#[test]
+fn h264_export_uses_a_capable_ffmpeg_or_names_every_candidate() {
+    let t = Temp::new();
+    let s = spec(
+        &t.0,
+        Codec::H264 {
+            bitrate_bps: 4_000_000,
+        },
+        Container::Mp4,
+    );
+    if let Err(e) = software::SoftwareSink::new(&s) {
+        let m = e.to_string();
+        assert!(m.contains("H.264") && m.contains("libx264"), "{m}");
+        eprintln!("SKIP H.264 delivery: {m}");
+        return;
+    }
+    write(s.clone());
+    let out = Command::new(tools().ffprobe)
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=codec_name", "-of", "csv=p=0"])
+        .arg(&s.destination)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "h264");
+}
+
+/// The encoders an export of `codec` would use here, or `None` (said aloud)
+/// when no FFmpeg on this machine has one: unlike `codecs_available`, the
+/// hardware encoders and the system FFmpeg fallback count.
+fn deliverable(s: &ExportSpec) -> bool {
+    match software::SoftwareSink::new(s) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("SKIP software delivery: {e}");
+            false
+        }
+    }
+}
+
+#[test]
+fn h264_and_aac_stay_in_sync_through_whichever_encoder_serves() {
+    for (sample_rate, channels) in [(44100, 1), (48000, 2)] {
+        let t = Temp::new();
+        let mut s = spec(
+            &t.0,
+            Codec::H264 {
+                bitrate_bps: 4_000_000,
+            },
+            Container::Mp4,
+        );
+        s.audio = Some(AudioSpec {
+            sample_rate,
+            channels,
+            codec: AudioCodec::Aac,
+        });
+        if !deliverable(&s) {
+            return;
+        }
+        let n = (s.frames as f64 * s.rate.den() as f64 / s.rate.num() as f64
+            * f64::from(sample_rate))
+        .round() as u64;
+        let frames = s.frames;
+        let d = write(s);
+        assert_eq!(d.report.frames, frames);
+        assert!(d.report.audio.unwrap().samples.abs_diff(n) <= 1);
+        assert!(d.report.hardware_encoder.is_some());
+        assert!(
+            d.report
+                .notes
+                .iter()
+                .any(|n| n.starts_with("video encoder: ")),
+            "{:?}",
+            d.report.notes
+        );
+    }
+}
+
+#[test]
+fn hdr_exports_state_the_mastering_display_and_measured_light() {
+    let metadata = HdrMetadata {
+        primaries: [[13250, 34500], [7500, 3000], [34000, 16000]],
+        white: [15635, 16450],
+        max_luminance: 10_000_000,
+        min_luminance: 0,
+        max_cll: 0,
+        max_fall: 0,
+    };
+    for container in [Container::Mp4, Container::Mov] {
+        let t = Temp::new();
+        let mut s = spec(
+            &t.0,
+            Codec::Hevc {
+                bitrate_bps: 16_000_000,
+                ten_bit: true,
+            },
+            container,
+        );
+        s.tags = ColorTags::Rec2100Pq {
+            white_nits: 203,
+            metadata: Some(metadata),
+        };
+        s.working = WorkingEncoding::Linear;
+        s.audio = Some(AudioSpec {
+            sample_rate: 48000,
+            channels: 2,
+            codec: AudioCodec::Aac,
+        });
+        if !deliverable(&s) {
+            return;
+        }
+        let d = write(s);
+        // The file decodes after the movie box grew ahead of its media.
+        let out = ffmpeg()
+            .args(["-v", "error", "-i"])
+            .arg(&d.path)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        let movie = mp4box::Movie::read(&d.path).unwrap();
+        let visual = movie.track(b"vide").unwrap().visual.as_ref().unwrap();
+        assert_eq!(visual.mdcv, Some(metadata.mdcv()));
+        let light = d.report.content_light.expect("measured light");
+        assert!(light.peak > 0 && light.average <= light.peak);
+        let mut clli = [0u8; 4];
+        clli[..2].copy_from_slice(&light.peak.to_be_bytes());
+        clli[2..].copy_from_slice(&light.average.to_be_bytes());
+        assert_eq!(visual.clli, Some(clli));
+    }
+}
+
+/// Whether this machine's pinned FFmpeg encodes one `width`x`height` frame
+/// with a hardware `encoder`, asked directly (not through the exporter).
+fn hardware_encodes(encoder: &str, pix_fmt: &str, width: u32, height: u32) -> bool {
+    ffmpeg()
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg(format!("color=c=gray:s={width}x{height}:r=30:d=0.1"))
+        .args(["-frames:v", "1", "-c:v", encoder, "-pix_fmt", pix_fmt])
+        .args(["-f", "null", "-"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// A real export on a machine with a working NVENC goes through it: the
+/// exporter's shape probe accepts it, the file verifies, and the report says
+/// so. A size NVENC refuses (below its minimum) is encoded in software or
+/// refused by name, never sent to the GPU. Skips, aloud, without NVENC.
+#[test]
+fn nvenc_exports_are_hardware_encoded_and_refused_shapes_fall_back() {
+    if std::env::var_os("PM_EXPORT_NVENC").is_some_and(|v| v == "0") {
+        eprintln!("SKIP NVENC delivery: PM_EXPORT_NVENC=0");
+        return;
+    }
+    let (width, height) = (1280u32, 720u32);
+    let cases = [
+        (
+            "h264_nvenc",
+            "nv12",
+            Codec::H264 {
+                bitrate_bps: 8_000_000,
+            },
+            8,
+        ),
+        (
+            "hevc_nvenc",
+            "nv12",
+            Codec::Hevc {
+                bitrate_bps: 8_000_000,
+                ten_bit: false,
+            },
+            8,
+        ),
+        (
+            "hevc_nvenc",
+            "p010le",
+            Codec::Hevc {
+                bitrate_bps: 8_000_000,
+                ten_bit: true,
+            },
+            10,
+        ),
+    ];
+    let mut ran = 0;
+    for (encoder, pix_fmt, codec, depth) in cases {
+        if !hardware_encodes(encoder, pix_fmt, width, height) {
+            eprintln!("SKIP NVENC delivery: {encoder} {pix_fmt} does not encode here");
+            continue;
+        }
+        ran += 1;
+        let t = Temp::new();
+        let mut s = spec(&t.0, codec, Container::Mp4);
+        (s.width, s.height, s.frames) = (width, height, 12);
+        s.audio = Some(AudioSpec {
+            sample_rate: 48000,
+            channels: 2,
+            codec: AudioCodec::Aac,
+        });
+        let mut job = portable_export(s.clone());
+        for i in 0..s.frames {
+            let rgba: Vec<f32> = (0..width * height)
+                .flat_map(|p| {
+                    let (x, y) = (p % width, p / width);
+                    let r = x as f32 / width as f32;
+                    let g = y as f32 / height as f32;
+                    [r, g, (i as f32 / 12.0 + r * g).fract(), 1.0]
+                })
+                .collect();
+            job.push_frame(&WorkingFrame {
+                width,
+                height,
+                rgba: &rgba,
+            })
+            .unwrap();
+        }
+        let n = (s.frames as f64 * s.rate.den() as f64 / s.rate.num() as f64 * 48000.0).round();
+        job.push_audio(&tone(n as usize, 2, 48000)).unwrap();
+        let d = job.finish().unwrap();
+        assert_eq!(d.report.frames, s.frames);
+        assert_eq!(d.report.depth, depth);
+        assert_eq!(
+            d.report.hardware_encoder,
+            Some(true),
+            "{encoder} works here but the export did not use it: {:?}",
+            d.report.notes
+        );
+        assert!(
+            d.report
+                .notes
+                .contains(&format!("video encoder: {encoder}")),
+            "{:?}",
+            d.report.notes
+        );
+        eprintln!("NVENC delivery: {encoder} {pix_fmt} {width}x{height} verified");
+    }
+    if ran == 0 {
+        return;
+    }
+    // 96x64 is under NVENC's smallest frame: where the GPU refuses it, the
+    // export must not be handed to it.
+    if !hardware_encodes("h264_nvenc", "nv12", 96, 64) {
+        let t = Temp::new();
+        let s = spec(
+            &t.0,
+            Codec::H264 {
+                bitrate_bps: 1_000_000,
+            },
+            Container::Mp4,
+        );
+        match software::SoftwareSink::new(&s) {
+            Ok(_) => {
+                let d = write(s);
+                assert_eq!(d.report.hardware_encoder, Some(false));
+                eprintln!("NVENC delivery: 96x64 fell back to software as it must");
+            }
+            Err(e) => {
+                let m = e.to_string();
+                assert!(m.contains("h264_nvenc cannot encode here"), "{m}");
+                eprintln!("NVENC delivery: 96x64 refused by name (no software H.264): {m}");
+            }
+        }
+    }
 }

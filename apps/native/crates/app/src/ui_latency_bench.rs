@@ -225,8 +225,15 @@ fn thread_instructions() -> Option<u64> {
     (ok == 0 && counts[0] > 0).then_some(counts[0])
 }
 
-/// Linux has no direct xnu instruction counter; CPU-time metrics still run.
-#[cfg(not(target_os = "macos"))]
+/// Instructions this thread has retired via Linux `perf_event_open(2)`;
+/// `None` where PMU counters are restricted or unavailable (never zero).
+#[cfg(target_os = "linux")]
+fn thread_instructions() -> Option<u64> {
+    gpui_linux::perf::thread_instructions()
+}
+
+/// Non-macOS/Linux platforms have no hardware instruction counter hook.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn thread_instructions() -> Option<u64> {
     None
 }
@@ -1987,6 +1994,8 @@ fn telemetry_for_the_bench() {
     pm_telemetry::main_thread::install();
     #[cfg(target_os = "macos")]
     gpui_macos::feel::observe(pm_telemetry::frame, pm_telemetry::note_input);
+    #[cfg(target_os = "linux")]
+    gpui_linux::feel::observe(pm_telemetry::frame, pm_telemetry::note_input);
     eprintln!("ui-latency: telemetry on (capturing, nothing leaves)");
 }
 

@@ -49,6 +49,9 @@ parity additions are:
   graft remains macOS-only.
 * Powermove cursor extensions compile with Linux fallbacks (`Move`, zoom,
   crosshair/default for custom, split and rotate).
+* `gpui_ce_parley` treats a font family written as a CSS-style list
+  (`"Inter, Cantarell, Noto Sans"`, the Linux `pm-design` text tokens) as an
+  ordered list of families instead of one unknown family name.
 
 ## Powermove patches (S2)
 

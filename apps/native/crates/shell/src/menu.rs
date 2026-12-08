@@ -294,6 +294,20 @@ pub fn chord_for(command: &str) -> Option<String> {
         .find(|i| i.command == command && i.args.is_empty() && !i.chord.is_empty())
         .map(|i| i.chord)
 }
+
+/// The shortcut text a native-menu row shows for one keymap chord.
+/// Linux spells its primary modifier as Control; macOS menu rows use the
+/// keymap's own Command-equivalent text.
+pub fn shortcut_label(chord: &str) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::keys::label(chord)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        chord.to_owned()
+    }
+}
 /// The app's name in its menu (Powermove, or Powermove Preview) and whether
 /// it takes updates; the app sets it once, before the menu bar is built.
 static APP: std::sync::OnceLock<(&'static str, bool)> = std::sync::OnceLock::new();

@@ -1665,6 +1665,10 @@ fn agent_native_plan_preserves_a_concurrent_editors_history_group() {
 
 #[test]
 fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
+    if !pm_aero_core::available() {
+        eprintln!("skipped: this build has no libfx core (see crates/aero-core/build.rs)");
+        return;
+    }
     use pm_agents::{
         Access, Event, Provider, RunResult,
         aero::{self, Model, Options, Reply},
@@ -1869,6 +1873,10 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
 /// PM_COLOUR_GRADE_STILLS for a folder to keep before/after stills in.
 #[test]
 fn aero_colour_grades_footage_with_no_failed_call() {
+    if !pm_aero_core::available() {
+        eprintln!("skipped: this build has no libfx core (see crates/aero-core/build.rs)");
+        return;
+    }
     use base64::Engine as _;
     use pm_agents::{
         Access, Event, Provider, RunResult,
@@ -2699,7 +2707,7 @@ fn a_script_makes_a_video_from_dropped_off_footage() {
     let script = format!(
         r#"const added = await pm.media.add({path}, {{ place: false }});
 const music = await pm.media.add({tone}, {{ place: false }});
-const [footage] = await pm.media.understand(added.asset, {{ transcript: false }});
+const [footage] = await pm.media.understand(added.asset, {{ transcript: false, shots: true }});
 const half = footage.duration / 2;
 const clips = await pm.timeline.assemble([{{ media: added.asset, in: 0, out: half }}, {{ media: added.asset, in: half, out: footage.duration }}]);
 const cut = await pm.timeline.cut([[0.2, 0.4]]);
@@ -2921,6 +2929,10 @@ fn opening_an_existing_project_makes_no_load_time_rewrite() {
 /// Agent panel trace.
 #[test]
 fn aero_full_coding_agent_runs_ffprobe_edits_external_file_and_edits_project_with_script() {
+    if !pm_aero_core::available() {
+        eprintln!("skipped: this build has no libfx core (see crates/aero-core/build.rs)");
+        return;
+    }
     use pm_agents::aero::{self, Model, Options, Reply};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let f = Fixture::new();

@@ -795,6 +795,13 @@ fn settle(
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+/// A window without AppKit draws the kit's switch; Linux's own control is the
+/// switch there, as the NSSwitch is on macOS.
+const SOFT_GLOW_SWITCH: &str = if cfg!(target_os = "linux") {
+    "store.switch.soft-glow"
+} else {
+    "store-switch-soft-glow"
+};
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
     let bounds = cx
@@ -1020,13 +1027,13 @@ fn a_library_card_turns_its_extension_off_and_on_and_has_a_menu() {
         "library",
         |v| matches!(&v.library, crate::store_window::Load::Ready(items) if items.len() == 1),
     );
-    click(cx, "store-switch-soft-glow");
+    click(cx, SOFT_GLOW_SWITCH);
     settle(&view, cx, "off", |_| !running(&f));
     assert!(
         profile.join("extensions/soft-glow").exists(),
         "off without uninstalling"
     );
-    click(cx, "store-switch-soft-glow");
+    click(cx, SOFT_GLOW_SWITCH);
     settle(&view, cx, "on again", |_| running(&f));
     // The "…" menu is the system's: Uninstall… after a separator.
     click(cx, "store-more-soft-glow");
@@ -1172,6 +1179,7 @@ fn a_build_without_a_store_key_refuses_installs_and_says_why() {
     assert!(cx.debug_bounds("store-signing").is_some());
 }
 
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
 fn capture_utility_store() {
@@ -1524,6 +1532,8 @@ fn words_a_manifest_lists_each_invalid_field() {
     }
 }
 
+// Draws through the AppKit capture harness.
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
 fn capture_words_extension_library() {
@@ -1835,6 +1845,7 @@ fn store_window_fetches_and_caches_listing_icons_and_omits_new_shelf() {
     });
 }
 
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
 fn capture_store_redesign() {

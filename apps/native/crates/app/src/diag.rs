@@ -172,7 +172,9 @@ impl Drop for Span {
                 // `end`: host seconds, the clock of input events and frames.
                 #[cfg(target_os = "macos")]
                 let end = gpui_macos::feel::now();
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "linux")]
+                let end = gpui_linux::feel::now();
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 let end = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0., |d| d.as_secs_f64());
@@ -323,8 +325,29 @@ mod tests {
 /// a hidden app the moment one of its windows is ordered in, so the main
 /// thread's stack at that moment names the caller (an ordering of ours, or the
 /// person's click on the Dock). Logged only with the diagnostics on.
-#[cfg(not(target_os = "macos"))]
+fn unhide_frames(stack: &str) -> Vec<&str> {
+    stack
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("at ") && !l.is_empty())
+        .take(48)
+        .collect()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn trace_unhide() {}
+
+#[cfg(target_os = "linux")]
+pub fn trace_unhide() {
+    if !enabled() {
+        return;
+    }
+    gpui_linux::child_window::on_will_unhide(|| {
+        let stack = std::backtrace::Backtrace::force_capture().to_string();
+        let frames = unhide_frames(&stack);
+        line(serde_json::json!({ "unhide": frames }));
+    });
+}
 
 #[cfg(target_os = "macos")]
 pub fn trace_unhide() {
@@ -333,12 +356,7 @@ pub fn trace_unhide() {
     }
     let block = block2::RcBlock::new(|_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
         let stack = std::backtrace::Backtrace::force_capture().to_string();
-        let frames: Vec<&str> = stack
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.starts_with("at ") && !l.is_empty())
-            .take(48)
-            .collect();
+        let frames = unhide_frames(&stack);
         line(serde_json::json!({ "unhide": frames }));
     });
     let token = unsafe {

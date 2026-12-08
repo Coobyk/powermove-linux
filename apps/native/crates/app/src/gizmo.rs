@@ -33,7 +33,7 @@ pub mod fly;
 pub mod studio3d;
 #[path = "viewer_rulers.rs"]
 pub mod viewer_rulers;
-#[path = "text_edit.rs"]
+#[path = "text_edit_macos.rs"]
 pub mod text;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -703,7 +703,14 @@ pub(crate) fn rotate_cursor(degrees: f64) -> CursorStyle {
             ))
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let step = ((degrees / 15.).round() as i64).rem_euclid(24) as u64;
+        pm_shell::icons::rotate_cursor_png(step as f32 * 15.)
+            .map(|png| gpui_linux::register_cursor_png((1 << 40) | step, &png, 12, 12))
+            .unwrap_or(CursorStyle::OpenHand)
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
     {
         let _ = degrees;
         CursorStyle::OpenHand
@@ -5154,6 +5161,13 @@ mod layer_drag_profile {
         let mut uncached = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         let mut cached = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         let mut phases = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        // The measured path is the cached selection refresh. Prime each
+        // layer's pose once; otherwise the first large group measures the
+        // uncached descendant walk the cache exists to avoid.
+        for id in ids {
+            select(id);
+            refresh(cx, false);
+        }
         for _ in 0..(fixture::STEPS / ids.len()) {
             for (i, id) in ids.into_iter().enumerate() {
                 let publication = select(id);

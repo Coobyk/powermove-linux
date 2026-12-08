@@ -8,7 +8,7 @@
   <developer>
     <name>Iterative Computer</name>
   </developer>
-  <launchable type="desktop-id">powermove.desktop</launchable>
+  <launchable type="desktop-id">com.trypowermove.Powermove.desktop</launchable>
   <url type="homepage">https://trypowermove.com</url>
   <url type="bugtracker">https://github.com/iterative-computer/powermove/issues</url>
   <description>
@@ -18,6 +18,11 @@
       builds effects, tools and panels inside the app while you edit.
     </p>
   </description>
+  <content_rating type="oars-1.1"/>
+  <provides>
+    <binary>powermove-native</binary>
+    <mediatype>application/vnd.powermove.project</mediatype>
+  </provides>
   <categories>
     <category>AudioVideo</category>
     <category>Video</category>

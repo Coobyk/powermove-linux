@@ -1133,7 +1133,7 @@ impl Controller {
         cx: &mut Context<Self>,
     ) {
         let _ = (panel, index);
-        self.note("Editing generated controls in a sheet is not available on Linux yet.", cx);
+        self.note("Editing generated controls in a sheet is not available on Linux yet.".into(), cx);
     }
 
 }
@@ -2156,7 +2156,10 @@ pub(crate) fn agent_slot(
                         v.agent_panel_builds.get_mut(id).unwrap().snapshot = None;
                     }
                     if let Some((source, image)) = image {
+                        #[cfg(target_os = "macos")]
                         let key = std::ptr::from_ref(&*image).cast::<()>() as usize;
+                        #[cfg(not(target_os = "macos"))]
+                        let key = revision as usize;
                         let cached = v.agent_panel_builds.get_mut(id).unwrap();
                         if cached.snapshot_key != Some(key) {
                             cached.snapshot_key = Some(key);

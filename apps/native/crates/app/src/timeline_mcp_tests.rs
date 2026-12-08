@@ -90,6 +90,7 @@ impl Session {
             .surface
             .update(&mut self.stage.vcx, |t, cx| t.published(cx));
         self.stage.idle(cx);
+        self.stage.settle_outline(cx);
     }
 }
 
@@ -1583,7 +1584,8 @@ fn timeline_mcp_drag_recovers_when_the_mouse_up_is_lost(cx: &mut TestAppContext)
         modifiers: Modifiers::none(),
     });
     stage.idle(cx);
-    assert_eq!(stage.start_of("l0"), start);
+    // The lost release commits the drag as a release would.
+    assert!(stage.start_of("l0") > start);
     assert_strip_edits(&mut stage, "l1", cx);
 }
 

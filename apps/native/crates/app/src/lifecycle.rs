@@ -324,6 +324,9 @@ struct Blocker {
     window: crate::platform::Retained<crate::platform::NSWindow>,
     owner: Option<Entity<Controller>>,
     what: &'static str,
+    /// The Linux sheet window holding the quit.
+    #[cfg(not(target_os = "macos"))]
+    sheet: u64,
 }
 #[cfg(target_os = "macos")]
 fn find_blocker(cx: &mut App) -> Option<Blocker> {
@@ -356,9 +359,28 @@ fn find_blocker(cx: &mut App) -> Option<Blocker> {
     );
     Some(Blocker { window, owner, what })
 }
+/// Linux: a sheet still asking (`sheets::open_sheet`) holds a quit as an
+/// AppKit sheet does, named for its editor's state.
 #[cfg(not(target_os = "macos"))]
-fn find_blocker(_cx: &mut App) -> Option<Blocker> {
-    None
+fn find_blocker(cx: &mut App) -> Option<Blocker> {
+    let (sheet, owner_id) = crate::sheets::open_sheet()?;
+    let owner = cx
+        .global::<QuitCoordinator>()
+        .controllers
+        .clone()
+        .into_iter()
+        .filter_map(|weak| weak.upgrade())
+        .find(|c| c.read(cx).host.borrow().window.id() == owner_id);
+    let window = owner.as_ref().map_or_else(
+        || std::sync::Arc::new(crate::platform::NSWindow::new(owner_id)),
+        |c| c.read(cx).host.borrow().window.clone(),
+    );
+    let what = blocker_name(
+        false,
+        owner.as_ref().is_some_and(|c| c.read(cx).recovery_pending),
+        owner.as_ref().is_some_and(|c| c.read(cx).builtins.windows.contains_key("export")),
+    );
+    Some(Blocker { window, owner, what, sheet })
 }
 
 /// Brings the blocking window forward and says so in its editor.
@@ -371,13 +393,17 @@ fn hold_quit(blocker: Blocker, quitting: bool, cx: &mut App) {
         });
     }
     bring_forward(&blocker.window);
+    #[cfg(not(target_os = "macos"))]
+    crate::sheets::raise(blocker.sheet, cx);
 }
 /// `pm_shell::bring_forward`, except a development lane launched in the
 /// background, which takes no focus.
 fn bring_forward(window: &crate::platform::NSWindow) {
     #[cfg(target_os = "macos")]
     let held = gpui_macos::child_window::would_hold();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    let held = gpui_linux::child_window::would_hold();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let held = false;
     if !held {
         pm_shell::bring_forward(window);
@@ -594,7 +620,9 @@ fn hide_for_quit(cx: &mut App) {
     let q = cx.global_mut::<QuitCoordinator>();
     #[cfg(target_os = "macos")]
     let sheet_hold = gpui_macos::child_window::would_hold();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    let sheet_hold = gpui_linux::child_window::would_hold();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let sheet_hold = false;
     if q.hidden || q.terminating || sheet_hold {
         return;
@@ -1215,6 +1243,10 @@ impl Controller {
     }
     #[cfg(not(target_os = "macos"))]
     fn show_window(&self) {
+        #[cfg(target_os = "linux")]
+        if gpui_linux::child_window::would_hold() {
+            return;
+        }
         pm_shell::show_in_tab_group(&self.host.borrow().window);
     }
 

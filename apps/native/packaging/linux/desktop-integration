@@ -1,0 +1,104 @@
+#!/bin/sh
+# Adds this Powermove bundle to (or removes it from) the desktop for the
+# current user: the applications-menu entry, the app and document icons, the
+# .pmv project type, AppStream metainfo and a `powermove` command.
+#   desktop-integration install   [--data-dir DIR] [--bin-dir DIR | --no-bin]
+#   desktop-integration uninstall [--data-dir DIR] [--bin-dir DIR | --no-bin]
+# Defaults: ${XDG_DATA_HOME:-~/.local/share} and ~/.local/bin. Nothing is
+# written outside those two directories and no root access is needed. The menu
+# entry starts $APPIMAGE when run from an AppImage, else this bundle's AppRun,
+# so move the bundle first and install again after moving it.
+set -eu
+id=com.trypowermove.Powermove
+self=$(readlink -f -- "$0" 2>/dev/null) || self=$0
+appdir=$(CDPATH='' cd -- "$(dirname -- "$self")/../../.." && pwd)
+action=${1:-}
+[ $# -gt 0 ] && shift
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+bin=$HOME/.local/bin
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --data-dir) data=$2; shift 2 ;;
+    --bin-dir) bin=$2; shift 2 ;;
+    --no-bin) bin=; shift ;;
+    *) echo "desktop-integration: unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+launcher=${APPIMAGE:-$appdir/AppRun}
+desktop="$data/applications/$id.desktop"
+mime="$data/mime/packages/$id.xml"
+metainfo="$data/metainfo/$id.metainfo.xml"
+
+refresh() {
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$data/applications" 2>/dev/null || true
+  fi
+  if command -v update-mime-database >/dev/null 2>&1; then
+    update-mime-database "$data/mime" 2>/dev/null || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f "$data/icons/hicolor" 2>/dev/null || true
+  fi
+}
+
+# Every icon file this bundle carries, as a path under the hicolor theme.
+icons() {
+  (cd "$appdir/usr/share/icons/hicolor" 2>/dev/null && find . -type f | sed 's|^\./||') || true
+}
+
+# Ours if it is a link to a Powermove launcher (an AppImage or an AppRun).
+our_link() {
+  [ -L "$1" ] || return 1
+  case "$(readlink -- "$1")" in "$launcher"|*/AppRun|*[Pp]owermove*.AppImage) return 0 ;; esac
+  return 1
+}
+
+case "$action" in
+  install)
+    [ -x "$launcher" ] || { echo "desktop-integration: $launcher is not executable" >&2; exit 1; }
+    case "$launcher" in
+      /tmp/.mount_*|*'"'*|*'`'*|*'$'*|*'\'*|*'
+'*) echo "desktop-integration: cannot register the path $launcher" >&2; exit 1 ;;
+    esac
+    mkdir -p "$data/applications" "$data/mime/packages" "$data/metainfo" "$data/icons/hicolor"
+    # Exec and TryExec name this bundle by absolute path; the rest is the
+    # shipped entry. A quoted Exec argument keeps a path with spaces whole.
+    sed -e "s|^TryExec=.*|TryExec=$launcher|" \
+        -e "s|^Exec=.*|Exec=\"$launcher\" %U|" \
+        "$appdir/usr/share/applications/$id.desktop" > "$desktop.tmp"
+    mv "$desktop.tmp" "$desktop"
+    cp "$appdir/usr/share/mime/packages/$id.xml" "$mime"
+    cp "$appdir/usr/share/metainfo/$id.metainfo.xml" "$metainfo"
+    icons | while IFS= read -r icon; do
+      mkdir -p "$data/icons/hicolor/$(dirname "$icon")"
+      cp "$appdir/usr/share/icons/hicolor/$icon" "$data/icons/hicolor/$icon"
+    done
+    if [ -n "$bin" ]; then
+      if [ ! -e "$bin/powermove" ] && [ ! -L "$bin/powermove" ] || our_link "$bin/powermove"; then
+        mkdir -p "$bin"
+        ln -sfn "$launcher" "$bin/powermove"
+        echo "command: $bin/powermove"
+        case ":$PATH:" in *":$bin:"*) ;; *) echo "note: $bin is not on PATH" ;; esac
+      else
+        echo "note: $bin/powermove exists and is not Powermove's; left as it is" >&2
+      fi
+    fi
+    refresh
+    echo "installed: $desktop"
+    ;;
+  uninstall)
+    rm -f "$desktop" "$mime" "$metainfo"
+    icons | while IFS= read -r icon; do
+      case "$icon" in
+        */"$id".png|*/"$id".svg|*/application-vnd.powermove.project.*) rm -f "$data/icons/hicolor/$icon" ;;
+      esac
+    done
+    if [ -n "$bin" ] && our_link "$bin/powermove"; then rm -f "$bin/powermove"; fi
+    refresh
+    echo "removed Powermove's desktop entry from $data"
+    ;;
+  *)
+    sed -n '2,10p' "$0" >&2
+    exit 2
+    ;;
+esac

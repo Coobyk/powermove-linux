@@ -13,6 +13,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 pin="$here/toolchain.toml"
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) target=aarch64-macos ;;
+  Linux-x86_64) target=x86_64-linux ;;
+  Linux-aarch64|Linux-arm64) target=aarch64-linux ;;
   *) echo "install-zig.sh: no pinned Zig for $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
 value() { # value <section> <key>

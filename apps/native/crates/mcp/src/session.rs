@@ -13,8 +13,8 @@ use std::{
 mod hold;
 mod script;
 pub(crate) use script::{
-    FrameStore, RESULT as SCRIPT_RESULT, SHOW as SCRIPT_SHOW, SKILLS as SCRIPT_SKILLS, STATE as SCRIPT_STATE,
-    UI as SCRIPT_UI,
+    CARD as SCRIPT_CARD, FrameStore, PROGRESS as SCRIPT_PROGRESS, RESULT as SCRIPT_RESULT, SHOW as SCRIPT_SHOW,
+    SKILLS as SCRIPT_SKILLS, STATE as SCRIPT_STATE, UI as SCRIPT_UI,
 };
 #[path = "aero_tools.rs"]
 pub mod aero_tools;
@@ -193,6 +193,12 @@ pub struct McpSession {
     pub(crate) deferred: Option<Box<dyn FnOnce() -> Result<Value> + Send>>,
     /// Images the running script showed (`pm.show`), for its result.
     pub(crate) script_shown: Vec<Value>,
+    /// Frames `pm.show` couldn't show this run (past the cap, or unknown):
+    /// said in the script's result, never only in pm.show's return.
+    pub(crate) script_not_shown: usize,
+    /// Where the running call's progress lines go (`pm.progress`): the
+    /// transport sets it around a call whose client asked for progress.
+    pub(crate) progress_sink: Option<Box<dyn FnMut(Value) + Send>>,
     /// Host-side image bytes behind opaque frame handles during a script run
     /// (keeps pixels out of the V8 heap).
     pub(crate) script_frames: Arc<Mutex<FrameStore>>,
@@ -294,6 +300,8 @@ impl McpSession {
             defer_reads: false,
             deferred: None,
             script_shown: Vec::new(),
+            script_not_shown: 0,
+            progress_sink: None,
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
             script_overflow: None,
@@ -1218,7 +1226,15 @@ impl McpSession {
                     _ => MediaOperation::Waveform,
                 };
                 // A script's parallel probe or waveform runs off this thread.
-                if self.defer_reads && matches!(name, "probe_media" | "media_waveform") {
+                // Where faces and insets sit (insets: true) is a read too.
+                if self.defer_reads
+                    && (matches!(name, "probe_media" | "media_waveform")
+                        || (name == "sample_media_frames"
+                            && (args["insets"] == true
+                                || args["layout"] == true
+                                || args["structure"] == true
+                                || args["luma"].is_array())))
+                {
                     let job = host.media_job(&id, operation, args)?.1;
                     drop(host);
                     self.deferred = Some(Box::new(move || job()?.content()));
@@ -1278,7 +1294,12 @@ impl McpSession {
                     ));
                 }
                 // The captions land in this run's transaction, as one step.
-                let command = result["command"].take();
+                let mut command = result["command"].take();
+                // `into`: the edit's words again in an existing captions
+                // layer (its style kept), after the edit under it changed.
+                if let Some(into) = args["into"].as_str().filter(|_| args["fromEdit"] == true) {
+                    command = json!({"type":"edit_captions","target":into,"op":"replace","cues":command["cues"].take()});
+                }
                 // A job finished by a later `{jobId}` call keeps the label and
                 // composition its first call asked for.
                 let label = result["label"]
@@ -1291,7 +1312,8 @@ impl McpSession {
                     edit["compositionId"] = comp.clone();
                 }
                 self.dispatch("apply_commands", &edit)?;
-                Ok(json!({"status":"done","layerId":command["id"],
+                let layer = command.get("target").unwrap_or(&command["id"]).clone();
+                Ok(json!({"status":"done","layerId":layer,
                     "cues":result["cues"],"language":result["language"]}))
             }
             "import_media" | "replace_media" | "import_media_to_timeline" => {
@@ -1607,6 +1629,7 @@ impl McpSession {
                             clip: json!({"layerId": args["layerId"], "pieceIds": [args["layerId"]], "cut": [],
                                 "removedSeconds": 0, "cutIds": [], "compositionDuration": p["dur"],
                                 "held": gate["held"], "snapped": gate.get("snapped").cloned().unwrap_or(json!([])),
+                                "alternatives": gate.get("alternatives").cloned().unwrap_or(json!([])),
                                 "edges": gate.get("edges").cloned().unwrap_or(json!([])),
                                 "note": "Nothing was cut: every range has an edge in a sounding word with no quiet within 0.12 s (held)."}),
                         })
@@ -1615,13 +1638,48 @@ impl McpSession {
                         // (PM-768: the app's transcript words once grew cuts).
                         let cut = gate.as_ref().map(|gate| {
                             let mut with = args.clone();
-                            with["ranges"] = gate["ranges"].clone();
+                            // Inside the clip: an edge the gate put on a word
+                            // that starts before the clip (or ends after it)
+                            // stops at the clip's edge (w230: a reel whose
+                            // first word was cut failed the whole batch).
+                            let clip = p["layers"]
+                                .as_array()
+                                .and_then(|ls| ls.iter().find(|l| l["id"] == args["layerId"]));
+                            let from = clip.and_then(|l| l["from"].as_f64()).unwrap_or(f64::NEG_INFINITY);
+                            let end = clip
+                                .and_then(|l| Some(l["from"].as_f64()? + l["dur"].as_f64()?))
+                                .unwrap_or(f64::INFINITY);
+                            // The gate says which note each of its ranges
+                            // goes with (a restart's winning candidate has its
+                            // own words); else by overlap.
+                            let given = gate["notes"].as_array().filter(|n| Some(n.len()) == gate["ranges"].as_array().map(Vec::len));
+                            let (mut inside, mut inside_notes) = (vec![], vec![]);
+                            for (i, r) in gate["ranges"].as_array().into_iter().flatten().enumerate() {
+                                let (Some(a), Some(b)) = (r[0].as_f64(), r[1].as_f64()) else { continue };
+                                let (a, b) = (a.max(from), b.min(end));
+                                if b > a {
+                                    inside.push(json!([a, b]));
+                                    if let Some(n) = given {
+                                        inside_notes.push(n[i].clone());
+                                    }
+                                }
+                            }
+                            with["ranges"] = json!(inside);
                             // Each gated range keeps its note (kind, reason,
                             // words) for the cut's record.
-                            if let Some(notes) = crate::cut_review::realign(args, &gate["ranges"]) {
+                            let source = match given {
+                                Some(_) => json!({"ranges": with["ranges"], "notes": inside_notes, "words": args["words"]}),
+                                None => args.clone(),
+                            };
+                            if let Some(notes) = crate::cut_review::realign(&source, &with["ranges"]) {
                                 with["notes"] = notes;
                             }
                             with["words"] = json!([]);
+                            // …but they still choose the whole frame each
+                            // piece ends on (a piece never runs into a word
+                            // its cut takes when stopping a frame earlier
+                            // clips nothing it keeps).
+                            with["roundWords"] = args["words"].clone();
                             // Edges at a tight join's dip get its crossfade.
                             with["tight"] = gate["tight"].clone();
                             with
@@ -1633,7 +1691,7 @@ impl McpSession {
                             host.media_registry.as_deref(),
                         )?;
                         if let Some(gate) = gate {
-                            for key in ["snapped", "held", "edges", "sameWord"] {
+                            for key in ["snapped", "held", "edges", "sameWord", "alternatives"] {
                                 if gate[key].as_array().is_some_and(|a| !a.is_empty()) {
                                     plan.clip[key] = gate[key].clone();
                                 }
@@ -1695,6 +1753,9 @@ impl McpSession {
                         label: label.clone(),
                     });
                 }
+                // The whole project as it was, to put back an edit that
+                // breaks the timeline (w258).
+                let original = host.original_view(&id)?.snapshot;
                 let mut clip = Value::Null;
                 let (ack, descriptions, results, strips_result) = if let Some(plan) = video {
                     clip = plan.clip;
@@ -1806,6 +1867,33 @@ impl McpSession {
                     }
                     (ack, batch.descriptions, batch.results, None)
                 };
+                // Every agent edit keeps the timeline whole: the joins it
+                // found still meet and no recording plays twice at once,
+                // unless it placed those clips on purpose. One that breaks
+                // it is put back and refused with what broke (w258).
+                if ack.revision != revision && name != "edit_3d" {
+                    let before = crate::automation::document_json(&view.snapshot)?;
+                    let after = host.read_document(&id)?;
+                    let fps = after["fps"].as_f64().or(before["fps"].as_f64()).unwrap_or(30.);
+                    let placed = crate::integrity::placed(name, args, &before, &after);
+                    let broken = crate::integrity::broken(&before, &after, &placed, fps);
+                    if !broken.is_empty() {
+                        let restored = host.restore(
+                            &id,
+                            crate::automation::document_json(&original)?,
+                            ack.revision,
+                            self.writer,
+                        );
+                        let tx = session.transaction.as_mut().unwrap();
+                        tx.revision = host.revision(&id)?;
+                        tx.changed = true;
+                        restored?;
+                        return Err(Error::invalid(format!(
+                            "This edit would break the timeline, so it was not kept: {}. Nothing changed.",
+                            broken.join("; ")
+                        )));
+                    }
+                }
                 let tx = session.transaction.as_mut().unwrap();
                 tx.revision = ack.revision;
                 tx.label = label.clone();

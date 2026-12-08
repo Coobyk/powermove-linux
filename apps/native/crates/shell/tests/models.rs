@@ -95,17 +95,18 @@ fn keymap_matches_every_w1_cell() {
         .filter(|s| s.starts_with("| K") && s.as_bytes().get(3).is_some_and(u8::is_ascii_digit))
         .collect();
     let bindings = shipped();
-    // The 195 W1 cells, then native additions (`main.*`, `native.*` ids).
-    assert_eq!(bindings.len(), 300);
+    // The 197 W1 cells, then native additions (`main.*`, `native.*` ids).
+    assert_eq!(bindings.len(), 313);
     let camera = bindings
         .iter()
         .find(|b| b.id == "native.newCamera")
         .unwrap();
     assert_eq!(camera.command, "newCamera");
     assert_eq!(camera.chord, "cmd+alt+shift+c");
-    assert_eq!(rows.len(), 195);
-    for (row, b) in rows.iter().zip(bindings) {
+    assert_eq!(rows.len(), 197);
+    for row in rows {
         let c: Vec<_> = row.split('|').map(str::trim).collect();
+        let b = bindings.iter().find(|b| b.id == c[1]).unwrap();
         assert_eq!(b.id, c[1]);
         assert_eq!(b.chord, c[2].replace("&#96;", "`"));
         assert_eq!(b.command, c[3]);
@@ -389,6 +390,9 @@ fn escape_decline_bypasses_without_resolving_held_command() {
             ..
         }
     ));
+    // The field Escape command declines outside a field first; the vector
+    // tool's Escape is next, and only then the editor's Deselect.
+    assert!(matches!(&r.resolve(2,false)[0],Effect::Dispatch{command,..}if command=="vector.escape"));
     assert!(matches!(&r.resolve(2,false)[0],Effect::Dispatch{command,..}if command=="deselect"));
     assert_eq!(r.resolve(2, false), [Effect::Replay(2)]);
     assert_eq!(r.pending_token(), Some(1));

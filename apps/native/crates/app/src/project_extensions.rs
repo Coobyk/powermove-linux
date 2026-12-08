@@ -345,7 +345,11 @@ pub fn sheet(
         {
             gpui_macos::child_window::would_hold()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            gpui_linux::child_window::would_hold()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             false
         }

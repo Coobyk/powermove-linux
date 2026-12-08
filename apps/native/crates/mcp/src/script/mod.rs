@@ -65,6 +65,8 @@ pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
     tools.push(crate::session::SCRIPT_RESULT.to_owned());
     tools.push(crate::session::SCRIPT_UI.to_owned());
     tools.push(crate::session::SCRIPT_SKILLS.to_owned());
+    tools.push(crate::session::SCRIPT_CARD.to_owned());
+    tools.push(crate::session::SCRIPT_PROGRESS.to_owned());
     tools
 }
 
@@ -214,6 +216,55 @@ pub fn roadmap() -> String {
     out
 }
 
+/// pm.review's result as the overview names it (every field is in api.d.ts's
+/// `Review`; a test keeps the two together).
+pub const REVIEW_FIELDS: &str = "→ { ok, verdict, findings, joins, loudness: { integratedLufs, deliveryLufs, truePeakDb, loudnessRangeLu, peakDb, target } }";
+
+/// The option interfaces of the editing calls, whose fields the overview
+/// lists.
+const OPTION_SHAPES: [&str; 6] = ["TightenOptions", "CutChange", "CutOptions", "ReviewOptions", "WordsOptions", "WaveformOptions"];
+
+/// The field names of `interface <name> { ... }` in api.d.ts (`?` marks an
+/// optional one), comments left out.
+fn interface_fields(name: &str) -> Vec<String> {
+    let head = format!("interface {name} {{");
+    let Some(start) = API_DTS.find(&head) else {
+        return vec![];
+    };
+    let body = &API_DTS[start + head.len()..];
+    let mut fields = vec![];
+    let mut depth = 0i32;
+    let mut token = String::new();
+    let (mut prev, mut chars) = (' ', body.char_indices().peekable());
+    while let Some((i, c)) = chars.next() {
+        if body[i..].starts_with("/*") {
+            let end = body[i..].find("*/").map_or(body.len(), |e| i + e + 2);
+            while chars.peek().is_some_and(|(j, _)| *j < end) {
+                chars.next();
+            }
+            continue;
+        }
+        match c {
+            '}' if depth == 0 => break,
+            '{' | '(' | '[' | '<' => depth += 1,
+            '>' if prev == '=' => {}
+            '}' | ')' | ']' | '>' => depth -= 1,
+            ':' if depth == 0 => {
+                let name = token.trim();
+                if !name.is_empty() && name.trim_end_matches('?').chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    fields.push(name.to_owned());
+                }
+                token.clear();
+            }
+            ';' | '\n' if depth == 0 => token.clear(),
+            _ if depth == 0 => token.push(c),
+            _ => {}
+        }
+        prev = c;
+    }
+    fields
+}
+
 /// The short start: how to use scripts, every namespace's functions, the
 /// installed catalog with one line each, and a loop.
 pub fn overview(registry: &Registry) -> String {
@@ -256,6 +307,11 @@ pub fn overview(registry: &Registry) -> String {
         } else if let Some(sig) = trimmed.strip_prefix("function ") {
             if line.starts_with("  function") {
                 let _ = writeln!(out, "pm.{sig}");
+                // The fields agents misname (w247: `review.loudness.integrated`
+                // and `.lufs` read undefined), said where review is listed.
+                if sig.starts_with("review(") {
+                    let _ = writeln!(out, "  {REVIEW_FIELDS}");
+                }
             } else {
                 let _ = writeln!(out, "  {sig}");
             }
@@ -267,6 +323,15 @@ pub fn overview(registry: &Registry) -> String {
             && trimmed.contains('(')
         {
             let _ = writeln!(out, "  {trimmed}");
+        }
+    }
+    // The editing calls' option fields (w246: agents cast `as any` for
+    // fields the signatures above don't show).
+    out.push_str("\nOption fields (types [\"<Name>\"] documents each):\n");
+    for name in OPTION_SHAPES {
+        let fields = interface_fields(name);
+        if !fields.is_empty() {
+            let _ = writeln!(out, "  {name}: {}", fields.join(", "));
         }
     }
     out.push_str("\nInstalled effects by category (pm.effects.describe(id) or types [\"effect:<id>\"] for parameters):\n");
@@ -394,6 +459,9 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
         .find(|(n, _)| *n == name)
         .map(|(_, body)| body.to_owned())
         .or_else(|| member(name.strip_prefix("pm.").unwrap_or(name)))
+        // A type the registry declares (CaptionStyle, PropertyPath, an
+        // effect's params), by its name (w261: "No topic" for those).
+        .or_else(|| member_in(&registry.declarations, name).or_else(|| member_in(&tool_args(), name)))
         .ok_or_else(|| {
             format!(
                 "No topic \"{name}\". Topics: overview, all, {}, effect:<id>, transition:<id>, or any pm namespace, function or type by name (skills, review, cuts, TightenOptions).",
@@ -406,8 +474,12 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
 /// "review", "timeline.tighten", "TightenOptions"): its declaration with the
 /// doc comment above it.
 fn member(name: &str) -> Option<String> {
+    member_in(API_DTS, name)
+}
+/// `member` in any declarations text.
+fn member_in(dts: &str, name: &str) -> Option<String> {
     let last = name.rsplit('.').next().filter(|n| !n.is_empty())?;
-    let lines: Vec<&str> = API_DTS.lines().collect();
+    let lines: Vec<&str> = dts.lines().collect();
     let starts = |t: &str| {
         t.strip_prefix("namespace ")
             .or_else(|| t.strip_prefix("function "))
@@ -450,6 +522,27 @@ fn member(name: &str) -> Option<String> {
     (!out.is_empty()).then(|| out.join("\n\n"))
 }
 
+/// The namespaces declared in `declare namespace pm` ("reels", "cuts",
+/// "state", …), and its `const` namespaces ("compositions").
+fn pm_namespaces() -> Vec<&'static str> {
+    let Some(at) = API_DTS.find("declare namespace pm {") else {
+        return vec![];
+    };
+    API_DTS[at..]
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.starts_with('}'))
+        .filter(|l| l.starts_with("  ") && !l.starts_with("   "))
+        .filter_map(|l| {
+            let t = l.trim();
+            let rest = t.strip_prefix("namespace ").or_else(|| t.strip_prefix("const "))?;
+            let end = rest.find(|c: char| !c.is_ascii_alphanumeric())?;
+            let name = &rest[..end];
+            (!name.is_empty() && (t.starts_with("namespace ") || rest[end..].starts_with(": {"))).then_some(name)
+        })
+        .collect()
+}
+
 /// Every named topic.
 pub fn topics() -> Vec<&'static str> {
     let mut out: Vec<&str> = sections().into_iter().map(|(n, _)| n).collect();
@@ -476,6 +569,16 @@ pub fn library(registry: &Registry) -> String {
             );
         }
     }
+    // Every pm namespace by its own name too (w234: pm.help("reels") threw
+    // although the overview lists pm.reels: it sits in the compositions
+    // topic).
+    for name in pm_namespaces() {
+        if !help.contains_key(name)
+            && let Some(text) = member(name)
+        {
+            help.insert(name.to_owned(), json!(text));
+        }
+    }
     format!(
         "{{\nconst __registry = {};\nconst __help = {};\n{API_JS}\n}}",
         registry.data,
@@ -497,22 +600,23 @@ pub fn spec_for(registry: &Registry) -> Value {
     let transition_count = registry.data["transitions"]
         .as_array()
         .map_or(0, Vec::len);
+    let output_kb = pm_runtime_v8::OUTPUT_BYTES / 1024;
     json!({
         "name": TOOL,
         "description": format!(
             "Edit and read the project by running one TypeScript script against the typed `pm` API: the main way to make any change (cuts, layers, effects, colour, keyframes, text, captions, audio, transitions, markers, media, exports, extensions, panels). \
              The script is type-checked in strict mode first: a wrong name, id kind or parameter is reported with the valid options and nothing runs. \
              Call with types: [\"overview\"] once to read every pm function and the full installed catalog ({effect_count} effects, {transition_count} transitions, caption/ease presets, layer types); drill in with types: [\"effect:<id>\"], a namespace, or [\"roadmap\"]. \
-             Reads (pm.media.probe/waveform/transcribe) run in parallel with Promise.all; `pm.show(...)` hands frames back as images; `pm.state` keeps small notes across this run's scripts and sessions; `text(...)` logs; `return` a small value. No network, files, timers or modules. \
+             Reads (pm.media.probe/waveform/transcribe) run in parallel with Promise.all; `pm.show(...)` hands frames back as images; `pm.state` keeps notes and whole values (big ones by reference) across this run's scripts and sessions, and never fails the script; `pm.result.get(id)` reads an earlier script's returned value; `text(...)` logs; `return` a small value. No network, files, timers or modules. \
              Everything the script changes is one Undo step; on a runtime error, timeout or refusal its changes roll back atomically by default (pass keepPartial: true to keep earlier changes). \
-             Limits: {DEFAULT_SECONDS}s by default (timeoutSeconds up to {MAX_SECONDS}), 64 KB of source, 128 MB of heap, 2000 calls, 16 KB of output."
+             Limits: {DEFAULT_SECONDS}s by default (timeoutSeconds up to {MAX_SECONDS}), 64 KB of source, 128 MB of heap, 2000 calls, {output_kb} KB of output."
         ),
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
                 "script": {"type": "string", "minLength": 1, "maxLength": 65536, "description": "TypeScript: the body of an async function (top-level await and return work)."},
-                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 8, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, markers, scene3d, exports, commands, extensions, panels, ui, results, commands-raw, registry, toolargs), effect:<id> or transition:<id>."},
+                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 32, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, markers, scene3d, exports, commands, extensions, panels, ui, results, commands-raw, registry, toolargs), effect:<id>, transition:<id>, or any pm function or type by name (TightenOptions, CaptionStyle, PropertyPath). A name not found is listed in `missing`; the others still come back."},
                 "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS, "description": format!("Wall time limit; default {DEFAULT_SECONDS}.")},
                 "label": {"type": "string", "maxLength": 80, "description": "The Undo step's name."},
                 "keepPartial": {"type": "boolean", "default": false, "description": "Keep changes applied before an error instead of rolling back atomically."}

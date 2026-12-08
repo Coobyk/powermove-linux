@@ -1086,7 +1086,7 @@ impl Backend {
         let accounts = self.account_rows();
         let speech = crate::speech::status();
         let mut speech_rows = speech.as_ref().map(crate::speech::rows).unwrap_or_default();
-        for id in ["speech.language", "speech.onImport", "speech.cloud"] {
+        for id in ["speech.language", "speech.onImport", "speech.cloud", "speech.source"] {
             if let Some(row) = speech_rows.iter_mut().find(|row| row["id"] == id) {
                 let fields = self.fields(&json!([id]))?;
                 row["binding"] = fields[id].clone();
@@ -1097,6 +1097,8 @@ impl Backend {
             "accountEmail":self.native.facts["cloud"]["email"],
             "speech":speech.as_ref().map(crate::speech::models).unwrap_or_default(),
             "speechNote":speech.as_ref().and_then(crate::speech::note),
+            // The Models list is in use only while Local is: greyed out otherwise.
+            "speechLocal":speech.as_ref().is_none_or(crate::speech::local_in_use),
             // Settings › Shortcuts, built by the app from the keymap it uses.
             "shortcuts":self.native.facts["shortcuts"],
             // Settings › Project's header (poster, path, the projects open).
@@ -1901,7 +1903,6 @@ impl Backend {
             }
         }
         self.native.export["presets"] = self.export_presets();
-        #[cfg(target_os = "macos")]
         {
             // Each format's check sets its own format, so the chosen one is
             // not part of what they depend on: switching kind checks nothing.
@@ -1956,11 +1957,6 @@ impl Backend {
                         json!({"available":false,"reason":"Checking…"});
                 }
             }
-        }
-        #[cfg(not(target_os = "macos"))]
-        for format in ["prores", "mp4", "webm", "png", "still"] {
-            self.native.export["capabilities"][format] =
-                json!({"available":false,"reason":"Native encoder probes require macOS."});
         }
         self.native.export["capabilities"]["json"] =
             crate::delivery::portable_capability(&p.snapshot, &self.native.originals);

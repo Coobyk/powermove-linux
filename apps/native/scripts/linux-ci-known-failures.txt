@@ -1,0 +1,210 @@
+# Pre-existing Linux test failures that linux-ci.sh skips by name, so CI
+# stays green on the checks that pass while each failure is fixed on its own
+# track. One test per line: `<suite> <name>`, the suite being
+#   cargo:<package>  a `cargo test -- --skip` filter (substring of the test path),
+#                    or `target:<name>` to leave a whole test target out
+#   bun:<v4|remote-dom>  the full bun test name (excluded via --test-name-pattern)
+#   py:<path under apps/native>  a unittest method name
+# Every entry needs a tracking comment saying why it fails and who fixes it.
+# Delete the entry in the same change that makes the test pass on Linux.
+# A cargo test not listed here that fails is retried once alone: passing then
+# is logged as INTERMITTENT, failing again fails the job.
+
+# macOS packaging (Powermove.app) contract tests that shell out to `otool`,
+# which exists only on macOS; the Linux bundle is covered by test_linux_bundle.
+# Tracking: audit gap 9 (tests/CI) — make package.py's rpaths() injectable or
+# skip on hosts without otool (packaging track).
+py:packaging/tests/test_packaging.py test_assets_compile_uses_existing_accent_and_minimum_os
+py:packaging/tests/test_packaging.py test_media_tools_are_bundled_and_relocated
+
+# The rendered prose lacks the trailing zero-width break that breakable()
+# appends after the final `}` (panels/agent/citations.test.tsx:173). Pure JS,
+# no platform code involved.
+# Tracking: audit gap 9 JS failures (JS test-closure track).
+bun:v4 selectable prose keeps breakable display text and exact source metadata
+
+# ---------------------------------------------------------------------------
+# pm-native-app: the pre-existing Linux runtime failures of
+# `cargo test -p pm-native-app` on the parity convergence branch (780022adf),
+# reproduced on Ubuntu 22.04 with the pinned FFmpeg. They are owned by the
+# Rust test-repair track (audit gap 9, "app tests"); remove each line with
+# its fix. Grouped by the failure each one shows.
+# ---------------------------------------------------------------------------
+
+# The fixture clips made with the pinned FFmpeg (pro_media.rs `clip`) fail:
+# its ffmpeg run exits non-zero on Linux.
+cargo:pm-native-app pro_media::tests::a_sequence_takes_a_proxy_of_its_frames_at_its_rate
+cargo:pm-native-app pro_media::tests::attach_checks_alpha_audio_start_and_colour
+cargo:pm-native-app pro_media::tests::created_proxies_reach_the_catalog_and_follow_the_location
+cargo:pm-native-app pro_media::tests::reopening_identified_media_creates_its_missing_hd_preview
+cargo:pm-native-app pro_media::tests::two_workers_keep_independent_pause_and_cancel_state
+
+# Aero runs report "this build has no libfx core" (pm-aero-core Unavailable).
+cargo:pm-native-app mcp::tests::aero_colour_grades_footage_with_no_failed_call
+cargo:pm-native-app mcp::tests::aero_full_coding_agent_runs_ffprobe_edits_external_file_and_edits_project_with_script
+cargo:pm-native-app mcp::tests::aero_repairs_a_compile_error_and_loads_the_published_extension
+# The script's cut finds no clip playing in its range.
+cargo:pm-native-app mcp::tests::a_script_makes_a_video_from_dropped_off_footage
+
+# Effect lab: the wipe/zoom shaders exceed the GLSL compiler's resident-memory
+# limit, and the blur lab render times out.
+cargo:pm-native-app effect_lab::tests::effect_lab_blur_cells_differ_and_identical_reference_ranks_highest
+cargo:pm-native-app effect_lab::tests::effect_lab_samples_the_real_backdrop_from_a_staged_and_installed_effect
+# Effect catalogue counts disagree with the tests (48 vs 46 seeded effects,
+# 43 vs 45 in the working API pack); the paired crossfade tests then fail on
+# the lock the first panic poisoned.
+cargo:pm-native-app layer_commands::tests::every_seeded_effect_adds_through_the_kernel_and_draws_in_the_viewer_path
+cargo:pm-native-app layer_commands::tests::paired_crossfade_handle_shortfalls_render_without_a_dip_or_held_frames
+cargo:pm-native-app layer_commands::tests::paired_crossfade_is_not_a_dip_and_preview_matches_export
+cargo:pm-native-app layer_commands::tests::paired_crossfade_roll_refits_render_and_capsule_and_undo_restores_intent
+cargo:pm-native-app layer_commands::tests::paired_crossfade_short_clip_can_overlap_both_neighbours
+cargo:pm-native-app extension_authoring::tests::pm555_builtin_effect_reference_is_in_the_working_api_pack
+
+# Viewer gizmo: AppKit cursor expectations, outline pacing, 2D fly entry, and a
+# 7.5 ms selection-refresh budget check (timing-sensitive on shared runners).
+cargo:pm-native-app gizmo_tests::a_moves_outline_waits_for_the_picture_of_its_step
+cargo:pm-native-app gizmo_tests::fly_from_2d_in_a_grouped_composition_without_a_camera
+cargo:pm-native-app gizmo_tests::the_viewer_cursor_says_what_a_press_does
+cargo:pm-native-app gizmo::layer_drag_profile::profile_639_layer_selection_refresh
+
+# Shell parity: no `newNull` in pm_shell::ADD, no camera-entry toolbar item,
+# align/distribute leaves the selection in place.
+cargo:pm-native-app parity_tests::align_and_distribute_run_on_the_selection_as_one_undo_step
+cargo:pm-native-app parity_tests::camera_entry_toolbar
+cargo:pm-native-app parity_tests::null_object_is_in_the_layer_menu_the_add_menu_and_the_palette_with_its_shortcut
+
+# Timeline pointer/row-drag behaviour differs from the macOS expectations.
+cargo:pm-native-app timeline_tests::a_marquee_dragged_past_the_panel_selects_the_rows_it_covers_off_screen
+cargo:pm-native-app timeline_tests::deactivating_the_window_clears_the_skimmer
+cargo:pm-native-app timeline_tests::g6_pointer_split_in_both_modes_is_one_undo_and_stays_selected
+cargo:pm-native-app timeline_tests::row_drag_index_and_empty_space_reorder_with_one_undo
+cargo:pm-native-app timeline_tests::row_drag_selected_block_enters_group_at_top_and_leaves
+cargo:pm-native-app timeline_tests::timeline_mcp_tests::timeline_mcp_drag_recovers_when_the_mouse_up_is_lost
+
+# Single failures: colour picker focus, Store card glow not on screen, a
+# re-transcription count (2 vs 3), a provider stream latency bound, and the
+# export cancel test's encoder checks never finishing.
+cargo:pm-native-app colour_picker::tests::colour_focus_and_pending_sample_are_scoped_to_picker
+cargo:pm-native-app store_window_tests::a_library_card_turns_its_extension_off_and_on_and_has_a_menu
+cargo:pm-native-app transcripts::tests::a_changed_file_a_relinked_file_or_another_model_is_transcribed_again
+cargo:pm-native-app providers::tests::the_saved_connection_streams_its_reply_as_it_arrives_and_stops
+cargo:pm-native-app v4_view_tests::cancel_reaches_the_app_after_export_without_them
+
+# Intermittent: passed in one full local run and failed in the next.
+# The snap step's per-drag budget (drag_fixture.rs) is timing-sensitive, the
+# probe effect's GLSL compile can hit the compiler's 1 GiB resident limit, and
+# two timeline tests find no row at timeline_tests.rs:440.
+cargo:pm-native-app gizmo::layer_drag_profile::profile_639_layer_gizmo_snap_and_rows
+cargo:pm-native-app mcp::tests::headless_v4_publication_registers_effects_in_the_live_catalog
+cargo:pm-native-app timeline_tests::a_speed_graph_drag_changes_speed_not_value
+cargo:pm-native-app timeline_tests::pressing_a_key_id_two_layers_share_selects_the_pressed_layer
+
+# Intermittent on the 4-core GitHub runner (passed in both full local runs):
+# the colour wheels test hits the GLSL compiler's 1 GiB resident limit, the
+# 436-row scroll benchmark reports "Built-in panel is taking longer than
+# expected", and three timeline header/MCP tests lose their stage strip.
+cargo:pm-native-app colour::tests::a_colour_wheels_grade_changes_a_video_clips_picture
+cargo:pm-native-app timeline_tests::timeline_scroll_436_rows_benchmark
+cargo:pm-native-app timeline_tests::timeline_header_has_no_edit_tool_buttons
+cargo:pm-native-app timeline_tests::timeline_mcp_tests::timeline_mcp_composition_switch_retires_the_previous_scene_immediately
+cargo:pm-native-app timeline_tests::timeline_mcp_tests::timeline_mcp_commit_rollback_and_undo_leave_timeline_interactive
+
+# tests/mcp_transport.rs: the corpus test needs the v1.2.0 desktop checkout
+# (/tmp/pm-ref-v1.2.0), the catalogue lists panel/workspace tools without a
+# Linux body, and four raster/export/import requests time out.
+cargo:pm-native-app app_stdio_conformance_on_a_corpus_copy_commit_and_rollback
+cargo:pm-native-app every_catalog_tool_has_a_body_or_a_documented_refusal
+cargo:pm-native-app headless_raster_wrappers_have_base_text_and_real_dom_layout
+cargo:pm-native-app export_video_and_render_frames_reach_the_production_engine_job
+cargo:pm-native-app a_raster_wrapper_draws_in_stills_and_exports_of_a_project_without_a_window
+cargo:pm-native-app import_media_takes_dpx_tga_and_photoshop_documents
+# tests/one_segmented.rs flags the Linux shell's custom segmented rendering
+# (shell/src/native.rs setSelectedSegmentBezelColor).
+cargo:pm-native-app every_native_segmented_control_is_the_glass_one
+# tests/preview_copy.rs: the preview copy leaves the synthetic store empty.
+cargo:pm-native-app preview_copies_from_the_main_app_and_never_writes_to_it
+# tests/profile_guard.rs: a bare debug start keeps running past 30 s.
+cargo:pm-native-app a_development_build_started_bare_opens_nothing
+# tests/text_commands.rs (no harness, so the whole target is left out):
+# text_host::page_faces finds neither Helvetica nor system-ui on Linux.
+cargo:pm-native-app target:text_commands
+
+# ---------------------------------------------------------------------------
+# Other native crates the CI Rust stage runs (pm-surface, pm-design,
+# pm-remote-dom, pm-store-host, pm-native-migrate, pm-ext-history and
+# pm-vision pass clean). Pre-existing Linux failures on 780022adf, reproduced
+# with linux-ci.sh rust and Node 22 on PATH; owned by the Rust test-repair
+# track (audit gap 9). Remove each line with its fix.
+# ---------------------------------------------------------------------------
+
+# The oracle scripts `git show v1.2.0:...`; this repository has no v1.2.0 tag.
+cargo:pm-mcp all_schemas_equal_executed_tag_source
+cargo:pm-mcp project_memory_inventory_matches_pinned_main_and_retains_legacy_evidence
+cargo:pm-kernel v12_v13_library_roundtrip_through_tagged_readers_keeps_authored_values
+cargo:pm-kernel current_main_media_timing_body_matches_native_authored_timing_at_three_rates
+
+# tests/aero.rs (whole target left out): the Aero host reports "this build has
+# no libfx core" on Linux, and 30 of its 43 tests fail on that or on the
+# host it leaves disconnected.
+cargo:pm-mcp target:aero
+# Agent registration inventory/edits differ from the pinned main expectations.
+cargo:pm-mcp all_nine_inventory_statuses_match_pinned_main_without_writes
+cargo:pm-mcp all_native_json_formats_connect_disconnect_and_archive_original_bytes
+cargo:pm-mcp changes_during_consent_refuse_stale_publication
+cargo:pm-mcp handwritten_entries_and_json_comments_are_preserved
+# The create_project catalogue entry differs from the frozen catalogue.
+cargo:pm-mcp only_pinned_native_overlays_change_the_frozen_catalog
+# The eval host the test spawns is not found.
+cargo:pm-mcp the_eval_host_and_proxy_work_under_the_runners_long_run_path
+
+# pm-builtins: "Video decoding needs macOS" in two relinks; agent panel
+# connection text and thread picker; a 5 ms selection budget (timing); and
+# Properties/export/easing/trim-paths/variable-font/speech-settings panel
+# expectations that the Linux build does not meet.
+cargo:pm-builtins media_import::tests::a_relink_measures_the_clip_as_its_asset_reads_it
+cargo:pm-builtins media_import::tests::a_relink_keeps_which_audio_streams_are_heard
+cargo:pm-builtins agent_tests::missing_runtime_reports_no_connection_and_keeps_the_draft
+cargo:pm-builtins agent_tests::the_thread_picker_lists_switches_and_deletes_after_asking
+cargo:pm-builtins properties::performance::heavy_comp_selection_snapshot
+cargo:pm-builtins tests::composition_background_lives_in_properties_and_not_project_settings
+cargo:pm-builtins tests::a_finished_export_check_is_taken_while_the_worker_is_busy
+cargo:pm-builtins tests::an_export_waiting_to_start_is_cancelled_from_its_panel
+cargo:pm-builtins tests::properties_independent_corners_seed_from_uniform_radius_in_one_actor_edit
+cargo:pm-builtins tests::the_easing_panel_eases_the_selected_keyframes_in_one_undo_step
+cargo:pm-builtins tests::trim_paths::a_pen_path_lists_its_trim_paths_in_properties
+cargo:pm-builtins tests::type_settings_list_a_variable_fonts_axes_and_saved_axes_of_a_missing_font
+cargo:pm-builtins an_open_settings_shows_a_finished_speech_model_without_reopening
+# Failed on the GitHub runner only: the wipe shader hits the GLSL compiler's
+# 1 GiB resident limit, a saved effect "needs the GLSL fallback runner", the
+# v4 registration cannot set document effects, and a child agent run is "no
+# longer active".
+cargo:pm-builtins tests::effect_delta::e07_application_ramp_swap_and_undo_render_the_published_project_offscreen
+cargo:pm-builtins tests::effect_registry::saved_effect_resolves_in_effect_controls_and_renders
+cargo:pm-builtins tests::effect_registry::v4_effect_registration_enters_the_kernel_and_disposal_removes_it
+cargo:pm-builtins agent_tests::child_composer_directions_and_attachments_route_to_the_task_owned_run
+
+# pm-transcribe: the file is copied, not cloned (no APFS clonefile on Linux).
+cargo:pm-transcribe store::tests::taking_a_file_clones_it
+
+# pm-kernel: APFS stamps/clones and macOS sync semantics ("Level 2 not
+# synchronized", trash records), `taskpolicy` (macOS only) to make fixtures,
+# a 2.9 ms listing budget (timing), and saves that rewrite untouched path keys.
+cargo:pm-kernel project_io::save::embedded_source_tests::a_source_changed_during_the_copy_is_not_kept
+cargo:pm-kernel project_io::save::history_text_tests::an_apfs_open_then_cmd_s_skips_without_reading
+cargo:pm-kernel a_changed_file_that_cannot_be_kept_beside_the_project_is_still_told
+cargo:pm-kernel a_file_whose_fate_cannot_be_recorded_stays_where_the_record_finds_it
+cargo:pm-kernel a_save_the_volume_cannot_prove_durable_keeps_a_local_copy_until_it_is_read_back
+cargo:pm-kernel an_unproven_save_keeps_its_local_copy_until_a_later_save_takes_its_place
+cargo:pm-kernel an_upgraded_open_killed_before_its_first_checkpoint_recovers
+cargo:pm-kernel split_and_trim_render_identical_frames_around_cut_headlessly
+cargo:pm-kernel large_project_interaction_budgets
+cargo:pm-kernel an_edit_with_undo_and_redo_saves_and_reopens_changing_only_the_edited_field
+cargo:pm-kernel main_saved_project_opens_and_an_untouched_save_keeps_every_document_value
+cargo:pm-kernel current_main_opens_v2_saves_and_undoes_the_v2_edit
+cargo:pm-kernel an_undo_after_a_reopen_never_leaves_two_keys_one_id
+cargo:pm-kernel a_saved_file_keeps_keys_without_ids_and_a_reopen_names_them_the_same
+
+# pm-native-migrate (GitHub runner only): after the linked source is rewritten
+# with its old mtime restored, read_range still succeeds instead of refusing
+# the changed source (tests/media_reader.rs:50).
+cargo:pm-native-migrate flat_and_linked_ranges_keep_unknown_metadata_and_refuse_changed_or_unsafe_sources

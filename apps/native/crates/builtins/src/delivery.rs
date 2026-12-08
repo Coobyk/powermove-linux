@@ -37,6 +37,24 @@ pub fn options(value: &Value) -> Result<Options, String> {
     options.validate()?;
     Ok(options)
 }
+
+/// An agent's export as the Export sheet's options: the sheet's defaults with
+/// what the agent asked (under the sheet's own names) laid over them, checked
+/// as a person's export is. Captions burn in unless the agent says otherwise:
+/// the file shows what the viewer shows (w243: a reel exported without
+/// `captionsBurn` came out with no captions at all).
+pub fn agent_options(asked: &serde_json::Map<String, Value>) -> Result<Options, String> {
+    let mut sheet = json!({
+        "scale": 1,
+        "quality": "high",
+        "captionsBurn": true,
+        "captionsSidecar": "none",
+    });
+    for (key, value) in asked {
+        sheet[key] = value.clone();
+    }
+    options(&sheet)
+}
 /// "3D Production, about 6 min" for an export of `frames` at `width`×`height`.
 pub fn studio_estimate(
     comp: &pm_model::Node,
@@ -182,6 +200,7 @@ fn note(options: &Options, seconds: f64, frames: u64) -> String {
     let transparent = if options.alpha { " · transparent" } else { "" };
     let mbps = match options.quality.as_str() {
         "draft" => 4.,
+        "social" => 8.,
         "max" => 40.,
         _ => 16.,
     };
@@ -999,9 +1018,6 @@ pub(crate) fn probe_media_hdr(path: &Path, kind: &str) -> Result<Option<String>,
                 pm_render::media::ProbeIssue::Unreadable(message) => message,
                 pm_render::media::ProbeIssue::Unsupported(feature) => feature.to_string(),
             }),
-        #[cfg(not(target_os = "macos"))]
-        "video" => Err("Video decoding needs macOS".into()),
-        #[cfg(target_os = "macos")]
         "video" => pm_render::media::probe_video(path).and_then(|_| {
             use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
             let service = DecodeService::new(ServiceConfig {

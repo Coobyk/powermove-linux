@@ -91,25 +91,26 @@ impl Keychain {
             Box::new(keychain::Mac),
         )
     }
-    /// Linux keeps the account session in the profile secret store: one
-    /// owner-only file per item, with no desktop-keyring prompt or dependency.
+    /// Linux keeps the account session in the desktop keyring (Secret
+    /// Service), moving an earlier build's owner-only profile file into it;
+    /// with no keyring the profile file stays the store (`keyring_linux`).
     #[cfg(not(target_os = "macos"))]
     pub fn for_app(profile: &Path) -> Self {
         Self::with_items(
             "com.powermove.native Powermove Cloud".into(),
             "session".into(),
             None,
-            Box::new(ProfileItems::new(profile)),
+            crate::keyring_linux::KeyringItems::new(profile),
         )
     }
-    /// `<bundle id> <name>` / `account` in the profile secret store.
+    /// `<bundle id> <name>` / `account` in the desktop keyring.
     #[cfg(not(target_os = "macos"))]
     pub fn named_with_profile(profile: &Path, name: &str, account: &str) -> Self {
         Self::with_items(
             format!("com.powermove.native {name}"),
             account.into(),
             None,
-            Box::new(ProfileItems::new(profile)),
+            crate::keyring_linux::KeyringItems::new(profile),
         )
     }
     pub fn with_items(
@@ -298,10 +299,10 @@ pub(crate) mod keychain {
         fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
             read(service, account)
         }
-        fn write(&self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+        fn write(&mut self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
             write(service, account, bytes)
         }
-        fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        fn delete(&mut self, service: &str, account: &str) -> Result<(), String> {
             delete(service, account)
         }
     }
@@ -1084,6 +1085,9 @@ pub(crate) fn init_with(
         human,
         ended: false,
     });
+    crate::transcription::set_account(std::sync::Arc::new(AeroAccount(
+        cx.global::<Cloud>().worker.clone(),
+    )));
     follow_activation(cx);
     // Any account call that finds the session refused (the account, billing,
     // Aero, the Store) lands here: one place says signed out, everywhere.
@@ -1218,6 +1222,38 @@ impl pm_agents::inference::PowermoveAccount for AeroAccount {
         }
     }
 }
+/// A headless eval host (`--listen`) on a local development stack: the
+/// account `PM_CLOUD_SESSION` names (memory only, never the Keychain) for
+/// Powermove Cloud transcription, with its plan read once. Nothing without
+/// a local session.
+pub fn headless_account(profile: PathBuf) {
+    let origin = store_install::origin();
+    let Some(sealed) = local_session(origin) else {
+        return;
+    };
+    let Ok(worker) = ServiceWorker::start(move || Ok(Http::new(origin, Box::new(Memory(Some(sealed))), profile))) else {
+        return;
+    };
+    crate::transcription::set_account(std::sync::Arc::new(AeroAccount(worker.clone())));
+    let Ok(pending) = worker.submit(|host| host.billing()) else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let answer = loop {
+        match pending.try_take() {
+            Ok(Some(answer)) => break Some(answer),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => break None,
+        }
+    };
+    let aerolite = matches!(answer, Some(BillingAnswer::Billing(ref b))
+        if b.subscribed() && b.status == Some(pm_agents::inference::Status::Active));
+    pm_builtins::speech::set_plan(pm_builtins::speech::Plan { signed_in: true, aerolite });
+    // The worker lives for the process.
+    std::mem::forget(worker);
+}
 /// The account Aero runs on, once the account service has started.
 pub fn aero_account(
     cx: &App,
@@ -1255,6 +1291,8 @@ fn billing_fact(billed: &Billed) -> Value {
         }),
         "cancelAtPeriodEnd":billing.cancel_at_period_end,
         "credits":{"included":billing.included,"used":billing.used,"remaining":billing.remaining},
+        // One pool: what transcription used of it, beside inference.
+        "usage":{"inference":billing.used.saturating_sub(billing.transcription),"transcription":billing.transcription.min(billing.used)},
         "resets":billing.resets().map(short_day),
         // The period's length in days: the daily chart's slots.
         "periodDays":billing.period.map(|(start, end)| {
@@ -1273,9 +1311,22 @@ fn billing_fact(billed: &Billed) -> Value {
             .map(|p| json!({"credits":p.credits,"priceCents":p.price_cents,"maxQuantity":p.max_quantity})),
         "waiting":billed.waiting,"error":billed.error})
 }
+/// Transcription's view of the account: signed in, and on an active paid
+/// plan (Powermove Cloud spends its credits; unset, Cloud is the default).
+fn share_plan(cx: &App) {
+    let Some(cloud) = cx.try_global::<Cloud>() else {
+        return;
+    };
+    let signed_in = cloud.signed_in && cloud.account.is_some();
+    let aerolite = signed_in
+        && matches!(&cloud.billing.state, Some(Ok(Some(billing)))
+            if billing.subscribed() && billing.status == Some(pm_agents::inference::Status::Active));
+    pm_builtins::speech::set_plan(pm_builtins::speech::Plan { signed_in, aerolite });
+}
 /// Every editor republishes its built-ins, so Settings shows the change.
 fn changed(cx: &mut App) {
     cx.global_mut::<Cloud>().revision += 1;
+    share_plan(cx);
     // Deferred: a command arrives inside its editor's update, and every
     // editor (that one too) republishes Settings.
     cx.defer(|cx| {
@@ -2109,8 +2160,46 @@ pub fn sign_out(cx: &mut App) {
     .detach();
 }
 
+/// The app became active (one of its windows took the focus): as on macOS,
+/// the plan is read again while Checkout or the Portal is open or when it was
+/// read a while ago. GPUI's Linux platform has no app-activation callback, so
+/// the focus is sampled. A secret the keyring couldn't take is noted once.
 #[cfg(not(target_os = "macos"))]
-fn follow_activation(_: &mut App) {}
+fn follow_activation(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let mut active = true;
+        loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(750))
+                .await;
+            cx.update(|cx| {
+                if crate::keyring_linux::take_fallback_note() {
+                    crate::error_log::shared(cx).borrow_mut().push(
+                        "Account",
+                        "No desktop keyring answered: Powermove keeps your sign-in in an owner-only file in its profile.",
+                    );
+                }
+                let now = cx.active_window().is_some();
+                let became = now && !active;
+                active = now;
+                if !became {
+                    return;
+                }
+                let Some(cloud) = cx.try_global::<Cloud>() else {
+                    return;
+                };
+                let stale = cloud
+                    .billing
+                    .read_at
+                    .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(300));
+                if cloud.billing.waiting.is_some() || stale {
+                    refresh_billing(cx);
+                }
+            });
+        }
+    })
+    .detach();
+}
 
 /// Settings › Account › Remember Installs on This Account.
 pub fn set_remember(remember: bool, cx: &mut App) {

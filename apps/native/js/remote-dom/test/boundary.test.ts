@@ -85,4 +85,5 @@ test('real JS mutation and page-feedback JSON roundtrip through the Rust admissi
   expect(result.feedback).toEqual(feedback);
   expect(result.sent).toBe(1);
   h.close();
-});
+  // A cold `cargo run` compiles the standalone router first.
+}, 600_000);
