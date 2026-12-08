@@ -32,19 +32,25 @@ use pm_kernel::project_io::{SharedWriteCoordinator, TrashHook, WriteCoordinator}
 #[cfg(target_os = "macos")]
 const WAIT: Duration = Duration::from_secs(5);
 
-/// The system's file coordination, for the kernel. Linux has no
-/// NSFileCoordinator equivalent with cross-application presenter callbacks;
-/// the kernel's atomic durable-write protocol remains the correctness layer,
-/// and `coordinate` reports that no system grant was taken.
+/// The system's file coordination, for the kernel.
 #[cfg(target_os = "macos")]
 pub fn system() -> SharedWriteCoordinator {
     SharedWriteCoordinator(Arc::new(System { wait: WAIT }))
 }
 
-/// Linux fallback: run the write exactly once without claiming system
-/// coordination. This is deliberately `false`, matching the contract used
-/// when macOS coordination times out or is unavailable.
-#[cfg(not(target_os = "macos"))]
+/// Linux: a coordinated write is an exclusive `flock` on the place's
+/// coordination lock in the user's lock folder ([`Flock`]), which every
+/// Powermove instance and profile of this user takes around the steps that
+/// move project files. The wait is bounded as on macOS.
+#[cfg(target_os = "linux")]
+pub fn system() -> SharedWriteCoordinator {
+    SharedWriteCoordinator(Arc::new(Flock {
+        root: pm_kernel::locks::user_lock_root().join("coordination"),
+        wait: std::time::Duration::from_secs(5),
+    }))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn system() -> SharedWriteCoordinator {
     struct Direct;
     impl WriteCoordinator for Direct {
@@ -53,6 +59,77 @@ pub fn system() -> SharedWriteCoordinator {
         }
     }
     SharedWriteCoordinator(Arc::new(Direct))
+}
+
+/// Cross-process write coordination on Linux, where there is no
+/// `NSFileCoordinator`: one lock file per place (the folder's device and
+/// inode and the file name, [`pm_kernel::locks::local_lock_path`]), kept
+/// apart from the project's open lock so a save never waits on its own
+/// session. The lock is an open-file-description `flock`, released when the
+/// work ends however it ends (the descriptor closes, also at a crash). A
+/// writer that does not let go within `wait` is not waited for: the work
+/// runs with `false`, as a macOS save does when coordination times out.
+#[cfg(target_os = "linux")]
+struct Flock {
+    root: std::path::PathBuf,
+    wait: std::time::Duration,
+}
+
+#[cfg(target_os = "linux")]
+impl Flock {
+    fn open(&self, path: &Path) -> Option<std::fs::File> {
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.root)
+            .ok()?;
+        let lock = pm_kernel::locks::local_lock_path(&self.root, path).ok()?;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(lock)
+            .ok()
+    }
+
+    /// The exclusive lock on `file`, waited for until `deadline`.
+    fn take(file: &std::fs::File, deadline: std::time::Instant) -> bool {
+        use std::os::fd::AsRawFd as _;
+        let mut pause = std::time::Duration::from_millis(5);
+        loop {
+            // SAFETY: a live descriptor owned by `file`.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return true;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::WouldBlock
+                && error.raw_os_error() != Some(libc::EINTR)
+            {
+                return false;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            std::thread::sleep(pause.min(deadline - now));
+            pause = (pause * 2).min(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl WriteCoordinator for Flock {
+    fn coordinate(&self, path: &Path, work: &mut dyn FnMut(bool)) {
+        let deadline = std::time::Instant::now() + self.wait;
+        let held = self.open(path).filter(|file| Self::take(file, deadline));
+        work(held.is_some());
+        // Closing the descriptor releases the lock.
+        drop(held);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -525,5 +602,146 @@ mod tests {
             .coordinate(&file, &mut |granted| ran = Some(granted));
         assert_eq!(ran, Some(true));
         assert!(asked.elapsed() < Duration::from_secs(2));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_coordination_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn coordinator(dir: &Path, wait: Duration) -> Flock {
+        Flock {
+            root: dir.join("locks/coordination"),
+            wait,
+        }
+    }
+
+    /// Another instance's coordinated write of `file`, held for `hold`; the
+    /// receiver says when it let go.
+    fn another_writer(
+        dir: &Path,
+        file: &Path,
+        hold: Duration,
+    ) -> std::sync::mpsc::Receiver<Instant> {
+        let (taken, wait_for_it) = std::sync::mpsc::channel();
+        let (let_go, released) = std::sync::mpsc::channel();
+        let (dir, file) = (dir.to_owned(), file.to_owned());
+        std::thread::spawn(move || {
+            coordinator(&dir, Duration::from_secs(10)).coordinate(&file, &mut |granted| {
+                assert!(granted);
+                taken.send(()).unwrap();
+                std::thread::sleep(hold);
+                let_go.send(Instant::now()).unwrap();
+            });
+        });
+        wait_for_it.recv().unwrap();
+        released
+    }
+
+    fn project(dir: &Path) -> std::path::PathBuf {
+        let file = dir.join("Trip.pmv");
+        std::fs::write(&file, b"v1").unwrap();
+        file
+    }
+
+    #[test]
+    fn a_file_nobody_else_touches_is_granted_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = project(dir.path());
+        let asked = Instant::now();
+        let mut ran = None;
+        coordinator(dir.path(), Duration::from_secs(5)).coordinate(&file, &mut |g| ran = Some(g));
+        assert_eq!(ran, Some(true));
+        assert!(asked.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_save_waits_for_another_coordinated_writer_and_then_has_its_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = project(dir.path());
+        let released = another_writer(dir.path(), &file, Duration::from_millis(300));
+        let mut ran = None;
+        coordinator(dir.path(), Duration::from_secs(10))
+            .coordinate(&file, &mut |granted| ran = Some((granted, Instant::now())));
+        let (granted, at) = ran.expect("the work ran");
+        assert!(granted, "granted once the other let go");
+        assert!(at >= released.recv().unwrap(), "and not before");
+        let mut again = None;
+        coordinator(dir.path(), Duration::from_secs(1)).coordinate(&file, &mut |g| again = Some(g));
+        assert_eq!(again, Some(true), "and given up afterwards");
+    }
+
+    #[test]
+    fn a_writer_that_does_not_let_go_is_waited_for_only_so_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = project(dir.path());
+        let released = another_writer(dir.path(), &file, Duration::from_secs(2));
+        let asked = Instant::now();
+        let mut ran = None;
+        coordinator(dir.path(), Duration::from_millis(200))
+            .coordinate(&file, &mut |granted| ran = Some((granted, Instant::now())));
+        let (granted, at) = ran.expect("the work ran all the same");
+        assert!(!granted, "without a coordinated write");
+        assert!(at - asked < Duration::from_secs(1), "{:?}", at - asked);
+        assert!(at < released.recv().unwrap(), "while the other still held it");
+    }
+
+    #[test]
+    fn the_place_is_coordinated_across_a_save_that_replaces_the_file() {
+        // A save replaces the file's inode; the lock follows the place.
+        let dir = tempfile::tempdir().unwrap();
+        let file = project(dir.path());
+        let released = another_writer(dir.path(), &file, Duration::from_millis(300));
+        let replacement = dir.path().join(".Trip.pmv.new");
+        std::fs::write(&replacement, b"v2").unwrap();
+        std::fs::rename(&replacement, &file).unwrap();
+        let mut ran = None;
+        coordinator(dir.path(), Duration::from_secs(10))
+            .coordinate(&file, &mut |granted| ran = Some((granted, Instant::now())));
+        let (granted, at) = ran.unwrap();
+        assert!(granted && at >= released.recv().unwrap());
+    }
+
+    #[test]
+    fn other_files_in_the_folder_are_not_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = project(dir.path());
+        let other = dir.path().join("Other.pmv");
+        std::fs::write(&other, b"o").unwrap();
+        let _released = another_writer(dir.path(), &file, Duration::from_secs(2));
+        let asked = Instant::now();
+        let mut ran = None;
+        coordinator(dir.path(), Duration::from_secs(5)).coordinate(&other, &mut |g| ran = Some(g));
+        assert_eq!(ran, Some(true));
+        assert!(asked.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn an_unreachable_lock_folder_still_runs_the_work_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = project(dir.path());
+        let blocker = dir.path().join("locks");
+        std::fs::write(&blocker, b"not a folder").unwrap();
+        let mut runs = Vec::new();
+        coordinator(dir.path(), Duration::from_secs(1)).coordinate(&file, &mut |g| runs.push(g));
+        assert_eq!(runs, [false]);
+    }
+
+    #[test]
+    fn the_coordination_lock_is_not_the_projects_open_lock() {
+        // The session holds the project's open lock while it saves.
+        let dir = tempfile::tempdir().unwrap();
+        let file = project(dir.path());
+        let root = dir.path().join("locks");
+        std::fs::create_dir_all(&root).unwrap();
+        let _open = pm_kernel::locks::lock_project(&root, &file).unwrap();
+        let mut ran = None;
+        Flock {
+            root: root.join("coordination"),
+            wait: Duration::from_millis(200),
+        }
+        .coordinate(&file, &mut |g| ran = Some(g));
+        assert_eq!(ran, Some(true));
     }
 }

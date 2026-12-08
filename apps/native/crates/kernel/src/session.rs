@@ -539,12 +539,17 @@ impl OpenJob {
                             .workspace
                             .clone()
                             .unwrap_or(Value::Null);
+                        let upgraded = upgraded_base(&opened.document, opened.history.as_ref());
+                        let (document, history, hash) = match &upgraded {
+                            Some((document, history, hash)) => (document, Some(history), hash),
+                            None => (&opened.document, opened.history.as_ref(), &hash),
+                        };
                         let result = crate::journal::recover_from(
                             &dir,
-                            Some(&hash),
+                            Some(hash),
                             Some(crate::journal::Base {
-                                document: &opened.document,
-                                history: opened.history.as_ref(),
+                                document,
+                                history,
                                 workspace: Some(&ws),
                             }),
                         );
@@ -784,6 +789,25 @@ fn with_identity(mut v: Value, id: &str, name: Option<&str>) -> Value {
 }
 /// The opened project's canonical document (the base recovery replays onto).
 /// A file's is shared, not copied.
+/// The base an open of a file with old 3D objects journals from: the
+/// document (and Undo history) as the store upgraded it, and its hash
+/// (the kernel's `base_hash` for an upgraded open). `None` when the open
+/// upgrades nothing and the file's own document is the base.
+fn upgraded_base(
+    document: &pm_model::Document,
+    history: Option<&crate::History>,
+) -> Option<(pm_model::Document, crate::History, String)> {
+    let empty = crate::History::new();
+    let history = history.unwrap_or(&empty);
+    if !crate::commands::scene3d::needs_upgrade(document, history) {
+        return None;
+    }
+    let (document, history) =
+        crate::commands::scene3d::upgrade_document_history(document.clone(), history.clone());
+    let hash = document.canonical_hash().unwrap_or_default();
+    Some((document, history, hash))
+}
+
 fn source_document(source: &OpenSource) -> pm_model::Document {
     let value = match source {
         OpenSource::File(opened) => return opened.document.clone(),
@@ -2232,8 +2256,16 @@ impl Kernel {
             .is_some_and(|dir| !crate::journal::sessions(dir).is_empty());
         let mut recovered = Recovery::Nothing;
         if journaled {
-            let document = source_document(&source);
-            let saved = saved_state(&source);
+            let mut document = source_document(&source);
+            let mut saved = saved_state(&source);
+            let mut current = base.clone();
+            if let Some((upgraded, history, hash)) =
+                upgraded_base(&document, saved.as_ref().map(|(h, _)| h))
+            {
+                document = upgraded;
+                saved = saved.map(|(_, workspace)| (history, workspace));
+                current = hash;
+            }
             let cached = pre_recovered.filter(|pre| {
                 journals.as_ref() == Some(&pre.dir)
                     && saved
@@ -2245,7 +2277,7 @@ impl Kernel {
                 || {
                     self.recover_from(
                         recovery_id,
-                        Some(&base),
+                        Some(&current),
                         Some(crate::journal::Base {
                             document: &document,
                             history: saved.as_ref().map(|(h, _)| h),

@@ -343,12 +343,14 @@ fn a_recovered_copys_session_is_journalled_under_the_copy() {
 #[test]
 fn an_upgraded_open_killed_before_its_first_checkpoint_recovers() {
     let root = TempDir::new("recovery-upgraded");
-    let mut p = value();
-    p.as_object_mut().unwrap().insert(
-        "layers",
-        pm_model::json::parse(r#"[{"id":"M","type":"shape","name":"Model","from":0,"dur":1,"on":true,"p":{},"d":{"definition":"powermove.3d.obj-model"},"fx":[]}]"#).unwrap(),
-    );
-    let path = saved_file(&root, p);
+    // Written as an earlier build wrote it: saving through a store would
+    // upgrade it first.
+    let path = root.path("project.json");
+    std::fs::write(
+        &path,
+        r##"{"proj":{"id":"p","name":"Base","compId":"c","w":320,"h":180,"fps":30,"dur":1,"bg":"#000000","layers":[{"id":"M","type":"shape","name":"Model","from":0,"dur":1,"on":true,"p":{},"d":{"definition":"powermove.3d.obj-model"},"fx":[]}],"assets":{},"comps":{}}}"##,
+    )
+    .unwrap();
     {
         let mut k = kernel(&root.0);
         let (id, offered) = launch(&mut k, &path, RecoveryDecision::Recover);

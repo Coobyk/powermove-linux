@@ -963,7 +963,8 @@ fn saved_and_opened(path: &Path) -> DocumentStore {
     let receipt = run(plan);
     store.finish_save(receipt).unwrap();
     drop(store);
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    let tick = std::time::Duration::from_nanos(2 * durable::FINE_TICK_NS as u64);
+    std::thread::sleep(tick.max(std::time::Duration::from_millis(5)));
     open(path)
 }
 
