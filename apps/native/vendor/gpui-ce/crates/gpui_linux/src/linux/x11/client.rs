@@ -255,6 +255,7 @@ impl X11ClientStatePtr {
         }
         if state.keyboard_focused_window == Some(x_window) {
             state.keyboard_focused_window = None;
+            crate::child_window::set_app_active(false);
         }
         if state.cursor_hidden_window == Some(x_window) {
             state.cursor_hidden_window = None;
@@ -1001,6 +1002,7 @@ impl X11Client {
                     handler.window = event.event;
                 }
                 drop(state);
+                crate::child_window::set_app_active(true);
                 self.enable_ime();
             }
             Event::FocusOut(event) => {
@@ -1016,6 +1018,7 @@ impl X11Client {
                 state.pre_edit_text.take();
                 state.restore_cursor_after_hide();
                 drop(state);
+                crate::child_window::set_app_active(false);
                 self.reset_ime();
                 window.handle_ime_delete();
             }

@@ -423,6 +423,25 @@ mod linux_impl {
             let open = crate::sheets::OpenSheet::present((sheet, BTreeMap::new()), window, None);
             let sheet_actions = open.actions.clone();
             let (tx, rx) = async_channel::bounded(1);
+            // A development lane launch in the background: a question nobody can
+            // see takes its Escape choice at once (none: dismissed), so nothing,
+            // a quit least of all, waits on it. A normal launch always asks.
+            #[cfg(target_os = "linux")]
+            if gpui_linux::child_window::would_hold() {
+                let escape = self
+                    .buttons
+                    .iter()
+                    .find(|b| b.key == Key::Escape)
+                    .or_else(|| self.buttons.iter().find(|b| b.label == "Cancel"))
+                    .or_else(|| (self.buttons.len() == 1).then(|| &self.buttons[0]));
+                let _ = tx.try_send(escape.map(|b| b.action.clone()));
+                eprintln!("powermove: a question in the background answered itself (lane launch)");
+                return rx;
+            }
+            let message = self.message.clone();
+            let text = format!("{}\n\n{}", self.message, self.informative);
+            let yes = self.buttons.iter().find(|b| b.default).or_else(|| self.buttons.first()).cloned();
+            let no = self.buttons.iter().find(|b| b.key == Key::Escape).cloned();
             std::thread::spawn(move || {
                 let answer = sheet_actions.recv_blocking().ok().and_then(|id| {
                     (id != "cancel")

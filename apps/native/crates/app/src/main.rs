@@ -590,6 +590,10 @@ fn main() -> Result<()> {
     if let Some(stage) = sheet_hold(&lane_flags) {
         gpui_macos::child_window::hold_sheets_while_inactive(stage);
     }
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    if let Some(stage) = sheet_hold(&lane_flags) {
+        gpui_linux::child_window::hold_sheets_while_inactive(stage);
+    }
     #[cfg(not(debug_assertions))]
     let _ = lane_flags;
     diag::trace_unhide();
