@@ -41,6 +41,9 @@ enum Msg {
 /// on the UI thread.
 static CHANNEL: OnceLock<(async_channel::Sender<Msg>, async_channel::Receiver<Msg>)> = OnceLock::new();
 static NEXT: AtomicU64 = AtomicU64::new(1);
+/// The editor window each sheet still asking belongs to, from the moment it
+/// is asked for until it is closed: what holds a quit (`lifecycle`).
+static OWNERS: std::sync::Mutex<BTreeMap<u64, String>> = std::sync::Mutex::new(BTreeMap::new());
 
 thread_local! {
     /// Open sheets with the window each is a sheet of.
@@ -65,8 +68,9 @@ fn send(msg: Msg) {
     let _ = channel().0.try_send(msg);
 }
 
-pub(super) fn present(sheet: Sheet, first: Option<&str>, tx: async_channel::Sender<String>) -> u64 {
+pub(super) fn present(sheet: Sheet, first: Option<&str>, tx: async_channel::Sender<String>, owner: &str) -> u64 {
     let key = NEXT.fetch_add(1, Ordering::Relaxed);
+    OWNERS.lock().unwrap().insert(key, owner.to_owned());
     send(Msg::Present {
         key,
         sheet,
@@ -77,7 +81,21 @@ pub(super) fn present(sheet: Sheet, first: Option<&str>, tx: async_channel::Send
 }
 
 pub(super) fn close(key: u64) {
+    OWNERS.lock().unwrap().remove(&key);
     send(Msg::Close(key));
+}
+
+/// The sheet a quit waits on, the one asked for last, and the id of the
+/// editor window it belongs to.
+pub fn open_sheet() -> Option<(u64, String)> {
+    OWNERS.lock().unwrap().last_key_value().map(|(key, owner)| (*key, owner.clone()))
+}
+
+/// Brings sheet `key`'s window forward, over its editor.
+pub fn raise(key: u64, cx: &mut App) {
+    if let Some(handle) = WINDOWS.with(|w| w.borrow().get(&key).map(|open| open.sheet)) {
+        let _ = handle.update(cx, |_, window, _| window.activate());
+    }
 }
 
 /// Re-reads every open sheet's shared values (a controller wrote one).
@@ -118,6 +136,7 @@ pub fn install(cx: &mut App) {
                 .collect()
         });
         for (key, sheet) in orphans {
+            OWNERS.lock().unwrap().remove(&key);
             WINDOWS.with(|w| w.borrow_mut().remove(&key));
             let _ = sheet.update(cx, |view, window, _| {
                 view.send("cancel");

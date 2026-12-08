@@ -21,6 +21,15 @@ fn available() -> bool {
     found
 }
 
+/// Why text in frames can't be read on this machine; `None` when it can.
+pub(crate) fn unavailable() -> Option<&'static str> {
+    if available() {
+        None
+    } else {
+        Some("tesseract is not installed")
+    }
+}
+
 /// The lines of text in one RGBA8 frame: each line's text and its box
 /// (`[x0, y0, x1, y1]` fractions of the frame from the top left).
 pub(crate) fn lines(pixels: &[u8], w: u32, h: u32) -> Vec<(String, [f64; 4])> {

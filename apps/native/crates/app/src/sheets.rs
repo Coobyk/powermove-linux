@@ -26,7 +26,7 @@ mod linux {
         pub fn present((sheet, descriptions): SheetParts, _owner: &crate::platform::NSWindow, first: Option<&str>) -> Self {
             let (tx, actions) = async_channel::unbounded();
             let seeded = sheet.values.lock().unwrap().clone();
-            let key = presenter::present(sheet.clone(), first, tx);
+            let key = presenter::present(sheet.clone(), first, tx, _owner.id());
             Self { sheet, descriptions, seeded, actions, key }
         }
         /// Sends the sheet's Return and Escape actions from its text fields.
@@ -73,7 +73,7 @@ mod linux {
         }
     }
 
-    pub use presenter::{install, refresh};
+    pub use presenter::{install, open_sheet, raise, refresh};
 
     /// `#RGB` or `#RRGGBB`. Anything else leaves a well unseeded.
     pub fn hex_colour(hex: &str) -> Option<u32> {
